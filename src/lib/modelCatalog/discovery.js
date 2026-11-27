@@ -225,12 +225,17 @@ function buildCodeBuddyModelsResolver(providerId) {
 }
 
 // Provider models endpoints configuration
+const localGeminiResolver = (provider) => ({
+  customResolver: async (connection) => resolveAIStudioModels(connection, {
+    provider,
+    proxyOptions: await resolveConnectionProxyConfig(connection.providerSpecificData || {}),
+  }),
+});
+
 const PROVIDER_MODELS_CONFIG = {
-  aistudio: {
-    customResolver: async (connection) => resolveAIStudioModels(connection, {
-      proxyOptions: await resolveConnectionProxyConfig(connection.providerSpecificData || {}),
-    }),
-  },
+  aistudio: localGeminiResolver("aistudio"),
+  "gemini-web2api": localGeminiResolver("gemini-web2api"),
+  antigravity2api: localGeminiResolver("antigravity2api"),
   ...Object.fromEntries(REGISTRY_MODEL_ENDPOINTS.map((id) => [
     id, createOpenAIModelsConfig(PROVIDERS[id]?.validateUrl),
   ])),
