@@ -355,6 +355,11 @@ export class AntigravityExecutor extends BaseExecutor {
   }
 
   async execute(args) {
+    const nativeRequest = args.credentials?.nativeGeminiPassthrough ? args.credentials.nativeGeminiRequest : null;
+    if (nativeRequest) {
+      const error = validateAntigravityFieldMask(nativeRequest);
+      if (error) return { response: Response.json(error, { status: HTTP_STATUS.BAD_REQUEST }), headers: {}, url: null, transformedBody: null };
+    }
     let result = await super.execute(args);
     // A bare 429 RESOURCE_EXHAUSTED (no quota detail) means the upstream refused the
     // request content. Remember that exact envelope so an identical re-send is answered
@@ -386,6 +391,11 @@ export class AntigravityExecutor extends BaseExecutor {
           }
         }
       }
+    }
+    if (nativeRequest) {
+      result.response = await unwrapAntigravityResponse(result.response, args.stream, nativeRequest,
+        { jsonOutput: nativeGeminiRequestsJsonOutput(args.body) });
+      return result;
     }
     if (!result?.response?.ok) return result;
 
@@ -745,19 +755,6 @@ export class AntigravityExecutor extends BaseExecutor {
       requestId: identity.requestId,
       request: transformedRequest
     };
-  }
-
-  async execute(options) {
-    const jsonOutput = Boolean(options.credentials?.nativeGeminiPassthrough && nativeGeminiRequestsJsonOutput(options.body));
-    if (options.credentials?.nativeGeminiPassthrough) {
-      const error = validateAntigravityFieldMask(options.credentials.nativeGeminiRequest);
-      if (error) return { response: Response.json(error, { status: HTTP_STATUS.BAD_REQUEST }), headers: {}, url: null, transformedBody: null };
-    }
-    const result = await super.execute(options);
-    if (options.credentials?.nativeGeminiPassthrough) {
-      result.response = await unwrapAntigravityResponse(result.response, options.stream, options.credentials.nativeGeminiRequest, { jsonOutput });
-    }
-    return result;
   }
 
   async refreshCredentials(credentials, log, proxyOptions = null) {
