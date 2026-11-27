@@ -4,7 +4,7 @@ import { ROLE, CLAUDE_BLOCK } from "../schema/index.js";
 import { adjustMaxTokens } from "./maxTokens.js";
 import { applyCloaking } from "../../utils/claudeCloaking.js";
 import { resolveSessionId } from "../../utils/sessionManager.js";
-import { isValidClaudeSignature } from "../../utils/claudeSignature.js";
+import { normalizeClaudeSignature } from "../../utils/claudeSignature.js";
 import { restoreClaudeThinking, claudeSignatureMatch } from "../../services/claudeThinkingStore.js";
 import { PROVIDERS } from "../../providers/index.js";
 import { getCapabilitiesForModel } from "../../providers/capabilities.js";
@@ -193,7 +193,13 @@ function isKeepableClaudeBlock(block, binding) {
   const redacted = block.type === CLAUDE_BLOCK.REDACTED_THINKING;
   const value = redacted ? block.data : block.signature;
   if (typeof value !== "string" || !value) return false;
-  return claudeSignatureMatch(value, binding) ?? (redacted || isValidClaudeSignature(value));
+  const issuer = claudeSignatureMatch(value, binding);
+  if (issuer !== null && issuer !== undefined) return issuer;
+  if (redacted) return true;
+  const normalized = normalizeClaudeSignature(value);
+  if (normalized === null || claudeSignatureMatch(normalized, binding) === false) return false;
+  block.signature = normalized;
+  return true;
 }
 
 // Splice stored signed thinking back in front of the tool_use it preceded. Only when thinking
