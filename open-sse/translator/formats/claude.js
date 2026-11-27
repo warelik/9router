@@ -4,7 +4,7 @@ import { ROLE, CLAUDE_BLOCK } from "../schema/index.js";
 import { adjustMaxTokens } from "./maxTokens.js";
 import { applyCloaking } from "../../utils/claudeCloaking.js";
 import { resolveSessionId } from "../../utils/sessionManager.js";
-import { isValidClaudeSignature } from "../../utils/claudeSignature.js";
+import { normalizeClaudeSignature } from "../../utils/claudeSignature.js";
 import { restoreClaudeThinking, isKnownClaudeSignature } from "../../services/claudeThinkingStore.js";
 import { PROVIDERS } from "../../providers/index.js";
 import { getCapabilitiesForModel } from "../../providers/capabilities.js";
@@ -189,15 +189,16 @@ const warnedSignaturePrefixes = new Set();
 const SIGNATURE_WARN_PREFIX_LEN = 4;
 const MAX_WARNED_SIGNATURE_PREFIXES = 100;
 
-function isKeepableClaudeSignature(signature, provider, model) {
-  if (isKnownClaudeSignature({ signature, provider, model })) return true;
-  if (isValidClaudeSignature(signature)) return true;
-  const prefix = typeof signature === "string" ? signature.trim().slice(0, SIGNATURE_WARN_PREFIX_LEN) : "";
+function normalizeKeepableClaudeSignature(rawSignature, provider, model) {
+  if (isKnownClaudeSignature({ signature: rawSignature, provider, model })) return rawSignature;
+  const normalized = normalizeClaudeSignature(rawSignature);
+  if (normalized !== null) return normalized;
+  const prefix = typeof rawSignature === "string" ? rawSignature.trim().slice(0, SIGNATURE_WARN_PREFIX_LEN) : "";
   if (prefix && !warnedSignaturePrefixes.has(prefix) && warnedSignaturePrefixes.size < MAX_WARNED_SIGNATURE_PREFIXES) {
     warnedSignaturePrefixes.add(prefix);
     console.warn(`[THINKING] ${provider}/${model}: dropped thinking with unrecognized signature (prefix "${prefix}")`);
   }
-  return false;
+  return null;
 }
 
 // Splice stored signed thinking back in front of the tool_use it preceded. Only when thinking
@@ -349,9 +350,10 @@ export function normalizeClaudePassthrough(body, model = "", provider = null) {
       const kept = [];
       for (const block of msg.content) {
         if (block.type === CLAUDE_BLOCK.THINKING || block.type === CLAUDE_BLOCK.REDACTED_THINKING) {
-          if (isKeepableClaudeSignature(block.signature, provider, model)) {
+          const signature = normalizeKeepableClaudeSignature(block.signature, provider, model);
+          if (signature !== null) {
             hasKeptThinking = true;
-            kept.push(block);
+            kept.push(signature === block.signature ? block : { ...block, signature });
           }
           continue;
         }
@@ -400,7 +402,7 @@ export function normalizeClaudePassthrough(body, model = "", provider = null) {
       msg.content = msg.content.filter(block =>
         !(block?.type === CLAUDE_BLOCK.TEXT && !String(block.text ?? "").trim())
         && !(block?.type === CLAUDE_BLOCK.THINKING && !String(block.thinking ?? "").trim()
-          && !(keepSignedEmptyThinking && isKeepableClaudeSignature(block.signature, provider, model))));
+          && !(keepSignedEmptyThinking && normalizeKeepableClaudeSignature(block.signature, provider, model) !== null)));
       return msg.content.length > 0;
     });
     body.messages = ensureTrailingUserTurn(body.messages, originalLastRole);
@@ -707,11 +709,12 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
             if (isThinking) {
               // Anthropic accepts an empty-text block when its signature is genuine (newest models stream no thinking text).
               const hasText = !!String(block.thinking ?? "").trim();
-              if (!hasText && !(isClaudeNative && isKeepableClaudeSignature(block.signature, provider, body.model))) continue;
+              if (!hasText && !(isClaudeNative && normalizeKeepableClaudeSignature(block.signature, provider, body.model) !== null)) continue;
               if (isClaudeNative) {
-                if (isKeepableClaudeSignature(block.signature, provider, body.model)) {
+                const signature = normalizeKeepableClaudeSignature(block.signature, provider, body.model);
+                if (signature !== null) {
                   hasKeptThinking = true;
-                  kept.push(block);
+                  kept.push(signature === block.signature ? block : { ...block, signature });
                 }
               } else if (deepSeekServed) {
                 hasKeptThinking = true;
