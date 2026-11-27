@@ -26,7 +26,7 @@ import {
   createCapabilityRanker, CAPABILITY_TIER,
 } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
-import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
+import { HTTP_STATUS, ACCOUNT_WAIT_DEADLINE_MS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
@@ -96,6 +96,7 @@ async function responseErrorForClient(response, options, fallbackMessage = "Requ
   let message = fallbackMessage;
   try {
     const body = await response.clone().json();
+    if (typeof body?.error?.code === "number" && typeof body?.error?.status === "string") return response;
     if (typeof body?.error?.message === "string" && body.error.message) message = body.error.message;
   } catch { /* Keep the caller's bounded fallback message. */ }
   return nativeGeminiErrorResponse(response.status, message, response.headers);
@@ -104,6 +105,38 @@ async function responseErrorForClient(response, options, fallbackMessage = "Requ
 function chatCoreErrorResponse(result, options) {
   if (!isNativeGeminiRequest(options) || result.nativeResponse === true) return result.response;
   return nativeGeminiErrorResponse(result.status, result.error, result.response?.headers);
+}
+
+const RECOGNIZED_THINKING_SUFFIXES = new Set([
+  "none", "off", "auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+]);
+
+function splitRecognizedThinkingSuffix(modelStr) {
+  if (typeof modelStr !== "string") return { cleanModel: modelStr, suffix: null };
+  const m = modelStr.match(/^(.*)\(([^()]+)\)\s*$/);
+  if (!m) return { cleanModel: modelStr, suffix: null };
+  const cleanModel = m[1].trim();
+  const raw = m[2].trim().toLowerCase();
+  if (!cleanModel || (!RECOGNIZED_THINKING_SUFFIXES.has(raw) && !/^\d+$/.test(raw))) {
+    return { cleanModel: modelStr, suffix: null };
+  }
+  return { cleanModel, suffix: raw };
+}
+
+function resolveComboInvocation(modelStr, resolvedInfo = null) {
+  const { cleanModel, suffix } = splitRecognizedThinkingSuffix(modelStr);
+  if (resolvedInfo && !resolvedInfo.provider && typeof resolvedInfo.model === "string" && resolvedInfo.model) {
+    if (resolvedInfo.model === modelStr) return { comboName: modelStr, comboSuffix: null };
+    if (resolvedInfo.model === cleanModel) return { comboName: resolvedInfo.model, comboSuffix: suffix };
+  }
+  return { comboName: cleanModel, comboSuffix: suffix };
+}
+
+function applyComboThinkingSuffix(member, suffix) {
+  if (!suffix || typeof member !== "string" || !member) return member;
+  const { cleanModel, suffix: existing } = splitRecognizedThinkingSuffix(member);
+  const base = existing ? cleanModel : member;
+  return `${base}(${suffix})`;
 }
 
 /**
@@ -203,6 +236,13 @@ export async function handleChat(request, clientRawRequest = null, options = {})
   }
   options = { ...options, serverPartsTenant };
 
+  // Server-side wait deadline, applied once at the top-level chat boundary. An
+  // explicit holdUntil (including null from internal calls) is never overwritten,
+  // so recursive and combo calls do not extend the shared deadline. 0 disables waiting.
+  if (options.holdUntil === undefined && ACCOUNT_WAIT_DEADLINE_MS > 0) {
+    options.holdUntil = Date.now() + ACCOUNT_WAIT_DEADLINE_MS;
+  }
+
   if (!originalModel) {
     log.warn("CHAT", "Missing model");
     return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Missing model", options);
@@ -229,7 +269,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
 
   const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, options };
   const comboModels = await getComboModels(modelStr);
-  if (comboModels) return handleChatCombo(body, modelStr, comboModels, context);
+  if (comboModels) return handleChatCombo(body, modelStr, comboModels, { ...context, comboResolvedName: (await getModelInfo(modelStr)).model });
 
   // Single model request — may still switch to a capacity-adapter model if the
   // target lacks a capability the request needs (e.g. no vision, request has an image).
@@ -262,7 +302,8 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   const members = comboModels.filter((m) => typeof m === "string" && m && !path.has(m));
   if (!members.length) return errorResponse(HTTP_STATUS.BAD_REQUEST, "No reachable combo members");
 
-  const comboCfg = settings.comboStrategies?.[modelStr] || {};
+  const { comboName, comboSuffix } = resolveComboInvocation(modelStr, { model: context.comboResolvedName });
+  const comboCfg = settings.comboStrategies?.[comboName] || settings.comboStrategies?.[modelStr] || {};
   const comboStrategy = comboCfg.fallbackStrategy || settings.comboStrategy || "fallback";
   const required = detectRequiredCapabilities(body);
   let comboLookup = context.comboLookup;
@@ -290,9 +331,10 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
           const next = deferUnsupported && deferred.has(m)
             ? { ...child, deferUnsupported: (attempts) => deferred.set(m, attempts) }
             : child;
-          if (!isPanel || !clientRawRequest) return handleSingleModelChat(b, m, next);
+          const member = applyComboThinkingSuffix(m, comboSuffix);
+          if (!isPanel || !clientRawRequest) return handleSingleModelChat(b, member, next);
           const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-          return handleSingleModelChat(b, m, { ...next, clientRawRequest: { ...clientRawRequest, body: cleanBody } });
+          return handleSingleModelChat(b, member, { ...next, clientRawRequest: { ...clientRawRequest, body: cleanBody } });
         },
         log,
         comboName: modelStr,
@@ -321,13 +363,18 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   log.info("CHAT", `Combo "${modelStr}" with ${models.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
   return handleComboChat({
     body, models, comboLookup, capabilityRank, deferUnsupported,
+    holdDeadlineAt: options.holdUntil,
+    clientSignal: context.request?.signal,
     nativeResponseProjection: isNativeGeminiRequest(options) ? getNativeGeminiResponseProjection(clientRawRequest) : null,
     handleSingleModel: withCapacityAdapterStripping(
-      (b, m, defer) => handleSingleModelChat(b, m, defer ? { ...child, deferUnsupported: defer } : child),
+      (b, m, defer, holdMs) => handleSingleModelChat(
+        b, adapterAdded.includes(m) ? m : applyComboThinkingSuffix(m, comboSuffix),
+        { ...child, deferUnsupported: defer || null, options: { ...options, holdForMs: holdMs } },
+      ),
       adapterAdded
     ),
     log,
-    comboName: modelStr,
+    comboName,
     comboStrategy,
     comboStickyLimit,
     sessionId,
@@ -349,7 +396,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   const modelInfo = await getModelInfo(modelStr);
   if (!modelInfo.provider) {
     const comboModels = await getComboModels(modelStr);
-    if (comboModels) return handleChatCombo(body, modelStr, comboModels, context);
+    if (comboModels) return handleChatCombo(body, modelStr, comboModels, { ...context, comboResolvedName: modelInfo.model });
     log.warn("CHAT", "Invalid model format", { model: modelStr });
     return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Invalid model format", options);
   }
