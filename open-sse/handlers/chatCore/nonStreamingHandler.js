@@ -14,6 +14,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
 import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
+import { restoreMuseCustomToolCalls, restoreMuseNamespaceCalls } from "../../utils/museCloaking.js";
 import { ROLE, RESPONSES_ITEM, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
 import { storeGeminiTurnSignature, storeGeminiThoughtSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
 import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
@@ -420,9 +421,11 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
     console.error("[RequestDetail] Failed to save:", err.message);
   });
 
+  const restored = restoreMuseCustomToolCalls(
+    provider === "muse" ? restoreMuseNamespaceCalls(translatedResponse, toolNameMap) : translatedResponse, customToolNames);
   const output = isResponsesResponse && targetFormat !== sourceFormat
-    ? translatedResponse
-    : restoreToolNames(translatedResponse, toolNameMap);
+    ? restored
+    : restoreToolNames(restored, toolNameMap);
   return {
     success: true,
     response: new Response(JSON.stringify(output), {
