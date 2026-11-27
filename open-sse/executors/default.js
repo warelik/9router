@@ -10,6 +10,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
 import { extractClaudeSessionIdFromUserId, finalizeClaudeRequest, applyClaudeRequestHeaders, isOfficialAnthropicBase, needsClaudeIdentity, ensureClaudeAccountIdentity } from "../utils/claudeCloaking.js";
+import { FORMATS } from "../translator/formats.js";
 import { wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
 
 // Auth header descriptors — derived from registry transport.auth, fallback to hardcoded defaults.
@@ -92,6 +93,27 @@ const REFRESH_GRANTS = Object.fromEntries(
     })
 );
 
+function isResponsesWire(provider, config, credentials) {
+  const runtimeFormat = credentials?.runtimeTransport?.format;
+  if (runtimeFormat) return runtimeFormat === FORMATS.OPENAI_RESPONSES;
+  if (provider?.startsWith?.("openai-compatible-")) {
+    return resolveOpenAICompatibleApiType(provider, credentials) === "responses";
+  }
+  return config?.format === FORMATS.OPENAI_RESPONSES;
+}
+
+function normalizeResponsesReasoning(body) {
+  if (!body || typeof body !== "object" || body.reasoning_effort === undefined) return body;
+
+  const reasoning = body.reasoning && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
+    ? { ...body.reasoning }
+    : {};
+  reasoning.effort = body.reasoning_effort;
+  body.reasoning = reasoning;
+  delete body.reasoning_effort;
+  return body;
+}
+
 export class DefaultExecutor extends BaseExecutor {
   constructor(provider) {
     super(provider, PROVIDERS[provider] || PROVIDERS.openai);
@@ -130,12 +152,11 @@ export class DefaultExecutor extends BaseExecutor {
 
     // Fingerprint work must happen on the final business body: token savers,
     // schema fallbacks and reasoning injection can all reshape it.
-    return finalizeClaudeRequest(
-      injectReasoningContent({ provider: this.provider, model, body: transformed }),
-      this.provider,
-      this.config.format,
-      credentials
-    );
+    const injected = injectReasoningContent({ provider: this.provider, model, body: transformed });
+    const normalized = isResponsesWire(this.provider, this.config, credentials)
+      ? normalizeResponsesReasoning(injected)
+      : injected;
+    return finalizeClaudeRequest(normalized, this.provider, this.config.format, credentials);
   }
 
   applyNousAttribution(model, body, stream, credentials) {
