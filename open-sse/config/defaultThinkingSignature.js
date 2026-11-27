@@ -21,3 +21,10 @@ export function antigravityToolFallback(model) {
   return model === "gemini-pro-agent" ? GEMINI_IMPORTED_HISTORY : geminiToolFallback(model);
 }
 
+
+export const SYNTHETIC_THINKING_SIGNATURES = new Set([
+  DEFAULT_THINKING_AG_SIGNATURE,
+  DEFAULT_THINKING_GEMINI_CLI_SIGNATURE,
+]);
+
+export const SERVER_PARTS_PREFIX = "serverparts:";
