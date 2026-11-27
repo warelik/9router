@@ -1,8 +1,10 @@
 // Gemini helper functions for translator
 
 import { safeParseJSON } from "../concerns/json.js";
-import { DEFAULT_IMAGE_MIME, OPENAI_BLOCK } from "../schema/index.js";
+import { DEFAULT_IMAGE_MIME, OPENAI_BLOCK, RESPONSES_ITEM, GEMINI_ROLE } from "../schema/index.js";
 import { isGemini4Model } from "../../providers/capabilities.js";
+import { FILE_EXTENSION_MIME, GEMINI_DEFAULT_FILE_MIME_TYPE, SCHEMA_MAP_KEYS, SCHEMA_ARRAY_KEYS, SCHEMA_SINGLE_KEYS,
+  PROTO_SCHEMA_TYPES, LEGACY_PROTO_SCHEMA_KEYS } from "../../config/runtimeConfig.js";
 
 // Unsupported JSON Schema constraints that should be removed for Antigravity
 export const UNSUPPORTED_SCHEMA_CONSTRAINTS = [
@@ -63,6 +65,28 @@ function remoteImageMimeType(url) {
   return DEFAULT_IMAGE_MIME;
 }
 
+function fileMimeType(filename, explicit) {
+  if (typeof explicit === "string" && explicit.includes("/")) return explicit;
+  const ext = typeof filename === "string" ? filename.split(".").pop().toLowerCase() : "";
+  const mime = FILE_EXTENSION_MIME[ext];
+  return typeof mime === "string" ? mime : undefined;
+}
+function dataUrlToInlinePart(url) {
+  const commaIndex = url.indexOf(",");
+  if (commaIndex === -1) return null;
+  const mimeType = url.substring(5, commaIndex).split(";")[0];
+  return { inlineData: { mime_type: mimeType, data: url.substring(commaIndex + 1) } };
+}
+function appendFilePart(parts, file) {
+  if (!file || typeof file !== "object") return;
+  const mime = fileMimeType(file.filename, file.mime_type || file.mimeType);
+  const data = file.file_data;
+  if (typeof data === "string" && data.startsWith("data:")) { const part = dataUrlToInlinePart(data); if (part) parts.push(part); }
+  else if (typeof data === "string" && /^https?:\/\//.test(data)) parts.push({ fileData: { fileUri: data, ...(mime ? { mimeType: mime } : {}) } });
+  else if (typeof data === "string" && data) parts.push({ inlineData: { mime_type: mime || GEMINI_DEFAULT_FILE_MIME_TYPE, data } });
+  else if (typeof file.file_url === "string" && /^https?:\/\//.test(file.file_url)) parts.push({ fileData: { fileUri: file.file_url, ...(mime ? { mimeType: mime } : {}) } });
+}
+
 // Convert OpenAI content to Gemini parts
 export function convertOpenAIContentToParts(content) {
   const parts = [];
@@ -106,14 +130,10 @@ export function convertOpenAIContentToParts(content) {
             inlineData: { mime_type: mimeType, data: data }
           });
         }
-      } else if (item.type === OPENAI_BLOCK.FILE && item.file?.file_data?.startsWith("data:")) {
-        const url = item.file.file_data;
-        const commaIndex = url.indexOf(",");
-        if (commaIndex !== -1) {
-          const mimeType = url.substring(5, commaIndex).split(";")[0];
-          const data = url.substring(commaIndex + 1);
-          parts.push({ inlineData: { mime_type: mimeType, data: data } });
-        }
+      } else if (item.type === OPENAI_BLOCK.FILE) {
+        appendFilePart(parts, item.file);
+      } else if (item.type === RESPONSES_ITEM.INPUT_FILE) {
+        appendFilePart(parts, item);
       }
     }
   }
@@ -154,7 +174,7 @@ export function generateProjectId() {
   return `${adj}-${noun}-${crypto.randomUUID().slice(0, 5)}`;
 }
 
-const GEMINI_SCHEMA_TYPES = new Set(["string", "number", "integer", "boolean", "object", "array"]);
+const GEMINI_SCHEMA_TYPES = new Set(["string", "number", "integer", "boolean", "object", "array", "null"]);
 const GEMINI_SCHEMA_FIELDS = new Set([
   "type", "description", "enum", "items", "properties", "required",
   "nullable", "minimum", "maximum", "pattern", "propertyOrdering",
@@ -305,31 +325,32 @@ function finalizeGeminiSchema(schema) {
   const enumValues = Array.isArray(schema.enum) ? schema.enum : schema.const !== undefined ? [schema.const] : null;
   const type = typeof schema.type === "string" ? schema.type.toLowerCase() : "";
   const empty = Object.keys(schema).every((key) => !GEMINI_SCHEMA_FIELDS.has(key));
-  schema.type = GEMINI_SCHEMA_TYPES.has(type) ? type
+  const resolvedType = GEMINI_SCHEMA_TYPES.has(type) ? type
     : isSchemaObject(schema.properties) ? "object"
     : isSchemaObject(schema.items) ? "array"
     : enumValues ? "string"
     : empty ? "object" : "string";
+  if (!GEMINI_SCHEMA_TYPES.has(type)) schema.type = resolvedType;
 
   for (const key of Object.keys(schema)) {
     if (!GEMINI_SCHEMA_FIELDS.has(key)) delete schema[key];
   }
   if (typeof schema.description !== "string") delete schema.description;
   if (typeof schema.nullable !== "boolean") delete schema.nullable;
-  if (schema.type === "string" && enumValues?.length) schema.enum = enumValues.map(String);
+  if (resolvedType === "string" && enumValues?.length) schema.enum = enumValues.map(String);
   else delete schema.enum;
-  if (schema.type !== "string" || typeof schema.pattern !== "string") delete schema.pattern;
-  if (!["number", "integer"].includes(schema.type) || !Number.isFinite(schema.minimum)) delete schema.minimum;
-  if (!["number", "integer"].includes(schema.type) || !Number.isFinite(schema.maximum)) delete schema.maximum;
+  if (resolvedType !== "string" || typeof schema.pattern !== "string") delete schema.pattern;
+  if (!["number", "integer"].includes(resolvedType) || !Number.isFinite(schema.minimum)) delete schema.minimum;
+  if (!["number", "integer"].includes(resolvedType) || !Number.isFinite(schema.maximum)) delete schema.maximum;
 
-  if (schema.type === "array") {
+  if (resolvedType === "array") {
     if (!isSchemaObject(schema.items) || !Object.keys(schema.items).length) schema.items = { type: "string" };
     finalizeGeminiSchema(schema.items);
   } else {
     delete schema.items;
   }
 
-  if (schema.type !== "object") {
+  if (resolvedType !== "object") {
     delete schema.properties;
     delete schema.required;
     delete schema.propertyOrdering;
@@ -352,8 +373,8 @@ function finalizeGeminiSchema(schema) {
   }
 
   for (const field of ["required", "propertyOrdering"]) {
-    const names = Array.isArray(schema[field]) ? schema[field] : [];
-    const valid = [...new Set(names.filter((name) => typeof name === "string" && Object.hasOwn(properties, name)))];
+      const names = Array.isArray(schema[field]) ? schema[field] : [];
+      const valid = [...new Set(names.filter((name) => typeof name === "string" && Object.hasOwn(properties, name)))];
     if (valid.length) schema[field] = valid;
     else delete schema[field];
   }
@@ -374,6 +395,51 @@ export function cleanJSONSchemaForAntigravity(schema) {
 // "The referenced name `#/$defs/...` in function_response.response does not match
 // to a display_name in the function_response.parts". Tool results that carry a
 // JSON Schema / OpenAPI document (webfetch, read, MCP) hit this, so rename the key.
+
+function eachChildSchema(node, fn) {
+  for (const key of Object.keys(node)) {
+    if (SCHEMA_MAP_KEYS.has(key)) {
+      const map = node[key];
+      if (map && typeof map === "object" && !Array.isArray(map)) {
+        for (const child of Object.values(map)) {
+          if (child && typeof child === "object") fn(child);
+        }
+      }
+    } else if (SCHEMA_ARRAY_KEYS.has(key)) {
+      if (Array.isArray(node[key])) {
+        for (const child of node[key]) {
+          if (child && typeof child === "object") fn(child);
+        }
+      }
+    } else if (SCHEMA_SINGLE_KEYS.has(key)) {
+      const child = node[key];
+      if (child && typeof child === "object" && !Array.isArray(child)) fn(child);
+    }
+  }
+}
+
+export function lowerProtoSchemaTypes(schema) {
+  if (!schema || typeof schema !== "object") return schema;
+  if (Array.isArray(schema)) { for (const item of schema) lowerProtoSchemaTypes(item); return schema; }
+  if (typeof schema.type === "string" && PROTO_SCHEMA_TYPES.has(schema.type)) schema.type = schema.type.toLowerCase();
+  eachChildSchema(schema, lowerProtoSchemaTypes);
+  return schema;
+}
+export function isLegacyGeminiSchema(schema) {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return false;
+  for (const key of Object.keys(schema)) if (!LEGACY_PROTO_SCHEMA_KEYS.has(key)) return false;
+  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.every(v => typeof v === "string"))) return false;
+  if (schema.properties !== undefined) { if (typeof schema.properties !== "object" || schema.properties === null || Array.isArray(schema.properties)) return false; for (const child of Object.values(schema.properties)) if (!isLegacyGeminiSchema(child)) return false; }
+  if (schema.items !== undefined && !isLegacyGeminiSchema(schema.items)) return false; return true;
+}
+export function adaptAIStudioStructuredOutput(body) {
+  if (!body || typeof body !== "object") return body;
+  const key = body.generation_config ? "generation_config" : "generationConfig"; const generation = body[key]; const schema = generation?.responseJsonSchema ?? generation?.response_json_schema; const mime = generation?.responseMimeType ?? generation?.response_mime_type;
+  const conflictingAliases = generation && ((Object.hasOwn(generation, "responseJsonSchema") && Object.hasOwn(generation, "response_json_schema")) || (Object.hasOwn(generation, "responseMimeType") && Object.hasOwn(generation, "response_mime_type")));
+  if (!conflictingAliases && schema !== undefined && mime === "application/json" && !generation.responseFormat && !generation.response_format && !generation.responseSchema && !generation.response_schema) { const mapped = { ...generation, responseFormat: { text: { mimeType: "APPLICATION_JSON", schema } } }; delete mapped.responseJsonSchema; delete mapped.response_json_schema; delete mapped.responseMimeType; delete mapped.response_mime_type; return { ...body, [key]: mapped }; }
+  return body;
+}
+
 export const GEMINI_RESERVED_RESPONSE_KEYS = { "$ref": "_ref" };
 
 // Recursively rename reserved keys in a tool-result payload (arrays/objects only)
@@ -402,40 +468,11 @@ function moveFunctionResponsesLast(parts) {
 }
 
 // Merge adjacent same-role messages, strip empty parts, ensure initial and terminal user turns
-export function normalizeGeminiContents(contents, model = null) {
-  const frLast = isGemini4Model(model);
-  const out = [];
-  for (const c of contents || []) {
-    if (!c?.role || !Array.isArray(c.parts)) continue;
-    const parts = c.parts.filter(p => p && Object.keys(p).length > 0).map(sanitizeFunctionResponsePart);
-    if (parts.length === 0) continue;
-    const last = out.at(-1);
-    if (last?.role === c.role) {
-      last.parts.push(...parts);
-      if (frLast) last.parts = moveFunctionResponsesLast(last.parts);
-    } else out.push({ ...c, parts: [...parts] });
-  }
-  if (out.length > 0 && out[0].role !== "user") {
-    out.unshift({ role: "user", parts: [{ text: "..." }] });
-  }
-  if (out.length > 0 && out.at(-1).role === "model") {
-    const fnCalls = (out.at(-1).parts || []).filter(p => p && p.functionCall);
-    if (fnCalls.length > 0) {
-      const responses = fnCalls.map(p => {
-        const call = p.functionCall || {};
-        const fr = {
-          name: call.name || "tool",
-          response: { result: "Continue." }
-        };
-        if (call.id) fr.id = call.id;
-        return { functionResponse: fr };
-      });
-      out.push({ role: "user", parts: responses });
-    } else {
-      out.push({ role: "user", parts: [{ text: "Continue." }] });
-    }
-  }
+export function normalizeGeminiContents(contents, modelOrOptions = null, extraOptions = {}) {
+  const optionsObject = modelOrOptions && typeof modelOrOptions === "object" && Object.hasOwn(modelOrOptions, "synthesizeTerminalToolResponse");
+  const model = optionsObject ? null : modelOrOptions; const options = optionsObject ? modelOrOptions : extraOptions; const synthesizeTerminalToolResponse = options?.synthesizeTerminalToolResponse ?? true; const frLast = isGemini4Model(model); const out = [];
+  for (const c of contents || []) { if (!c?.role || !Array.isArray(c.parts)) continue; const parts = c.parts.filter(p => p && Object.keys(p).length > 0).map(sanitizeFunctionResponsePart); if (!parts.length) continue; const last = out.at(-1); if (last?.role === c.role) { last.parts.push(...parts); if (frLast) last.parts = moveFunctionResponsesLast(last.parts); } else out.push({ ...c, parts: [...parts] }); }
+  if (out.length && out[0].role !== "user") out.unshift({ role: "user", parts: [{ text: "..." }] });
+  if (out.length && out.at(-1).role === "model") { const fnCalls = (out.at(-1).parts || []).filter(p => p && p.functionCall); if (fnCalls.length) { if (synthesizeTerminalToolResponse) out.push({ role: GEMINI_ROLE.USER, parts: fnCalls.map(p => { const call = p.functionCall || {}; const fr = { name: call.name || "tool", response: { result: "Continue." } }; if (call.id) fr.id = call.id; return { functionResponse: fr }; }) }); } else out.push({ role: "user", parts: [{ text: "Continue." }] }); }
   return out;
 }
-
-

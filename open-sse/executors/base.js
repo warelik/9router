@@ -194,6 +194,10 @@ export class BaseExecutor {
         clearTimeout(connectTimer);
         const isConnectTimeout = connectCtrl.signal.aborted && mergedSignal.reason === connectCtrl.signal.reason;
         if (isConnectTimeout) error = connectCtrl.signal.reason;
+        if (signal?.aborted) {
+          if (error?.name === "AbortError") throw error;
+          throw new DOMException("Request aborted", "AbortError");
+        }
         lastError = error;
         dbg("FETCH", `${this.provider.toUpperCase()} ✖ ${error.name}: ${error.message}${isConnectTimeout ? " (connect timeout)" : ""}`);
         // Connect timeout is internal — convert to retryable network error, don't propagate AbortError

@@ -1,3 +1,4 @@
+import { resolveAIStudioModels } from "open-sse/services/aistudioModels.js";
 import { REGISTRY_MODEL_ENDPOINTS } from "@/shared/utils/selectableModels";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { FILTERS } from "@/app/api/providers/suggested-models/filters.js";
@@ -225,6 +226,11 @@ function buildCodeBuddyModelsResolver(providerId) {
 
 // Provider models endpoints configuration
 const PROVIDER_MODELS_CONFIG = {
+  aistudio: {
+    customResolver: async (connection) => resolveAIStudioModels(connection, {
+      proxyOptions: await resolveConnectionProxyConfig(connection.providerSpecificData || {}),
+    }),
+  },
   ...Object.fromEntries(REGISTRY_MODEL_ENDPOINTS.map((id) => [
     id, createOpenAIModelsConfig(PROVIDERS[id]?.validateUrl),
   ])),
