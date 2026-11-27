@@ -1,25 +1,81 @@
 // Claude thinking signature validation (ported from CLIProxyAPI internal/signature).
 // E-form: single-layer base64, decoded[0] == 0x12 (Claude marker).
-// R-form: double-layer base64, outer decoded[0] == 'E', inner decoded[0] == 0x12.
-// C-form (CAIS/CAQS, newest models e.g. opus-5/5.5, fable-5): single-layer base64,
-// decoded[0] == 0x08 (envelope version varint), structurally validated below.
+// C-form: single-layer base64, the same marker preceded by a protobuf field-1 varint (08 <version>), as in Claude 5.5 / CAIS / CAQS.
+// Double-layer (R…/Q…): base64 of the E-/C-form text; outer decodes to base64 text, inner carries the marker.
+// The decoded bytes of every form must also be one complete protobuf message.
 // Cache prefix "...#sig" stripped before validation.
 
 const MAX_CLAUDE_SIGNATURE_LEN = 32 * 1024 * 1024;
 const CLAUDE_SIGNATURE_MARKER = 0x12;
-const CLAUDE_CAIS_MARKER = 0x08;
-const CLAUDE_CAIS_MODEL_TEXT_PREFIX = "claude-";
-const CLAUDE_CAQS_MIN_ENVELOPE_VERSION = 4;
-const CLAUDE_CAQS_BLOCK_KINDS = new Set(["thinking", "narration"]);
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const WIRE = { VARINT: 0, FIXED64: 1, BYTES: 2, FIXED32: 5 };
 
 function stripCachePrefix(rawSignature) {
-  const sig = (rawSignature || "").trim();
+  const sig = typeof rawSignature === "string" ? rawSignature.trim() : "";
   if (!sig) return "";
   const idx = sig.indexOf("#");
   return idx >= 0 ? sig.slice(idx + 1).trim() : sig;
+}
+
+// Marker may be preceded by a protobuf field-1 varint (08 <version>), as in Claude 5.5 "C…" signatures.
+function hasClaudeMarker(buf) {
+  let i = 0;
+  if (buf[0] === 0x08) {
+    i = 1;
+    while (i < buf.length && (buf[i] & 0x80)) i++;
+    i++;
+  }
+  return i < buf.length && buf[i] === CLAUDE_SIGNATURE_MARKER;
+}
+
+function readVarint(buf, i) {
+  let value = 0n;
+  for (let shift = 0n; shift < 70n && i < buf.length; shift += 7n) {
+    const byte = buf[i++];
+    value |= BigInt(byte & 0x7f) << shift;
+    if (byte < 0x80) return { value, next: i };
+  }
+  return null;
+}
+
+// A Claude signature is one protobuf message: every byte belongs to a field
+// with a valid tag and wire type, and length-delimited fields end inside the
+// buffer. The marker test alone only looks at the leading bytes; another
+// provider's opaque signature passes it whenever its own first byte happens
+// to be 0x12, and Anthropic then rejects the forwarded block.
+function isCompleteProtobufMessage(buf) {
+  let i = 0;
+  while (i < buf.length) {
+    const tag = readVarint(buf, i);
+    if (!tag || tag.value >> 3n === 0n) return false;
+    i = tag.next;
+    switch (Number(tag.value & 7n)) {
+      case 0: {
+        const v = readVarint(buf, i);
+        if (!v) return false;
+        i = v.next;
+        break;
+      }
+      case 1:
+        i += 8;
+        break;
+      case 2: {
+        const len = readVarint(buf, i);
+        if (!len || len.value > BigInt(buf.length - len.next)) return false;
+        i = len.next + Number(len.value);
+        break;
+      }
+      case 5:
+        i += 4;
+        break;
+      default:
+        return false;
+    }
+    if (i > buf.length) return false;
+  }
+  return true;
+}
+
+function isClaudeSignatureBytes(buf) {
+  return buf?.length > 0 && hasClaudeMarker(buf) && isCompleteProtobufMessage(buf);
 }
 
 export function hasClaudeSignaturePrefix(rawSignature) {
@@ -27,152 +83,35 @@ export function hasClaudeSignaturePrefix(rawSignature) {
   return sig.length > 0 && (sig[0] === "E" || sig[0] === "R");
 }
 
-function readVarint(buf, offset) {
-  let value = 0n;
-  let shift = 0n;
-  for (let i = offset; i < buf.length && i < offset + 10; i++) {
-    const byte = buf[i];
-    value |= BigInt(byte & 0x7f) << shift;
-    if (byte < 0x80) return { value, next: i + 1 };
-    shift += 7n;
-  }
-  throw new Error("malformed varint");
+function decodeBase64Strict(text) {
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(text)) return null;
+  if (/[+/]/.test(text) && /[-_]/.test(text)) return null;
+  const standard = text.replace(/-/g, "+").replace(/_/g, "/");
+  const decoded = Buffer.from(standard, "base64");
+  const canonical = decoded.toString("base64");
+  const expected = standard.includes("=") ? canonical : canonical.replace(/=+$/, "");
+  return standard === expected ? decoded : null;
 }
 
-// Walks top-level protobuf fields; throws on any malformed tag/length (strict like protowire).
-function walkProtobuf(buf, visit) {
-  let offset = 0;
-  while (offset < buf.length) {
-    const tag = readVarint(buf, offset);
-    offset = tag.next;
-    const num = Number(tag.value >> 3n);
-    const type = Number(tag.value & 7n);
-    if (num < 1) throw new Error("invalid field number");
-    if (type === WIRE.VARINT) {
-      const v = readVarint(buf, offset);
-      offset = v.next;
-      visit(num, type, v.value);
-    } else if (type === WIRE.BYTES) {
-      const len = readVarint(buf, offset);
-      const start = len.next;
-      const end = start + Number(len.value);
-      if (len.value > BigInt(buf.length) || end > buf.length) throw new Error("truncated bytes field");
-      offset = end;
-      visit(num, type, buf.subarray(start, end));
-    } else if (type === WIRE.FIXED64 || type === WIRE.FIXED32) {
-      const size = type === WIRE.FIXED64 ? 8 : 4;
-      if (offset + size > buf.length) throw new Error("truncated fixed field");
-      offset += size;
-      visit(num, type, null);
-    } else {
-      throw new Error(`unsupported wire type ${type}`);
-    }
-  }
-}
-
-function expectType(type, want, label) {
-  if (type !== want) throw new Error(`${label} has wrong wire type`);
-}
-
-function decodeUtf8(bytes, label) {
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    throw new Error(`${label} must be valid UTF-8`);
-  }
-}
-
-// Mirrors CLIProxyAPI inspectClaudeCAISPayload: envelope → container → channel block.
-function inspectClaudeCaisPayload(decoded) {
-  if (!decoded.length || decoded[0] !== CLAUDE_CAIS_MARKER) throw new Error("missing CAIS marker");
-
-  let envelopeVersion = 0n;
-  let container = null;
-  walkProtobuf(decoded, (num, type, value) => {
-    if (num === 1) { expectType(type, WIRE.VARINT, "envelope version"); envelopeVersion = value; }
-    else if (num === 2) { expectType(type, WIRE.BYTES, "container"); container = value; }
-    else if (num === 3) expectType(type, WIRE.VARINT, "trailer");
-  });
-  if (!container) throw new Error("missing container");
-
-  let channelBlock = null;
-  let containerSignatureLen = 0;
-  walkProtobuf(container, (num, type, value) => {
-    if (num === 1) { expectType(type, WIRE.BYTES, "channel block"); channelBlock = value; }
-    else if (num === 5) { expectType(type, WIRE.BYTES, "container signature"); containerSignatureLen = value.length; }
-  });
-  if (!channelBlock) throw new Error("missing channel block");
-
-  let haveChannelId = false;
-  let haveSignature = false;
-  let haveModelText = false;
-  let blockKind = "";
-  walkProtobuf(channelBlock, (num, type, value) => {
-    if (num === 1) { expectType(type, WIRE.VARINT, "channel_id"); haveChannelId = true; }
-    else if (num === 2 || num === 3 || num === 7) expectType(type, WIRE.VARINT, `channel field ${num}`);
-    else if (num === 5) {
-      expectType(type, WIRE.BYTES, "channel signature");
-      if (!value.length) throw new Error("empty channel signature");
-      haveSignature = true;
-    } else if (num === 6) {
-      expectType(type, WIRE.BYTES, "model_text");
-      const text = decodeUtf8(value, "model_text");
-      if (!text.startsWith(CLAUDE_CAIS_MODEL_TEXT_PREFIX)) throw new Error("model_text is not claude-*");
-      haveModelText = true;
-    } else if (num === 8) {
-      expectType(type, WIRE.BYTES, "block kind");
-      blockKind = decodeUtf8(value, "block kind");
-    } else if (num === 11) {
-      expectType(type, WIRE.BYTES, "context id");
-      if (!UUID_RE.test(decodeUtf8(value, "context id"))) throw new Error("context id is not a UUID");
-    }
-  });
-
-  const isCaqs = envelopeVersion >= BigInt(CLAUDE_CAQS_MIN_ENVELOPE_VERSION);
-  if (!haveSignature && isCaqs && containerSignatureLen > 0) haveSignature = true;
-  if (!haveChannelId) throw new Error("missing channel_id");
-  if (!haveSignature) throw new Error("missing signature bytes");
-  if (!isCaqs && !haveModelText) throw new Error("missing model_text");
-  if (isCaqs && !CLAUDE_CAQS_BLOCK_KINDS.has(blockKind)) throw new Error(`unexpected block kind "${blockKind}"`);
-}
-
-// Strict base64 (Go StdEncoding): rejects chars Buffer.from would silently skip.
-function decodeStrictBase64(sig) {
-  const decoded = Buffer.from(sig, "base64");
-  if (decoded.toString("base64") !== sig) return null;
-  return decoded;
-}
-
-function isValidClaudeCaisSignature(sig) {
-  const decoded = decodeStrictBase64(sig);
-  if (!decoded) return false;
-  try {
-    inspectClaudeCaisPayload(decoded);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-// Strict-ish: validates base64 layers + Claude marker byte (E/R) or full CAIS structure (C).
-export function isValidClaudeSignature(rawSignature) {
+// Preserve the encoded provider value; remove only legacy cache metadata.
+// Both encoding layers must be complete canonical padded or unpadded base64.
+export function normalizeClaudeSignature(rawSignature) {
+  if (typeof rawSignature !== "string" || rawSignature.length > MAX_CLAUDE_SIGNATURE_LEN) return null;
   const sig = stripCachePrefix(rawSignature);
-  if (!sig || sig.length > MAX_CLAUDE_SIGNATURE_LEN) return false;
+  if (!sig) return null;
 
   try {
-    if (sig[0] === "E") {
-      const decoded = Buffer.from(sig, "base64");
-      return decoded.length > 0 && decoded[0] === CLAUDE_SIGNATURE_MARKER;
-    }
-    if (sig[0] === "R") {
-      const outer = Buffer.from(sig, "base64");
-      if (!outer.length || outer[0] !== 0x45) return false; // 'E'
-      const inner = Buffer.from(outer.toString(), "base64");
-      return inner.length > 0 && inner[0] === CLAUDE_SIGNATURE_MARKER;
-    }
-    if (sig[0] === "C") return isValidClaudeCaisSignature(sig);
-    return false;
+    const decoded = decodeBase64Strict(sig);
+    if (!decoded?.length) return null;
+    if (isClaudeSignatureBytes(decoded)) return sig;
+    const outerText = decoded.toString("latin1");
+    const inner = decodeBase64Strict(outerText);
+    return isClaudeSignatureBytes(inner) ? sig : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isValidClaudeSignature(rawSignature) {
+  return normalizeClaudeSignature(rawSignature) !== null;
 }
