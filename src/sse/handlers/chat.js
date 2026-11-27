@@ -37,6 +37,7 @@ import { extractClientApiKey, getKeyAccessContext, enforceKeyAccess, filterAdapt
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 import { detectClientTool } from "open-sse/utils/clientDetector.js";
 import { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } from "@/shared/constants/cliTools.js";
+import { getNativeGeminiResponseProjection } from "open-sse/utils/streamHelpers.js";
 
 function getClaudeCompactModel({ headers, endpoint }, body) {
   const model = headers?.[CLAUDE_COMPACT_HEADER];
@@ -281,6 +282,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
     return handleComboChat({
       body,
       models: soloAugmented,
+      nativeResponseProjection: isNativeGeminiRequest(options) ? getNativeGeminiResponseProjection(clientRawRequest) : null,
       handleSingleModel: withCapacityAdapterStripping(
         (b, m) => handleSingleModelChat(b, m, context),
         adapterAdded
@@ -331,10 +333,10 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
           const next = deferUnsupported && deferred.has(m)
             ? { ...child, deferUnsupported: (attempts) => deferred.set(m, attempts) }
             : child;
-          const member = applyComboThinkingSuffix(m, comboSuffix);
-          if (!isPanel || !clientRawRequest) return handleSingleModelChat(b, member, next);
+          const member = m;
+          if (!isPanel || !clientRawRequest) return handleSingleModelChat(b, member, next, null, comboSuffix);
           const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-          return handleSingleModelChat(b, member, { ...next, clientRawRequest: { ...clientRawRequest, body: cleanBody } });
+          return handleSingleModelChat(b, member, { ...next, clientRawRequest: { ...clientRawRequest, body: cleanBody } }, null, comboSuffix);
         },
         log,
         comboName: modelStr,
@@ -368,8 +370,9 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
     nativeResponseProjection: isNativeGeminiRequest(options) ? getNativeGeminiResponseProjection(clientRawRequest) : null,
     handleSingleModel: withCapacityAdapterStripping(
       (b, m, defer, holdMs) => handleSingleModelChat(
-        b, adapterAdded.includes(m) ? m : applyComboThinkingSuffix(m, comboSuffix),
+        b, m,
         { ...child, deferUnsupported: defer || null, options: { ...options, holdForMs: holdMs } },
+        null, adapterAdded.includes(m) ? null : comboSuffix,
       ),
       adapterAdded
     ),
@@ -387,7 +390,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   });
 }
 
-async function handleSingleModelChat(body, modelStr, context, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, context, requestedModel = null, inheritedComboSuffix = null) {
   const { clientRawRequest, request, apiKey, comboLookup, path, options } = context;
   if (path?.has(modelStr)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Circular combo reference");
   if (comboLookup && Object.hasOwn(comboLookup, modelStr) && !modelStr.includes("/")) {
@@ -401,7 +404,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Invalid model format", options);
   }
 
-  const { provider, model } = modelInfo;
+  const { provider } = modelInfo;
+  const model = applyComboThinkingSuffix(modelInfo.model, inheritedComboSuffix);
 
   // Routing shown in the unified "▶" line (client model → provider/model)
 
