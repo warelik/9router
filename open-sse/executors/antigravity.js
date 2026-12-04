@@ -370,15 +370,13 @@ export class AntigravityExecutor extends BaseExecutor {
     if (Array.isArray(contents) && !isImageModel(args.model)) {
       const sessionId = args.credentials?._clientSessionId || args.body.request.sessionId;
       const model = args.body.model || args.model;
-      const lookups = new Map();
       const restored = await Promise.all(contents.map(async (content) => ({
         ...content,
         parts: await Promise.all((content.parts || []).map(async (part) => {
           const id = part.functionCall?.id;
           const signature = part.thoughtSignature;
           if (!id || (signature && signature !== DEFAULT_THINKING_AG_SIGNATURE && signature !== DEFAULT_THINKING_GEMINI_CLI_SIGNATURE)) return part;
-          if (!lookups.has(id)) lookups.set(id, getGeminiThoughtSignature(id, sessionId, model));
-          const saved = await lookups.get(id);
+          const saved = await getGeminiThoughtSignature(id, sessionId, model, part.functionCall);
           return saved ? { ...part, thoughtSignature: saved } : part;
         })),
       })));
@@ -671,7 +669,7 @@ export class AntigravityExecutor extends BaseExecutor {
       const modifiedParts = parts?.map(p => {
         if (!p.functionCall) return p;
         const callId = p.functionCall.id;
-        const cachedSig = callId ? getGeminiThoughtSignatureSync(callId, sessionId, body.model || model) : null;
+        const cachedSig = callId ? getGeminiThoughtSignatureSync(callId, sessionId, body.model || model, p.functionCall) : null;
         const callSig = p.thoughtSignature || cachedSig || (!firstFunctionCallSeen ? DEFAULT_THINKING_AG_SIGNATURE : undefined);
         firstFunctionCallSeen = true;
         if (callSig) {
