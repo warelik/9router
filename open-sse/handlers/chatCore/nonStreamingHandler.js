@@ -165,20 +165,21 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
         if (part.thought === true && part.text) reasoningContent += part.text;
         else if (part.text !== undefined) textContent += part.text;
         if (part.functionCall) {
-          const callId = part.functionCall.id || `call_${part.functionCall.name}_${Date.now()}_${toolCalls.length}`;
+          const call = part.functionCall;
+          const callId = call.id || `call_${call.name}_${Date.now()}_${toolCalls.length}`;
           // The call's own signature (or the one just before it) must come back with the call.
           if (turnSignature) {
-            storeGeminiThoughtSignature(callId, turnSignature, sessionId, response.modelVersion);
+            storeGeminiThoughtSignature(callId, turnSignature, sessionId, response.modelVersion, call);
             turnSignature = null;
           }
           if (serverParts.length) {
-            storeGeminiServerParts(callId, serverParts, serverPartsSessionId, response.modelVersion, turnScope);
+            storeGeminiServerParts(callId, serverParts, serverPartsSessionId, response.modelVersion, turnScope, call);
             serverParts.length = 0;
           }
           toolCalls.push({
             id: callId,
             type: "function",
-            function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args || {}) }
+            function: { name: call.name, arguments: JSON.stringify(call.args || {}) }
           });
         }
         // Handle inline image data (from image generation models)
