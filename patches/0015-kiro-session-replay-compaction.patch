@@ -1,0 +1,233 @@
+From 68d1c04ce2ed6da4b08eead09322d1b176d721cc Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Fri, 4 Dec 2026 07:35:01 +0000
+Subject: [PATCH] Fix Kiro replay clobbering compacted history
+
+---
+ open-sse/utils/kiroSessionReplay.js           |  41 ++++--
+ .../kiro-session-replay-compaction.test.js    | 118 ++++++++++++++++++
+ 2 files changed, 149 insertions(+), 10 deletions(-)
+ create mode 100644 tests/unit/kiro-session-replay-compaction.test.js
+
+diff --git a/open-sse/utils/kiroSessionReplay.js b/open-sse/utils/kiroSessionReplay.js
+index d758eed..f893180 100644
+--- a/open-sse/utils/kiroSessionReplay.js
++++ b/open-sse/utils/kiroSessionReplay.js
+@@ -1,3 +1,4 @@
++import crypto from "crypto";
+ import { MEMORY_CONFIG } from "../config/runtimeConfig.js";
+ 
+ const sessionStartStore = new Map();
+@@ -50,6 +51,18 @@ function canReplaceSessionStart(history, firstUserIndex) {
+   return firstUserIndex === 0 && !hasToolResults(history[firstUserIndex]);
+ }
+ 
++function fingerprintSessionStart(message) {
++  const raw = clone(message?.userInputMessage) || {};
++  delete raw.modelId;
++  return crypto.createHash("sha256").update(JSON.stringify(raw)).digest("hex");
++}
++
++function isContextSummary(message) {
++  const content = message?.userInputMessage?.content;
++  return typeof content === "string" && content.trimStart().startsWith("<CONTEXT_SUMMARY>") &&
++    content.includes("</CONTEXT_SUMMARY>");
++}
++
+ function rememberSessionStart(key, entry) {
+   if (sessionStartStore.size >= MAX_SESSION_STARTS) {
+     sessionStartStore.delete(sessionStartStore.keys().next().value);
+@@ -61,6 +74,7 @@ function rememberSessionStart(key, entry) {
+  * Preserve Kiro cacheability by freezing the first user message (`msg0`) for a
+  * session, replaying that exact message as the first history user on later
+  * turns, and injecting volatile current-time context only into the current turn.
++ * A rewritten first turn becomes the new frozen start instead of being overwritten.
+  */
+ export function applyKiroSessionReplay({
+   conversationId,
+@@ -77,11 +91,17 @@ export function applyKiroSessionReplay({
+   const baseHistory = clone(history) || [];
+   const baseCurrent = clone(currentMessage) || { userInputMessage: { content: "" } };
+ 
+-  if (existing && existing.modelId === modelId && existing.systemPrompt === systemPrompt) {
++  const firstUserIndex = findFirstUserIndex(baseHistory);
++  const replaceableSessionStart = canReplaceSessionStart(baseHistory, firstUserIndex);
++  const currentOnlyCompaction = existing && baseHistory.length === 0 && isContextSummary(baseCurrent) &&
++    fingerprintSessionStart(baseCurrent) !== existing.sessionStartFingerprint;
++
++  if (existing && existing.modelId === modelId && existing.systemPrompt === systemPrompt &&
++      !currentOnlyCompaction && (!replaceableSessionStart ||
++        fingerprintSessionStart(baseHistory[firstUserIndex]) === existing.sessionStartFingerprint)) {
+     existing.lastUsed = Date.now();
+-    const firstUserIndex = findFirstUserIndex(baseHistory);
+     const sessionStart = ensureUserMessageModelId(clone(existing.sessionStart), modelId);
+-    if (canReplaceSessionStart(baseHistory, firstUserIndex)) {
++    if (replaceableSessionStart) {
+       baseHistory[firstUserIndex] = sessionStart;
+     } else {
+       baseHistory.unshift(sessionStart);
+@@ -96,22 +116,22 @@ export function applyKiroSessionReplay({
+     };
+   }
+ 
+-  const firstUserIndex = findFirstUserIndex(baseHistory);
+   let sessionStart;
++  let sessionStartFingerprint;
+   let nextCurrent = ensureUserMessageModelId(baseCurrent, modelId);
+-  if (canReplaceSessionStart(baseHistory, firstUserIndex)) {
++  if (replaceableSessionStart) {
++    sessionStartFingerprint = fingerprintSessionStart(baseHistory[firstUserIndex]);
+     sessionStart = prefixUserMessage(baseHistory[firstUserIndex], contentPrefix, modelId);
+     baseHistory[firstUserIndex] = clone(sessionStart);
+     nextCurrent = prefixUserMessage(baseCurrent, currentContentPrefix, modelId);
+   } else if (firstUserIndex >= 0) {
+-    sessionStart = prefixUserMessage(
+-      { userInputMessage: { content: "", modelId } },
+-      contentPrefix,
+-      modelId
+-    );
++    const syntheticStart = { userInputMessage: { content: "", modelId } };
++    sessionStartFingerprint = fingerprintSessionStart(syntheticStart);
++    sessionStart = prefixUserMessage(syntheticStart, contentPrefix, modelId);
+     baseHistory.unshift(clone(sessionStart));
+     nextCurrent = prefixUserMessage(baseCurrent, currentContentPrefix, modelId);
+   } else {
++    sessionStartFingerprint = fingerprintSessionStart(baseCurrent);
+     sessionStart = prefixUserMessage(baseCurrent, contentPrefix, modelId);
+     nextCurrent = clone(sessionStart);
+   }
+@@ -119,6 +139,7 @@ export function applyKiroSessionReplay({
+   if (conversationId) {
+     rememberSessionStart(key, {
+       sessionStart: clone(sessionStart),
++      sessionStartFingerprint,
+       modelId,
+       systemPrompt,
+     });
+diff --git a/tests/unit/kiro-session-replay-compaction.test.js b/tests/unit/kiro-session-replay-compaction.test.js
+new file mode 100644
+index 0000000..ae2c3db
+--- /dev/null
++++ b/tests/unit/kiro-session-replay-compaction.test.js
+@@ -0,0 +1,118 @@
++import { beforeEach, describe, expect, it } from "vitest";
++import { claudeToKiroRequest } from "../../open-sse/translator/request/claude-to-kiro.js";
++import { applyKiroSessionReplay, clearKiroSessionReplayStore } from "../../open-sse/utils/kiroSessionReplay.js";
++import { clearSessionStore } from "../../open-sse/utils/sessionManager.js";
++
++const modelId = "claude-sonnet-5-5";
++const systemPrompt = "Stable system instructions";
++const original = "Task that preceded compaction";
++const summary = "<CONTEXT_SUMMARY>Continue the new task.</CONTEXT_SUMMARY>";
++const followUp = "Work on the current task";
++const time = (turn) => `[Context: Current time is 2026-12-04T07:0${turn}:00.000Z]`;
++const prefix = (turn) => `${systemPrompt}\n\n${time(turn)}`;
++const user = (content) => ({ userInputMessage: { content, modelId } });
++const assistant = { assistantResponseMessage: { content: "Understood" } };
++const replay = (turn, currentMessage, history = []) => applyKiroSessionReplay({
++  conversationId: "kiro-replay-compaction",
++  connectionId: "kiro-account",
++  modelId,
++  systemPrompt,
++  contentPrefix: prefix(turn),
++  currentContentPrefix: time(turn),
++  history,
++  currentMessage,
++});
++
++beforeEach(() => {
++  clearKiroSessionReplayStore();
++  clearSessionStore();
++});
++
++describe("Kiro session replay after compaction", () => {
++  it("replays the frozen first turn of append-only history", () => {
++    const first = replay(1, user(original));
++    const second = replay(2, user(followUp), [user(original), assistant]);
++
++    expect(first.currentMessage).toEqual(user(`${prefix(1)}\n\n${original}`));
++    expect(second.history).toEqual([first.currentMessage, assistant]);
++    expect(second.currentMessage).toEqual(user(`${time(2)}\n\n${followUp}`));
++    expect(second.replayed).toBe(true);
++  });
++
++  it("restores the frozen start for an ordinary stateless continuation", () => {
++    const first = replay(1, user(original));
++    const second = replay(2, user(followUp));
++
++    expect(second.history).toEqual([
++      first.currentMessage,
++      { assistantResponseMessage: { content: "..." } },
++    ]);
++    expect(second.currentMessage).toEqual(user(`${time(2)}\n\n${followUp}`));
++    expect(second.replayed).toBe(true);
++  });
++
++  it("freezes the rewritten history start in place of the old first turn", () => {
++    replay(1, user(original));
++    const history = [user(summary), assistant];
++    const compacted = replay(2, user(followUp), history);
++
++    expect(compacted.history).toEqual([user(`${prefix(2)}\n\n${summary}`), assistant]);
++    expect(JSON.stringify(compacted)).not.toContain(original);
++    expect(compacted.replayed).toBe(false);
++
++    const third = replay(3, user("Next turn"), [...history, user(followUp), assistant]);
++    expect(third.history[0]).toEqual(compacted.history[0]);
++    expect(JSON.stringify(third)).not.toContain(original);
++    expect(third.replayed).toBe(true);
++  });
++
++  it("freezes an explicit summary sent without history", () => {
++    replay(1, user(original));
++    const compacted = replay(2, user(summary));
++
++    expect(compacted.history).toEqual([]);
++    expect(compacted.currentMessage).toEqual(user(`${prefix(2)}\n\n${summary}`));
++    expect(JSON.stringify(compacted)).not.toContain(original);
++    expect(compacted.replayed).toBe(false);
++
++    const third = replay(3, user(followUp), [user(summary), assistant]);
++    expect(third.history[0]).toEqual(compacted.currentMessage);
++    expect(third.replayed).toBe(true);
++  });
++
++  it("does not replace a first history turn carrying tool results", () => {
++    const first = replay(1, user(original));
++    const result = user("Tool output");
++    result.userInputMessage.userInputMessageContext = {
++      toolResults: [{ toolUseId: "call-1", status: "success", content: [{ text: "kept" }] }],
++    };
++    const second = replay(2, user(followUp), [result, assistant]);
++
++    expect(second.history).toEqual([first.currentMessage, result, assistant]);
++    expect(second.currentMessage).toEqual(user(`${time(2)}\n\n${followUp}`));
++    expect(second.replayed).toBe(true);
++  });
++
++  it("preserves a compacted start in the Claude-to-Kiro target payload", () => {
++    const credentials = {
++      connectionId: "kiro-account",
++      rawHeaders: { "x-session-id": "kiro-claude-replay-compaction" },
++    };
++    const translate = (messages) => claudeToKiroRequest(modelId, {
++      system: systemPrompt,
++      messages,
++    }, true, credentials).conversationState;
++
++    const first = translate([{ role: "user", content: original }]);
++    const compacted = translate([
++      { role: "user", content: [{ type: "text", text: summary }] },
++      { role: "assistant", content: "Understood" },
++      { role: "user", content: followUp },
++    ]);
++
++    expect(compacted.conversationId).toBe(first.conversationId);
++    expect(compacted.history[0].userInputMessage.content).toContain(summary);
++    expect(compacted.currentMessage.userInputMessage.content).toContain(followUp);
++    expect(JSON.stringify(compacted)).not.toContain(original);
++  });
++});
+-- 
+2.55.0
+

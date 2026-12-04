@@ -92,6 +92,7 @@
     "tests/unit/provider-pricing-muse-wonder.test.js",
     "tests/unit/proxy-fetch-formdata-compat.test.js",
     "tests/unit/antigravity-prompt-rejection.test.js",
-    "tests/unit/gemini-long-decode.test.js"
+    "tests/unit/gemini-long-decode.test.js",
+    "tests/unit/kiro-session-replay-compaction.test.js"
   ]
 }
