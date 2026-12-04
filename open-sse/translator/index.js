@@ -70,7 +70,7 @@ function detectClientLastRole(body) {
 }
 
 // Translate request: source -> openai -> target
-export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, serverPartsTenant = null) {
+export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, serverPartsTenant = undefined) {
   ensureInitialized();
   let result = body;
   // Role the client actually ended on, before any translator drops an emptied turn.
@@ -108,6 +108,8 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   if (credentials) credentials._clientSessionId = clientSessionId;
   const conversationId = captureConversationId(result, credentials);
   if (credentials) {
+    if (serverPartsTenant === undefined) delete credentials._serverPartsTenant;
+    else credentials._serverPartsTenant = serverPartsTenant ?? null;
     credentials._geminiServerPartsSessionId = serverPartsTenant && conversationId
       ? JSON.stringify([serverPartsTenant, conversationId])
       : null;
