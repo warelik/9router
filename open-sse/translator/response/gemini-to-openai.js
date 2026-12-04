@@ -20,15 +20,16 @@ function emitFunctionCall(functionCall, state, signature = null) {
   // Restore original tool name from mapping (AG cloaking)
   const fcName = state.toolNameMap ? resolveToolName(rawName, state.toolNameMap).name : rawName;
   const fcArgs = functionCall.args || {};
+  const call = { name: fcName, args: functionCall.args };
   const toolCallIndex = state.functionIndex++;
   const callId = functionCall.id || `${fcName}-${Date.now()}-${toolCallIndex}`;
   if (signature) {
-    storeGeminiThoughtSignature(callId, signature, state.sessionId, state.model);
+    storeGeminiThoughtSignature(callId, signature, state.sessionId, state.model, call);
   }
   // Server-side parts accumulated so far in this turn belong to this call: they
   // must be replayed verbatim ahead of its functionCall on later requests.
   if (state.geminiServerParts?.length) {
-    storeGeminiServerParts(callId, state.geminiServerParts, state.serverPartsSessionId, state.model, state.turnScope);
+    storeGeminiServerParts(callId, state.geminiServerParts, state.serverPartsSessionId, state.model, state.turnScope, call);
     state.geminiServerParts = [];
   }
   const toolCall = {
