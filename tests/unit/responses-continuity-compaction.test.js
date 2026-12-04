@@ -25,7 +25,7 @@ vi.mock("../../open-sse/handlers/chatCore/streamingHandler.js", () => ({
   handleStreamingResponse: async () => ({ success: true }),
 }));
 vi.mock("@/lib/usageDb.js", () => ({
-  trackPendingRequest: vi.fn(), appendRequestLog: async () => {}, saveRequestDetail: async () => {},
+  trackPendingRequest: vi.fn(), appendRequestLog: async () => {}, saveRequestDetail: async () => {}, saveRequestUsage: async () => {},
 }));
 
 const compact = { type: "compaction", id: "cmp_fixture", encrypted_content: "opaque-fixture-content" };
@@ -41,7 +41,7 @@ const upstreamResponse = (status, data) => new Response(JSON.stringify(data), {
   status, headers: { "content-type": "application/json" },
 });
 
-function send(provider, model, body, data = {}) {
+function send(provider, model, body, data = {}, options = {}) {
   return handleChatCore({
     body: structuredClone({ ...body, model }),
     modelInfo: { provider, model },
@@ -50,6 +50,7 @@ function send(provider, model, body, data = {}) {
       providerSpecificData: { baseUrl: "https://wire.example.invalid/v1", ...data },
     },
     connectionId: "fixture-connection",
+    ...options,
   });
 }
 
@@ -132,4 +133,76 @@ it("surfaces Muse's own rejection instead of retrying an emptied compaction item
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(upstreamBody().input[0]).toEqual(compact);
   expect(upstreamBody().previous_response_id).toBe(ref);
+});
+
+const codexModel = "gpt-6.2-sol";
+const codexCompact = (input = [user(summary)], extra = {}) => ({ _compact: true, stream: false, input, ...extra });
+const frame = (type, payload) => `event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`;
+const mockCodexStream = (items, terminal = true) => new Response(
+  frame("response.created", { response: { id: "resp_fixture", created_at: 1700000000 } })
+  + items.map((item, index) => frame("response.output_item.done", { output_index: index, item })).join("")
+  + (terminal ? frame("response.completed", { response: {
+    id: "resp_fixture", status: "completed", output: items,
+    usage: { input_tokens: 4, output_tokens: 3, total_tokens: 7 },
+  } }) : ""),
+  { headers: { "content-type": "text/event-stream" } },
+);
+
+it("returns a compacted JSON response without rewriting the native checkpoint", async () => {
+  fetch.mockResolvedValueOnce(mockCodexStream([compact]));
+  const onRequestSuccess = vi.fn();
+  const result = await send("codex", codexModel, codexCompact(), {}, { onRequestSuccess });
+  expect(result.success).toBe(true);
+  expect(await result.response.json()).toMatchObject({
+    object: "response.compaction", id: "resp_fixture", created_at: 1700000000,
+    status: "completed", output: [compact], usage: { input_tokens: 4, output_tokens: 3, total_tokens: 7 },
+  });
+  expect(onRequestSuccess).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ["no checkpoint", [], true],
+  ["duplicate checkpoints", [compact, { ...compact, id: "cmp_second" }], true],
+  ["empty encrypted content", [{ ...compact, encrypted_content: "" }], true],
+  ["no completion", [compact], false],
+])("does not report success for Codex compact with %s", async (_label, items, terminal) => {
+  fetch.mockResolvedValueOnce(mockCodexStream(items, terminal));
+  const onRequestSuccess = vi.fn();
+  const result = await send("codex", codexModel, codexCompact(), {}, { onRequestSuccess });
+  expect(result).toMatchObject({ success: false, status: 502 });
+  expect(await result.response.text()).not.toContain(compact.encrypted_content);
+  expect(onRequestSuccess).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["previous response only", { previous_response_id: ref }],
+  ["an empty array", { input: [] }],
+  ["blank text", { input: " \n " }],
+  ["only a trigger", { input: [{ type: "compaction_trigger" }] }],
+  ["a malformed input", { input: { role: "user" } }],
+  ["Chat messages", { messages: [{ role: "user", content: summary }] }],
+])("rejects Codex compact with %s before dispatch", async (_label, input) => {
+  const execute = vi.spyOn(getExecutor("codex"), "execute");
+  const result = await send("codex", codexModel, { _compact: true, stream: false, ...input });
+  expect(result).toMatchObject({ success: false, status: 400 });
+  expect(result.error).toMatch(/input/i);
+  expect(execute).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("keeps the native streaming compaction event and terminal frame", async () => {
+  const { handleStreamingResponse } = await vi.importActual("../../open-sse/handlers/chatCore/streamingHandler.js");
+  const { createStreamController } = await import("../../open-sse/utils/streamHandler.js");
+  const provider = "codex";
+  const format = "openai-responses";
+  const result = await handleStreamingResponse({
+    providerResponse: mockCodexStream([compact]), provider, model: codexModel,
+    sourceFormat: format, targetFormat: format, stream: true,
+    body: codexCompact(undefined, { stream: true }), requestStartTime: Date.now(),
+    connectionId: "fixture-connection", streamController: createStreamController({ provider, model: codexModel }),
+  });
+  const events = (await result.response.text()).split("\n")
+    .filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(6)));
+  expect(events.find((event) => event.type === "response.output_item.done")?.item).toEqual(compact);
+  expect(events.some((event) => event.type === "response.completed")).toBe(true);
 });
