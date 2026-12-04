@@ -283,6 +283,7 @@ export class CodexExecutor extends BaseExecutor {
   constructor() {
     super("codex", PROVIDERS.codex);
     this._currentSessionId = null;
+    this._compactBodies = new WeakSet();
   }
 
   /**
@@ -312,9 +313,9 @@ export class CodexExecutor extends BaseExecutor {
     return headers;
   }
 
-  buildUrl(model, stream, urlIndex = 0, credentials = null) {
+  buildUrl(model, stream, urlIndex = 0, credentials = null, body = null) {
     const base = super.buildUrl(model, stream, urlIndex, credentials);
-    return this._isCompact ? `${base}/compact` : base;
+    return body?._compact || this._compactBodies.has(body) ? `${base}/compact` : base;
   }
 
   async refreshCredentials(credentials, log) {
@@ -608,7 +609,8 @@ export class CodexExecutor extends BaseExecutor {
    * Image fetching is handled separately in prefetchImages() so this stays sync.
    */
   transformRequest(model, body, stream, credentials) {
-    this._isCompact = !!body._compact;
+    // A retry receives the same body after the internal marker has been removed.
+    if (body._compact) this._compactBodies.add(body);
     delete body._compact;
     // Resolve conversation-stable session_id (priority: body → assistant-text → workspace → machine)
     this._currentSessionId = resolveCacheSessionId(body, credentials);
@@ -626,7 +628,7 @@ export class CodexExecutor extends BaseExecutor {
     // History with hosted web_search_call items requires the tool to be declared;
     // otherwise upstream answers 200 with a terminal SSE error. The /compact
     // endpoint was not observed failing this way, so its request is left unchanged.
-    const hasHostedSearchHistory = !this._isCompact && Array.isArray(body.input)
+    const hasHostedSearchHistory = !this._compactBodies.has(body) && Array.isArray(body.input)
       && body.input.some(item => item?.type === RESPONSES_ITEM.WEB_SEARCH_CALL);
     if ((autoWebSearch || hasHostedSearchHistory)
       && !body.tools?.some?.(tool => tool?.type === RESPONSES_TOOL.WEB_SEARCH)) {
