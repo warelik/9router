@@ -83,7 +83,7 @@ describe("server-side tool parts are bound to session and scope", () => {
   it("leaves the opaque thought-signature cache compatible", () => {
     store.storeGeminiThoughtSignature("call_x", "opaque-sig", "session-a", MODEL);
     expect(store.getGeminiThoughtSignatureSync("call_x", "session-a", MODEL)).toBe("opaque-sig");
-    expect(store.getGeminiThoughtSignatureSync("call_x", null, MODEL)).toBe("opaque-sig");
+    expect(store.getGeminiThoughtSignatureSync("call_x", null, MODEL)).toBeNull();
   });
 });
 

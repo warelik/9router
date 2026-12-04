@@ -381,6 +381,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
     comboStrategy,
     comboStickyLimit,
     sessionId,
+    tenant: options.serverPartsTenant,
     smartPolicy: comboCfg.smartPolicy || "smart",
     sessionSticky: comboCfg.sessionSticky !== false,
     confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
