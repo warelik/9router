@@ -1,0 +1,362 @@
+From baa20741262e69478fb1721b41bd1f14699869a2 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Fri, 4 Dec 2026 13:24:30 +0000
+Subject: [PATCH] Adapt Codex compaction to native Responses V2
+
+---
+ open-sse/executors/codex.js                   | 19 +++--
+ open-sse/handlers/chatCore.js                 |  8 +-
+ .../handlers/chatCore/sseToJsonHandler.js     | 10 ++-
+ open-sse/translator/schema/blocks.js          |  1 +
+ tests/unit/codex-compact-routing.test.js      | 53 ++++++++++---
+ .../unit/codex-hosted-search-history.test.js  |  6 +-
+ .../responses-continuity-compaction.test.js   | 77 ++++++++++++++++++-
+ 7 files changed, 146 insertions(+), 28 deletions(-)
+
+diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
+index 7e4304e..eaba0ac 100644
+--- a/open-sse/executors/codex.js
++++ b/open-sse/executors/codex.js
+@@ -243,11 +243,6 @@ export class CodexExecutor extends BaseExecutor {
+     return headers;
+   }
+ 
+-  buildUrl(model, stream, urlIndex = 0, credentials = null, body = null) {
+-    const base = super.buildUrl(model, stream, urlIndex, credentials);
+-    return body?._compact || this._compactBodies.has(body) ? `${base}/compact` : base;
+-  }
+-
+   async refreshCredentials(credentials, log) {
+     if (!credentials?.refreshToken) return null;
+     return refreshProviderCredentials("codex", credentials, log);
+@@ -463,7 +458,7 @@ export class CodexExecutor extends BaseExecutor {
+    */
+   transformRequest(model, body, stream, credentials) {
+     // A retry receives the same body after the internal marker has been removed.
+-    if (body._compact) this._compactBodies.add(body);
++    if (body._compact === true) this._compactBodies.add(body);
+     delete body._compact;
+     // Resolve conversation-stable session_id (priority: body → assistant-text → workspace → machine)
+     this._currentSessionId = resolveCacheSessionId(body, credentials);
+@@ -478,10 +473,8 @@ export class CodexExecutor extends BaseExecutor {
+     // Register hosted search before choosing transport; Lite cannot execute it.
+     const autoWebSearch = body._autoCodexWebSearch === true;
+     delete body._autoCodexWebSearch;
+-    // History with hosted web_search_call items requires the tool to be declared;
+-    // otherwise upstream answers 200 with a terminal SSE error. The /compact
+-    // endpoint was not observed failing this way, so its request is left unchanged.
+-    const hasHostedSearchHistory = !this._compactBodies.has(body) && Array.isArray(body.input)
++    // History with hosted web_search_call items requires the tool on the Responses wire.
++    const hasHostedSearchHistory = Array.isArray(body.input)
+       && body.input.some(item => item?.type === RESPONSES_ITEM.WEB_SEARCH_CALL);
+     if ((autoWebSearch || hasHostedSearchHistory)
+       && !body.tools?.some?.(tool => tool?.type === RESPONSES_TOOL.WEB_SEARCH)) {
+@@ -618,6 +611,12 @@ export class CodexExecutor extends BaseExecutor {
+       if (!RESPONSES_API_ALLOWLIST.has(k)) delete body[k];
+     }
+ 
++    // ChatGPT Codex compacts on the normal Responses stream, after the history prefix.
++    if (this._compactBodies.has(body) && Array.isArray(body.input)) {
++      body.input = [...body.input.filter(item => item?.type !== RESPONSES_ITEM.COMPACTION_TRIGGER),
++        { type: RESPONSES_ITEM.COMPACTION_TRIGGER }];
++    }
++
+     return body;
+   }
+ }
+diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
+index 61eeb31..a3c34b2 100644
+--- a/open-sse/handlers/chatCore.js
++++ b/open-sse/handlers/chatCore.js
+@@ -196,6 +196,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+   const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model);
+   if (clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
+   reqLogger.logRawRequest(body);
++  const codexCompact = provider === "codex" && body?._compact === true;
++  if (codexCompact && (sourceFormat !== FORMATS.OPENAI_RESPONSES
++    || !(typeof body.input === "string" ? body.input.trim().length > 0
++      : Array.isArray(body.input) && body.input.some(item => item != null && item.type !== RESPONSES_ITEM.COMPACTION_TRIGGER)))) {
++    return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Codex compaction requires the full Responses input history.");
++  }
+   if (sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat !== FORMATS.OPENAI_RESPONSES
+     && Array.isArray(body.input) && body.input.some(item => item?.type === RESPONSES_ITEM.COMPACTION)) {
+     return createErrorResult(HTTP_STATUS.BAD_REQUEST,
+@@ -611,7 +617,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+   // non-stream OpenAI/native client behind a Responses upstream must also take
+   // this path — handleForcedSSEToJson returns null when the body is not SSE.
+   if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
+-    const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog });
++    const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog, codexCompact });
+     if (result) { streamController.handleComplete(); return result; }
+   }
+ 
+diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
+index f243ddc..56f5bae 100644
+--- a/open-sse/handlers/chatCore/sseToJsonHandler.js
++++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
+@@ -188,7 +188,7 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
+  * Handle case: provider forced streaming but client wants JSON.
+  * Supports both Codex/Responses API SSE and standard Chat Completions SSE.
+  */
+-export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, appendLog, reqTag, log }) {
++export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, appendLog, reqTag, log, codexCompact = false }) {
+   const contentType = providerResponse.headers.get("content-type") || "";
+   const isSSE = contentType.includes("text/event-stream") || (contentType === "" && isResponsesProvider(provider));
+   if (!isSSE) return null; // not handled here
+@@ -209,6 +209,14 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
+   if (isCodexResponsesApi) {
+     try {
+       const jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
++      if (codexCompact) {
++        const checkpoints = jsonResponse.output.filter(item => item?.type === RESPONSES_ITEM.COMPACTION);
++        if (jsonResponse.status !== "completed" || checkpoints.length !== 1
++          || typeof checkpoints[0].encrypted_content !== "string" || !checkpoints[0].encrypted_content) {
++          return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Codex compaction did not return a checkpoint");
++        }
++        jsonResponse.object = "response.compaction";
++      }
+       if (onRequestSuccess) await onRequestSuccess();
+ 
+       const usage = jsonResponse.usage || {};
+diff --git a/open-sse/translator/schema/blocks.js b/open-sse/translator/schema/blocks.js
+index 786d60c..cd392bf 100644
+--- a/open-sse/translator/schema/blocks.js
++++ b/open-sse/translator/schema/blocks.js
+@@ -43,6 +43,7 @@ export const RESPONSES_ITEM = {
+   WEB_SEARCH_CALL: "web_search_call",
+   ADDITIONAL_TOOLS: "additional_tools",
+   COMPACTION: "compaction",
++  COMPACTION_TRIGGER: "compaction_trigger",
+   REASONING: "reasoning",
+   OUTPUT_TEXT: "output_text",
+   INPUT_TEXT: "input_text",
+diff --git a/tests/unit/codex-compact-routing.test.js b/tests/unit/codex-compact-routing.test.js
+index ffa60ee..f29e4da 100644
+--- a/tests/unit/codex-compact-routing.test.js
++++ b/tests/unit/codex-compact-routing.test.js
+@@ -4,24 +4,36 @@ import * as proxy from "../../open-sse/utils/proxyFetch.js";
+ 
+ const model = "gpt-6.1-sol";
+ const routes = (fetch) => fetch.mock.calls.map(([url]) => new URL(url).pathname.replace("/backend-api/codex", ""));
++const wire = (fetch, index) => JSON.parse(fetch.mock.calls[index][1].body);
+ const normal = "/responses";
+-const compact = "/responses/compact";
++const trigger = { type: "compaction_trigger" };
++const isTrigger = (item) => item?.type === trigger.type;
++const userMessage = { type: "message", role: "user", content: [{ type: "input_text", text: "current request" }] };
+ const send = (executor, connectionId, extra = {}) => executor.execute({
+   model, body: { model, input: "current request", ...extra }, stream: true,
+   credentials: { connectionId, accessToken: "fixture-token" },
+ });
+ 
++function expectCompactWire(body) {
++  expect(body.input.filter(isTrigger)).toEqual([trigger]);
++  expect(body.input.at(-1)).toEqual(trigger);
++  expect(body).not.toHaveProperty("_compact");
++}
++
+ afterEach(() => vi.restoreAllMocks());
+ 
+-it("selects the endpoint of the current Codex request, not the preceding one", async () => {
++it("adapts only the compact request in an ordinary–compact–ordinary sequence", async () => {
+   const fetch = vi.spyOn(proxy, "proxyAwareFetch").mockImplementation(async () => new Response(null));
+   const executor = new CodexExecutor();
+   await send(executor, "one");
+   await send(executor, "two", { _compact: true });
+   await send(executor, "three");
+-  expect(routes(fetch)).toEqual([normal, compact, normal]);
+-  expect(executor.buildUrl(model, true)).toMatch(/\/responses$/);
+-  for (const [, init] of fetch.mock.calls) expect(JSON.parse(init.body)).not.toHaveProperty("_compact");
++  expect(routes(fetch)).toEqual([normal, normal, normal]);
++  expect(wire(fetch, 0).input.some(isTrigger)).toBe(false);
++  expectCompactWire(wire(fetch, 1));
++  expect(wire(fetch, 1).input[0].type).toBe("additional_tools");
++  expect(wire(fetch, 1).input).toContainEqual(userMessage);
++  expect(wire(fetch, 2).input.some(isTrigger)).toBe(false);
+ });
+ 
+ it("does not borrow compact mode between overlapping sends", async () => {
+@@ -39,10 +51,12 @@ it("does not borrow compact mode between overlapping sends", async () => {
+     release.resolve(new Response(null));
+     await first;
+   }
+-  expect(routes(fetch)).toEqual([compact, normal]);
++  expect(routes(fetch)).toEqual([normal, normal]);
++  expectCompactWire(wire(fetch, 0));
++  expect(wire(fetch, 1).input.some(isTrigger)).toBe(false);
+ });
+ 
+-it.each(["http", "sse"])("keeps compact URL and tool policy on a %s retry", async (layer) => {
++it.each(["http", "sse"])("keeps exactly one compact trigger on a %s retry", async (layer) => {
+   const initial = layer === "http"
+     ? new Response(null, { status: 502 })
+     : new Response('event: error\ndata: {"type":"error","error":{"type":"server_is_overloaded","message":"overloaded"}}\n\n', {
+@@ -54,13 +68,30 @@ it.each(["http", "sse"])("keeps compact URL and tool policy on a %s retry", asyn
+   executor.config = { ...executor.config, retry: { 502: { attempts: 1, delayMs: 0 }, 503: { attempts: 1, delayMs: 0 } } };
+   const result = await send(executor, `retry-${layer}`, {
+     _compact: true,
+-    input: [{ role: "user", content: [{ type: "input_text", text: "compact now" }] }, { type: "web_search_call", status: "completed" }],
++    input: [userMessage, { type: "web_search_call", status: "completed" }],
+   });
+   expect(result.response.status).toBe(200);
+-  expect(routes(fetch)).toEqual([compact, compact]);
++  expect(routes(fetch)).toEqual([normal, normal]);
+   for (const [, init] of fetch.mock.calls) {
+     const body = JSON.parse(init.body);
+-    expect(body).not.toHaveProperty("_compact");
+-    expect(body.tools ?? []).not.toContainEqual({ type: "web_search" });
++    expectCompactWire(body);
++    expect(body.tools.filter((tool) => tool.type === "web_search")).toHaveLength(1);
++    expect(init.headers["x-openai-internal-codex-responses-lite"]).toBeUndefined();
+   }
+ });
++
++it("moves a duplicate or misplaced trigger to one final item only for the compact adapter", async () => {
++  const fetch = vi.spyOn(proxy, "proxyAwareFetch").mockImplementation(async () => new Response(null));
++  const executor = new CodexExecutor();
++  await send(executor, "compact", { _compact: true, input: [trigger, userMessage, trigger] });
++  expectCompactWire(wire(fetch, 0));
++  expect(wire(fetch, 0).input.at(-2)).toEqual(userMessage);
++  expect(routes(fetch)).toEqual([normal]);
++});
++
++it("leaves a client-supplied native trigger in ordinary Responses input", async () => {
++  const fetch = vi.spyOn(proxy, "proxyAwareFetch").mockImplementation(async () => new Response(null));
++  await send(new CodexExecutor(), "native", { input: [trigger, userMessage] });
++  expect(routes(fetch)).toEqual([normal]);
++  expect(wire(fetch, 0).input.slice(-2)).toEqual([trigger, userMessage]);
++});
+diff --git a/tests/unit/codex-hosted-search-history.test.js b/tests/unit/codex-hosted-search-history.test.js
+index 2b486fa..c5b7b77 100644
+--- a/tests/unit/codex-hosted-search-history.test.js
++++ b/tests/unit/codex-hosted-search-history.test.js
+@@ -71,7 +71,7 @@ describe("Codex hosted search history forces regular transport", () => {
+     expect(headers["x-openai-internal-codex-responses-lite"]).toBeUndefined();
+   });
+ 
+-  it("does not inject web_search into compact requests", () => {
++  it("declares web_search for compact history on the regular Responses wire", () => {
+     const executor = new CodexExecutor();
+     const body = executor.transformRequest("gpt-6.1-sol", {
+       model: "gpt-6.1-sol",
+@@ -82,9 +82,9 @@ describe("Codex hosted search history forces regular transport", () => {
+     }, true, credentials);
+ 
+     const tools = Array.isArray(body.tools) ? body.tools : [];
+-    expect(tools.some(t => t.type === "web_search")).toBe(false);
++    expect(tools.filter(t => t.type === "web_search")).toEqual([{ type: "web_search" }]);
+     const headers = executor.buildHeaders(credentials, true, null, "gpt-6.1-sol", body);
+-    expect(headers["x-openai-internal-codex-responses-lite"]).toBe("true");
++    expect(headers["x-openai-internal-codex-responses-lite"]).toBeUndefined();
+   });
+ 
+   it("declares web_search for non-Lite cx models too", () => {
+diff --git a/tests/unit/responses-continuity-compaction.test.js b/tests/unit/responses-continuity-compaction.test.js
+index 0a742ab..4a749a4 100644
+--- a/tests/unit/responses-continuity-compaction.test.js
++++ b/tests/unit/responses-continuity-compaction.test.js
+@@ -25,7 +25,7 @@ vi.mock("../../open-sse/handlers/chatCore/streamingHandler.js", () => ({
+   handleStreamingResponse: async () => ({ success: true }),
+ }));
+ vi.mock("@/lib/usageDb.js", () => ({
+-  trackPendingRequest: vi.fn(), appendRequestLog: async () => {}, saveRequestDetail: async () => {},
++  trackPendingRequest: vi.fn(), appendRequestLog: async () => {}, saveRequestDetail: async () => {}, saveRequestUsage: async () => {},
+ }));
+ 
+ const compact = { type: "compaction", id: "cmp_fixture", encrypted_content: "opaque-fixture-content" };
+@@ -41,7 +41,7 @@ const upstreamResponse = (status, data) => new Response(JSON.stringify(data), {
+   status, headers: { "content-type": "application/json" },
+ });
+ 
+-function send(provider, model, body, data = {}) {
++function send(provider, model, body, data = {}, options = {}) {
+   return handleChatCore({
+     body: structuredClone({ ...body, model }),
+     modelInfo: { provider, model },
+@@ -50,6 +50,7 @@ function send(provider, model, body, data = {}) {
+       providerSpecificData: { baseUrl: "https://wire.example.invalid/v1", ...data },
+     },
+     connectionId: "fixture-connection",
++    ...options,
+   });
+ }
+ 
+@@ -133,3 +134,75 @@ it("surfaces Muse's own rejection instead of retrying an emptied compaction item
+   expect(upstreamBody().input[0]).toEqual(compact);
+   expect(upstreamBody().previous_response_id).toBe(ref);
+ });
++
++const codexModel = "gpt-6.2-sol";
++const codexCompact = (input = [user(summary)], extra = {}) => ({ _compact: true, stream: false, input, ...extra });
++const frame = (type, payload) => `event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`;
++const mockCodexStream = (items, terminal = true) => new Response(
++  frame("response.created", { response: { id: "resp_fixture", created_at: 1700000000 } })
++  + items.map((item, index) => frame("response.output_item.done", { output_index: index, item })).join("")
++  + (terminal ? frame("response.completed", { response: {
++    id: "resp_fixture", status: "completed", output: items,
++    usage: { input_tokens: 4, output_tokens: 3, total_tokens: 7 },
++  } }) : ""),
++  { headers: { "content-type": "text/event-stream" } },
++);
++
++it("returns a compacted JSON response without rewriting the native checkpoint", async () => {
++  fetch.mockResolvedValueOnce(mockCodexStream([compact]));
++  const onRequestSuccess = vi.fn();
++  const result = await send("codex", codexModel, codexCompact(), {}, { onRequestSuccess });
++  expect(result.success).toBe(true);
++  expect(await result.response.json()).toMatchObject({
++    object: "response.compaction", id: "resp_fixture", created_at: 1700000000,
++    status: "completed", output: [compact], usage: { input_tokens: 4, output_tokens: 3, total_tokens: 7 },
++  });
++  expect(onRequestSuccess).toHaveBeenCalledOnce();
++});
++
++it.each([
++  ["no checkpoint", [], true],
++  ["duplicate checkpoints", [compact, { ...compact, id: "cmp_second" }], true],
++  ["empty encrypted content", [{ ...compact, encrypted_content: "" }], true],
++  ["no completion", [compact], false],
++])("does not report success for Codex compact with %s", async (_label, items, terminal) => {
++  fetch.mockResolvedValueOnce(mockCodexStream(items, terminal));
++  const onRequestSuccess = vi.fn();
++  const result = await send("codex", codexModel, codexCompact(), {}, { onRequestSuccess });
++  expect(result).toMatchObject({ success: false, status: 502 });
++  expect(await result.response.text()).not.toContain(compact.encrypted_content);
++  expect(onRequestSuccess).not.toHaveBeenCalled();
++});
++
++it.each([
++  ["previous response only", { previous_response_id: ref }],
++  ["an empty array", { input: [] }],
++  ["blank text", { input: " \n " }],
++  ["only a trigger", { input: [{ type: "compaction_trigger" }] }],
++  ["a malformed input", { input: { role: "user" } }],
++  ["Chat messages", { messages: [{ role: "user", content: summary }] }],
++])("rejects Codex compact with %s before dispatch", async (_label, input) => {
++  const execute = vi.spyOn(getExecutor("codex"), "execute");
++  const result = await send("codex", codexModel, { _compact: true, stream: false, ...input });
++  expect(result).toMatchObject({ success: false, status: 400 });
++  expect(result.error).toMatch(/input/i);
++  expect(execute).not.toHaveBeenCalled();
++  expect(fetch).not.toHaveBeenCalled();
++});
++
++it("keeps the native streaming compaction event and terminal frame", async () => {
++  const { handleStreamingResponse } = await vi.importActual("../../open-sse/handlers/chatCore/streamingHandler.js");
++  const { createStreamController } = await import("../../open-sse/utils/streamHandler.js");
++  const provider = "codex";
++  const format = "openai-responses";
++  const result = await handleStreamingResponse({
++    providerResponse: mockCodexStream([compact]), provider, model: codexModel,
++    sourceFormat: format, targetFormat: format, stream: true,
++    body: codexCompact(undefined, { stream: true }), requestStartTime: Date.now(),
++    connectionId: "fixture-connection", streamController: createStreamController({ provider, model: codexModel }),
++  });
++  const events = (await result.response.text()).split("\n")
++    .filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(6)));
++  expect(events.find((event) => event.type === "response.output_item.done")?.item).toEqual(compact);
++  expect(events.some((event) => event.type === "response.completed")).toBe(true);
++});
+-- 
+2.55.0
+
