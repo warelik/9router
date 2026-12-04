@@ -1,0 +1,920 @@
+From 994eb4ad30d95c13fbb68c47bb4bfba81a077c38 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Fri, 4 Dec 2026 11:10:49 +0000
+Subject: [PATCH] Preserve rewritten history and request-local compaction
+
+---
+ open-sse/executors/base.js                    |   2 +-
+ open-sse/executors/codex.js                   |  10 +-
+ open-sse/executors/deepseek-web.js            |  52 ++++---
+ open-sse/executors/muse.js                    |   7 +-
+ open-sse/executors/opencode-go.js             |   4 +-
+ open-sse/executors/opencode-zen.js            |   4 +-
+ open-sse/executors/opencode.js                |   4 +-
+ open-sse/executors/perplexity-web.js          | 134 ++++++++++++-----
+ open-sse/handlers/chatCore.js                 |   6 +
+ open-sse/translator/schema/blocks.js          |   1 +
+ tests/unit/codex-compact-routing.test.js      |  66 +++++++++
+ .../unit/deepseek-web-history-window.test.js  |  38 +++++
+ tests/unit/perplexity-web-compaction.test.js  |  75 ++++++++++
+ .../responses-continuity-compaction.test.js   | 135 ++++++++++++++++++
+ 14 files changed, 472 insertions(+), 66 deletions(-)
+ create mode 100644 tests/unit/codex-compact-routing.test.js
+ create mode 100644 tests/unit/deepseek-web-history-window.test.js
+ create mode 100644 tests/unit/perplexity-web-compaction.test.js
+ create mode 100644 tests/unit/responses-continuity-compaction.test.js
+
+diff --git a/open-sse/executors/base.js b/open-sse/executors/base.js
+index 109e0eb..ee68b26 100644
+--- a/open-sse/executors/base.js
++++ b/open-sse/executors/base.js
+@@ -126,7 +126,7 @@ export class BaseExecutor {
+     };
+ 
+     for (let urlIndex = 0; urlIndex < fallbackCount; urlIndex++) {
+-      const url = this.buildUrl(model, stream, urlIndex, credentials);
++      const url = this.buildUrl(model, stream, urlIndex, credentials, body);
+       const transformedBody = this.transformRequest(model, body, stream, credentials);
+       const headers = this.buildHeaders(credentials, stream, url, model, transformedBody);
+       // User per-provider override wins over registry headers (blocked names filtered at the API)
+diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
+index ee6f429..7e4304e 100644
+--- a/open-sse/executors/codex.js
++++ b/open-sse/executors/codex.js
+@@ -213,6 +213,7 @@ export class CodexExecutor extends BaseExecutor {
+   constructor() {
+     super("codex", PROVIDERS.codex);
+     this._currentSessionId = null;
++    this._compactBodies = new WeakSet();
+   }
+ 
+   /**
+@@ -242,9 +243,9 @@ export class CodexExecutor extends BaseExecutor {
+     return headers;
+   }
+ 
+-  buildUrl(model, stream, urlIndex = 0, credentials = null) {
++  buildUrl(model, stream, urlIndex = 0, credentials = null, body = null) {
+     const base = super.buildUrl(model, stream, urlIndex, credentials);
+-    return this._isCompact ? `${base}/compact` : base;
++    return body?._compact || this._compactBodies.has(body) ? `${base}/compact` : base;
+   }
+ 
+   async refreshCredentials(credentials, log) {
+@@ -461,7 +462,8 @@ export class CodexExecutor extends BaseExecutor {
+    * Image fetching is handled separately in prefetchImages() so this stays sync.
+    */
+   transformRequest(model, body, stream, credentials) {
+-    this._isCompact = !!body._compact;
++    // A retry receives the same body after the internal marker has been removed.
++    if (body._compact) this._compactBodies.add(body);
+     delete body._compact;
+     // Resolve conversation-stable session_id (priority: body → assistant-text → workspace → machine)
+     this._currentSessionId = resolveCacheSessionId(body, credentials);
+@@ -479,7 +481,7 @@ export class CodexExecutor extends BaseExecutor {
+     // History with hosted web_search_call items requires the tool to be declared;
+     // otherwise upstream answers 200 with a terminal SSE error. The /compact
+     // endpoint was not observed failing this way, so its request is left unchanged.
+-    const hasHostedSearchHistory = !this._isCompact && Array.isArray(body.input)
++    const hasHostedSearchHistory = !this._compactBodies.has(body) && Array.isArray(body.input)
+       && body.input.some(item => item?.type === RESPONSES_ITEM.WEB_SEARCH_CALL);
+     if ((autoWebSearch || hasHostedSearchHistory)
+       && !body.tools?.some?.(tool => tool?.type === RESPONSES_TOOL.WEB_SEARCH)) {
+diff --git a/open-sse/executors/deepseek-web.js b/open-sse/executors/deepseek-web.js
+index 264d972..aa191f7 100644
+--- a/open-sse/executors/deepseek-web.js
++++ b/open-sse/executors/deepseek-web.js
+@@ -3,6 +3,7 @@
+ // The web endpoint (`/api/v0/chat/completion`) accepts only a flat `prompt` string
+ // guarded by a DeepSeekHashV1 proof-of-work header; auth is the `userToken` from
+ // DeepSeek localStorage exchanged for a short-lived access token via /users/current.
++import { createHash } from "node:crypto";
+ import { BaseExecutor } from "./base.js";
+ import { ACCEPT_ENCODING } from "../utils/zstdCompat.js";
+ import { SSE_DONE, SSE_HEADERS_NO_BUFFER } from "../utils/sseConstants.js";
+@@ -506,9 +507,9 @@ const DEFAULT_AUTO_HISTORY_WINDOW = 20;
+  *
+  * The web endpoint takes only a `prompt` string, not a `messages` array. For a
+  * single-turn request we keep the minimal behavior — system prompt(s) + the last
+- * user message. For multi-turn, `historyWindow > 0` stitches the last N
+- * non-system messages into a role-tagged transcript (rolling-window memory);
+- * when unset we auto-apply a bounded window instead of dropping every earlier turn.
++ * user message. For multi-turn, the role-tagged transcript keeps the first
++ * user turn and fills the window with the most recent non-system turns.
++ * A one-turn window keeps both the first and latest turn when they differ.
+  */
+ export function messagesToPrompt(messages, historyWindow = 0) {
+   if (messages.length === 0) return "";
+@@ -547,6 +548,11 @@ export function messagesToPrompt(messages, historyWindow = 0) {
+ 
+   if (effectiveWindow > 0 && conversation.length > 1) {
+     const recent = conversation.slice(-effectiveWindow);
++    const firstUserIndex = conversation.findIndex((turn) => turn.role === "user");
++    if (firstUserIndex >= 0 && firstUserIndex < conversation.length - recent.length) {
++      if (recent.length > 1) recent.shift();
++      recent.unshift(conversation[firstUserIndex]);
++    }
+     const transcript = recent
+       .map((turn) =>
+         turn.role === "assistant"
+@@ -564,6 +570,22 @@ export function messagesToPrompt(messages, historyWindow = 0) {
+   return parts.join("\n\n").replace(/!\[.*?\]\(.*?\)/g, "");
+ }
+ 
++export function deepSeekSessionCacheKey(userToken, modelType, messages) {
++  const systemParts = [];
++  let firstUserText = "";
++  for (const message of messages) {
++    if (message.role === "system") {
++      const text = extractMessageText(message.content).trim();
++      if (text) systemParts.push(text);
++    } else if (message.role === "user" && !firstUserText) {
++      firstUserText = extractMessageText(message.content).trim();
++    }
++  }
++  return createHash("sha256")
++    .update(JSON.stringify([userToken, modelType, systemParts, firstUserText]))
++    .digest("hex");
++}
++
+ // ── DeepSeek API calls (Bearer token auth) ──────────────────────────────
+ 
+ async function acquireAccessToken(userToken, signal, log) {
+@@ -825,10 +847,9 @@ export class DeepSeekWebExecutor extends BaseExecutor {
+ 
+     const { modelType, thinkingEnabled, searchEnabled } = resolveModelOptions(model, bodyObj);
+ 
+-    // Per-connection memory config. Defaults preserve the legacy
+-    // fresh-session-per-request, last-user-message-only behavior.
+     const psd = rawCreds.providerSpecificData ?? {};
+     const persistSession = psd.persistSession === true;
++    const sessionKey = persistSession ? deepSeekSessionCacheKey(userToken, modelType, promptMessages) : null;
+     const historyWindow =
+       typeof psd.historyWindow === "number" && psd.historyWindow > 0 ? psd.historyWindow : 0;
+ 
+@@ -879,17 +900,14 @@ export class DeepSeekWebExecutor extends BaseExecutor {
+         return { resp, reqHeaders, requestPayload };
+       };
+ 
+-      // Acquire a session. With persistSession we reuse one upstream session per
+-      // userToken (rolling-window memory); otherwise we create a fresh one per
+-      // request (legacy behavior — dodges stale sessions when the user deletes
+-      // chats in the DeepSeek UI).
++      // Reuse a session only within the same account, model and current head.
+       const acquireSession = async () => {
+         if (persistSession) {
+-          const cached = sessionCache.get(userToken);
++          const cached = sessionCache.get(sessionKey);
+           if (cached) return { sessionId: cached.sessionId, reused: true };
+           const created = await createSession(accessToken, signal);
+           evictOldest(sessionCache);
+-          sessionCache.set(userToken, { sessionId: created, createdAt: Date.now() });
++          sessionCache.set(sessionKey, { sessionId: created, createdAt: Date.now() });
+           return { sessionId: created, reused: false };
+         }
+         return { sessionId: await createSession(accessToken, signal), reused: false };
+@@ -914,10 +932,10 @@ export class DeepSeekWebExecutor extends BaseExecutor {
+       // DeepSeek UI). Drop it, create a fresh session, and retry once.
+       if (!resp.ok && persistSession && reusedSession) {
+         log?.warn?.("DEEPSEEK-WEB", "Reused session failed — retrying with a fresh session");
+-        sessionCache.delete(userToken);
++        sessionCache.delete(sessionKey);
+         sessionId = await createSession(accessToken, signal);
+         evictOldest(sessionCache);
+-        sessionCache.set(userToken, { sessionId, createdAt: Date.now() });
++        sessionCache.set(sessionKey, { sessionId, createdAt: Date.now() });
+         reusedSession = false;
+         ({ resp, reqHeaders, requestPayload } = await performCompletion(sessionId));
+       }
+@@ -942,7 +960,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
+           /* ignore */
+         }
+ 
+-        if (persistSession) sessionCache.delete(userToken);
++        if (persistSession) sessionCache.delete(sessionKey);
+         deleteSessionOnDeepSeek(accessToken, sessionId).catch(() => {});
+         return {
+           response: errorResponse(status, errMsg),
+@@ -965,7 +983,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
+             if (parsed.code === 40003) {
+               tokenCache.delete(userToken);
+             }
+-            if (persistSession) sessionCache.delete(userToken);
++            if (persistSession) sessionCache.delete(sessionKey);
+             deleteSessionOnDeepSeek(accessToken, sessionId).catch(() => {});
+             return {
+               response: errorResponse(status, errMsg, parsed.code),
+@@ -1019,12 +1037,12 @@ export class DeepSeekWebExecutor extends BaseExecutor {
+         };
+         if (hasMalformedDeepSeekToolIntent(parsed.content, requestedTools)) {
+           log?.warn?.("DEEPSEEK-WEB", "Malformed tool envelope — retrying once with nonce binding");
+-          sessionCache.delete(userToken);
++          sessionCache.delete(sessionKey);
+           await deleteSessionOnDeepSeek(accessToken, sessionId).catch(() => {});
+           sessionId = await createSession(accessToken, signal);
+           if (persistSession) {
+             evictOldest(sessionCache);
+-            sessionCache.set(userToken, { sessionId, createdAt: Date.now() });
++            sessionCache.set(sessionKey, { sessionId, createdAt: Date.now() });
+           }
+           const repairPrompt = [
+             prompt,
+diff --git a/open-sse/executors/muse.js b/open-sse/executors/muse.js
+index 2bec85c..0359deb 100644
+--- a/open-sse/executors/muse.js
++++ b/open-sse/executors/muse.js
+@@ -1,6 +1,7 @@
+ import { createHash } from "node:crypto";
+ 
+ import { DefaultExecutor } from "./default.js";
++import { RESPONSES_ITEM } from "../translator/schema/blocks.js";
+ 
+ const FOREIGN_REASONING_ERROR = "reasoning `encrypted_content` was not issued to this caller";
+ const EXPIRED_REASONING_REFERENCE = /Referenced reasoning item '([^']+)' was not found or has expired/;
+@@ -36,8 +37,8 @@ function hasContent(item) {
+  * dropped because an anonymous empty reasoning item carries no usable state.
+  *
+  * When incompatibleHashes is provided, only payloads already known to be
+- * rejected for this caller are removed. Without it, every encrypted payload
+- * is removed for a recovery attempt after Meta has identified a mismatch.
++ * rejected for this caller are removed. A compaction item is never stripped:
++ * without its opaque payload it cannot carry the compacted history.
+  */
+ export function sanitizeMuseForeignReasoning(body, incompatibleHashes = null) {
+   if (!body || typeof body !== "object" || Array.isArray(body) || !Array.isArray(body.input)) {
+@@ -49,7 +50,7 @@ export function sanitizeMuseForeignReasoning(body, incompatibleHashes = null) {
+   const input = [];
+ 
+   for (const item of body.input) {
+-    if (!item || typeof item !== "object" || Array.isArray(item)) {
++    if (!item || typeof item !== "object" || Array.isArray(item) || item.type === RESPONSES_ITEM.COMPACTION) {
+       input.push(item);
+       continue;
+     }
+diff --git a/open-sse/executors/opencode-go.js b/open-sse/executors/opencode-go.js
+index 927fe6a..e9e1d62 100644
+--- a/open-sse/executors/opencode-go.js
++++ b/open-sse/executors/opencode-go.js
+@@ -1,5 +1,6 @@
+ import crypto from "node:crypto";
+ import { DefaultExecutor } from "./default.js";
++import { RESPONSES_ITEM } from "../translator/schema/blocks.js";
+ import { resolveSessionId } from "../utils/sessionManager.js";
+ import { getModelTargetFormat } from "../config/providerModels.js";
+ import { FORMATS } from "../translator/formats.js";
+@@ -91,7 +92,8 @@ function sanitizeResponsesItems(body) {
+     // Strip prior-turn reasoning items: Muse Spark contributor models route to
+     // an upstream Console backend where encrypted_content cannot be validated across
+     // rotated accounts or sessions, causing 400 "reasoning encrypted_content was not issued to this caller".
+-    if (item.type === "reasoning") return false;
++    if (item.type === RESPONSES_ITEM.REASONING) return false;
++    if (item.type === RESPONSES_ITEM.COMPACTION) return true;
+     delete item.encrypted_content;
+     delete item.reasoning_encrypted_content;
+     if (item.type === "function_call") {
+diff --git a/open-sse/executors/opencode-zen.js b/open-sse/executors/opencode-zen.js
+index c908f71..e64f5ef 100644
+--- a/open-sse/executors/opencode-zen.js
++++ b/open-sse/executors/opencode-zen.js
+@@ -1,5 +1,6 @@
+ import crypto from "node:crypto";
+ import { DefaultExecutor } from "./default.js";
++import { RESPONSES_ITEM } from "../translator/schema/blocks.js";
+ import { resolveSessionId } from "../utils/sessionManager.js";
+ import { isMuseSparkModel, isOpencodeFreeTierModel } from "../providers/models/helpers.js";
+ import {
+@@ -214,7 +215,8 @@ function sanitizeResponsesItems(body) {
+     // Strip prior-turn reasoning items: Muse Spark contributor models route to
+     // an upstream Console backend where encrypted_content cannot be validated across
+     // rotated accounts or sessions, causing 400 "reasoning encrypted_content was not issued to this caller".
+-    if (item.type === "reasoning") return false;
++    if (item.type === RESPONSES_ITEM.REASONING) return false;
++    if (item.type === RESPONSES_ITEM.COMPACTION) return true;
+     delete item.encrypted_content;
+     delete item.reasoning_encrypted_content;
+     if (item.type === "function_call") {
+diff --git a/open-sse/executors/opencode.js b/open-sse/executors/opencode.js
+index 91f616c..8189d8e 100644
+--- a/open-sse/executors/opencode.js
++++ b/open-sse/executors/opencode.js
+@@ -1,5 +1,6 @@
+ import crypto from "crypto";
+ import { BaseExecutor } from "./base.js";
++import { RESPONSES_ITEM } from "../translator/schema/blocks.js";
+ import { PROVIDERS } from "../config/providers.js";
+ import { MEMORY_CONFIG } from "../config/runtimeConfig.js";
+ import { getThinkingLevels } from "../providers/thinkingLevels.js";
+@@ -351,7 +352,8 @@ function sanitizeResponsesItems(body) {
+     // causes OpenAI to reject the referenced reasoning item as "not found or was deleted".
+     // Dropping prior reasoning items allows multi-turn conversations and tool-calling
+     // loops to succeed cleanly.
+-    if (item.type === "reasoning") return false;
++    if (item.type === RESPONSES_ITEM.REASONING) return false;
++    if (item.type === RESPONSES_ITEM.COMPACTION) return true;
+     delete item.encrypted_content;
+     delete item.reasoning_encrypted_content;
+     if (item.type === "function_call") {
+diff --git a/open-sse/executors/perplexity-web.js b/open-sse/executors/perplexity-web.js
+index 87d6457..6a16af1 100644
+--- a/open-sse/executors/perplexity-web.js
++++ b/open-sse/executors/perplexity-web.js
+@@ -1,3 +1,4 @@
++import { createHash } from "node:crypto";
+ import { BaseExecutor } from "./base.js";
+ import { PROVIDERS } from "../config/providers.js";
+ import { SSE_DONE, SSE_HEADERS_NO_BUFFER } from "../utils/sseConstants.js";
+@@ -31,25 +32,20 @@ const RESPONSE_TAG_RE = /<\/?response\b[^>]*>/gi;
+ const MULTI_SPACE = / {2,}/g;
+ const MULTI_NL = /\n{3,}/g;
+ 
++const MAX_QUERY_LENGTH = 96_000;
++const SEARCH_INSTRUCTION = "You have built-in web search. Answer questions directly using search results.";
+ const SESSION_MAX_AGE_MS = 3600_000;
+ const SESSION_MAX_ENTRIES = 200;
+ 
+ const sessionCache = new Map();
+ 
+-// FNV-1a hash for session key lookup
+-function sessionKey(history) {
+-  const parts = history.map((h) => `${h.role}:${h.content}`).join("\n");
+-  let hash = 0x811c9dc5;
+-  for (let i = 0; i < parts.length; i++) {
+-    hash ^= parts.charCodeAt(i);
+-    hash = (hash * 0x01000193) >>> 0;
+-  }
+-  return hash.toString(16).padStart(8, "0");
++function sessionKey(context, history) {
++  return createHash("sha256").update(JSON.stringify([context, history])).digest("hex");
+ }
+ 
+-function sessionLookup(history) {
+-  if (history.length === 0) return null;
+-  const key = sessionKey(history);
++function sessionLookup(context, history) {
++  if (!context || history.length === 0) return null;
++  const key = sessionKey(context, history);
+   const entry = sessionCache.get(key);
+   if (!entry) return null;
+   if (Date.now() - entry.ts > SESSION_MAX_AGE_MS) {
+@@ -59,10 +55,10 @@ function sessionLookup(history) {
+   return entry.backendUuid;
+ }
+ 
+-function sessionStore(history, currentMsg, responseText, backendUuid) {
+-  if (!backendUuid) return;
++function sessionStore(context, { history, currentMsg }, responseText, backendUuid) {
++  if (!context || !backendUuid) return;
+   const full = [...history, { role: "user", content: currentMsg }, { role: "assistant", content: responseText }];
+-  const key = sessionKey(full);
++  const key = sessionKey(context, full);
+   sessionCache.set(key, { backendUuid, ts: Date.now() });
+   if (sessionCache.size > SESSION_MAX_ENTRIES) {
+     let oldestKey = null;
+@@ -192,20 +188,72 @@ function formatToolsHint(tools) {
+   return `Available tools (reference only, cannot invoke):\n${lines.join("\n")}`;
+ }
+ 
++function jsonStringPrefix(value, budget) {
++  let end = 0;
++  for (const character of value) {
++    budget -= JSON.stringify(character).length - 2;
++    if (budget < 0) break;
++    end += character.length;
++  }
++  return value.slice(0, end);
++}
++
++function buildBoundedQuery({ systemMsg, history, currentMsg }, followUpUuid, toolsHint) {
++  if (followUpUuid) {
++    return { query: currentMsg.length <= MAX_QUERY_LENGTH ? currentMsg : null, complete: true };
++  }
++
++  const system = systemMsg.trim();
++  const question = currentMsg || !history.length ? { query: currentMsg } : {};
++  const full = JSON.stringify({
++    instructions: [system, toolsHint, SEARCH_INSTRUCTION].filter(Boolean),
++    ...(history.length ? { history } : {}),
++    ...question,
++  });
++  if (full.length <= MAX_QUERY_LENGTH) return { query: full, complete: true };
++
++  const instructions = [SEARCH_INSTRUCTION];
++  const kept = [];
++  let budget = MAX_QUERY_LENGTH - JSON.stringify({ instructions, ...question }).length;
++  if (budget < 0) return { query: null, complete: false };
++
++  const historyOverhead = ',"history":[]'.length;
++  const head = history[0];
++  if (head) {
++    const overhead = historyOverhead + JSON.stringify({ ...head, content: "" }).length;
++    const content = jsonStringPrefix(head.content, budget - overhead);
++    if (content) {
++      kept.push({ ...head, content });
++      budget -= overhead + JSON.stringify(content).length - 2;
++    }
++  }
++
++  if (system) {
++    const content = jsonStringPrefix(system, budget - 3);
++    if (content) {
++      instructions.unshift(content);
++      budget -= 1 + JSON.stringify(content).length;
++    }
++  }
++
++  const suffix = [];
++  for (let index = history.length - 1; index > 0; index--) {
++    const cost = JSON.stringify(history[index]).length + (kept.length || suffix.length ? 1 : historyOverhead);
++    if (cost > budget) break;
++    suffix.push(history[index]);
++    budget -= cost;
++  }
++  kept.push(...suffix.reverse());
++
++  if (toolsHint && JSON.stringify(toolsHint).length + 1 <= budget) {
++    instructions.splice(-1, 0, toolsHint);
++  }
++  const query = JSON.stringify({ instructions, ...(kept.length ? { history: kept } : {}), ...question });
++  return { query, complete: false };
++}
++
+ function buildQuery(parsed, followUpUuid, tools) {
+-  if (followUpUuid) return parsed.currentMsg;
+-  const obj = {};
+-  const instr = [];
+-  if (parsed.systemMsg.trim()) instr.push(parsed.systemMsg.trim());
+-  const toolsHint = formatToolsHint(tools);
+-  if (toolsHint) instr.push(toolsHint);
+-  instr.push("You have built-in web search. Answer questions directly using search results.");
+-  obj.instructions = instr;
+-  if (parsed.history.length > 0) obj.history = parsed.history;
+-  if (parsed.currentMsg) obj.query = parsed.currentMsg;
+-  else if (parsed.history.length === 0) obj.query = "";
+-  const json = JSON.stringify(obj);
+-  return json.length > 96000 ? json.slice(-96000) : json;
++  return buildBoundedQuery(parsed, followUpUuid, formatToolsHint(tools)).query;
+ }
+ 
+ async function* extractContent(eventStream, signal) {
+@@ -291,7 +339,7 @@ async function* extractContent(eventStream, signal) {
+   yield { delta: "", answer: fullAnswer, backendUuid: backendUuid ?? undefined, done: true };
+ }
+ 
+-function buildStreamingResponse(eventStream, model, cid, created, history, currentMsg, signal) {
++function buildStreamingResponse(eventStream, model, cid, created, rememberSession, signal) {
+   const encoder = new TextEncoder();
+   return new ReadableStream({
+     async start(controller) {
+@@ -340,7 +388,7 @@ function buildStreamingResponse(eventStream, model, cid, created, history, curre
+         })));
+         controller.enqueue(encoder.encode(SSE_DONE));
+ 
+-        sessionStore(history, currentMsg, cleanResponse(fullAnswer), respBackendUuid);
++        rememberSession(cleanResponse(fullAnswer), respBackendUuid);
+       } catch (err) {
+         controller.enqueue(encoder.encode(sseChunk({
+           id: cid, object: "chat.completion.chunk", created, model, system_fingerprint: null,
+@@ -354,7 +402,7 @@ function buildStreamingResponse(eventStream, model, cid, created, history, curre
+   });
+ }
+ 
+-async function buildNonStreamingResponse(eventStream, model, cid, created, history, currentMsg, signal) {
++async function buildNonStreamingResponse(eventStream, model, cid, created, currentMsg, rememberSession, signal) {
+   let fullAnswer = "";
+   let respBackendUuid = null;
+   const thinkingParts = [];
+@@ -372,7 +420,7 @@ async function buildNonStreamingResponse(eventStream, model, cid, created, histo
+   }
+ 
+   fullAnswer = cleanResponse(fullAnswer);
+-  sessionStore(history, currentMsg, fullAnswer, respBackendUuid);
++  rememberSession(fullAnswer, respBackendUuid);
+ 
+   const reasoningContent = thinkingParts.length > 0 ? thinkingParts.join("\n") : undefined;
+   const msg = { role: "assistant", content: fullAnswer };
+@@ -419,18 +467,28 @@ export class PerplexityWebExecutor extends BaseExecutor {
+     }
+ 
+     const parsed = parseOpenAIMessages(messages);
+-    const followUpUuid = sessionLookup(parsed.history);
++    const toolsHint = formatToolsHint(body?.tools);
++    const account = credentials.accessToken ? ["bearer", credentials.accessToken]
++      : credentials.apiKey ? ["cookie", credentials.apiKey] : null;
++    const context = credentials.connectionId || account
++      ? [credentials.connectionId ?? null, account, model, pplxMode, modelPref, parsed.systemMsg.trim(), toolsHint]
++      : null;
++    const followUpUuid = sessionLookup(context, parsed.history);
+     if (followUpUuid) log?.info?.("PPLX-WEB", `Session continue: ${followUpUuid.slice(0, 12)}...`);
+ 
+-    const query = buildQuery(parsed, followUpUuid, body?.tools);
+-    if (!query.trim()) {
++    const { query, complete } = buildBoundedQuery(parsed, followUpUuid, toolsHint);
++    if (!query?.trim()) {
++      const message = query === null ? `Current query exceeds the ${MAX_QUERY_LENGTH} character limit` : "Empty query after processing";
+       const errResp = new Response(JSON.stringify({
+-        error: { message: "Empty query after processing", type: "invalid_request" },
++        error: { message, type: "invalid_request" },
+       }), { status: 400, headers: { "Content-Type": "application/json" } });
+       return { response: errResp, url: PPLX_SSE_ENDPOINT, headers: {}, transformedBody: body };
+     }
+ 
+     const pplxBody = buildPplxRequestBody(query, pplxMode, modelPref, followUpUuid);
++    const rememberSession = (answer, uuid) => {
++      if (complete) sessionStore(context, parsed, answer, uuid);
++    };
+ 
+     const headers = {
+       "Content-Type": "application/json",
+@@ -488,13 +546,13 @@ export class PerplexityWebExecutor extends BaseExecutor {
+ 
+     let finalResponse;
+     if (stream) {
+-      const sseStream = buildStreamingResponse(response.body, model, cid, created, parsed.history, parsed.currentMsg, signal);
++      const sseStream = buildStreamingResponse(response.body, model, cid, created, rememberSession, signal);
+       finalResponse = new Response(sseStream, {
+         status: 200,
+         headers: { ...SSE_HEADERS_NO_BUFFER },
+       });
+     } else {
+-      finalResponse = await buildNonStreamingResponse(response.body, model, cid, created, parsed.history, parsed.currentMsg, signal);
++      finalResponse = await buildNonStreamingResponse(response.body, model, cid, created, parsed.currentMsg, rememberSession, signal);
+     }
+     return { response: finalResponse, url: PPLX_SSE_ENDPOINT, headers, transformedBody: pplxBody };
+   }
+diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
+index dd8b90e..e72f9f4 100644
+--- a/open-sse/handlers/chatCore.js
++++ b/open-sse/handlers/chatCore.js
+@@ -2,6 +2,7 @@ import { detectFormat, getTargetFormat, resolveTransport, supportsNativeGemini }
+ import { translateRequest } from "../translator/index.js";
+ import { applyThinking, applyNativeGeminiThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
+ import { FORMATS } from "../translator/formats.js";
++import { RESPONSES_ITEM } from "../translator/schema/blocks.js";
+ import { toPortableResponsesInput } from "../translator/formats/responsesApi.js";
+ import { hasUndeliverableAgentMessage, preparePortableCollaboration } from "../translator/concerns/portableCollaboration.js";
+ import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
+@@ -195,6 +196,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+   const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model);
+   if (clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
+   reqLogger.logRawRequest(body);
++  if (sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat !== FORMATS.OPENAI_RESPONSES
++    && Array.isArray(body.input) && body.input.some(item => item?.type === RESPONSES_ITEM.COMPACTION)) {
++    return createErrorResult(HTTP_STATUS.BAD_REQUEST,
++      "This history contains a Responses compaction item that cannot be translated to this provider's format. Use a Responses route or send a plaintext summary.");
++  }
+   // Reject opaque-only tasks before a translator or strict Responses transport drops their payload; readable mixed histories keep the provider's existing contract.
+   if (sourceFormat === FORMATS.OPENAI_RESPONSES
+     && (targetFormat !== FORMATS.OPENAI_RESPONSES || effectiveTransport?.quirks?.portableResponsesInput)
+diff --git a/open-sse/translator/schema/blocks.js b/open-sse/translator/schema/blocks.js
+index 6ed8d9e..786d60c 100644
+--- a/open-sse/translator/schema/blocks.js
++++ b/open-sse/translator/schema/blocks.js
+@@ -42,6 +42,7 @@ export const RESPONSES_ITEM = {
+   CUSTOM_TOOL_CALL_OUTPUT: "custom_tool_call_output",
+   WEB_SEARCH_CALL: "web_search_call",
+   ADDITIONAL_TOOLS: "additional_tools",
++  COMPACTION: "compaction",
+   REASONING: "reasoning",
+   OUTPUT_TEXT: "output_text",
+   INPUT_TEXT: "input_text",
+diff --git a/tests/unit/codex-compact-routing.test.js b/tests/unit/codex-compact-routing.test.js
+new file mode 100644
+index 0000000..ffa60ee
+--- /dev/null
++++ b/tests/unit/codex-compact-routing.test.js
+@@ -0,0 +1,66 @@
++import { afterEach, expect, it, vi } from "vitest";
++import { CodexExecutor } from "../../open-sse/executors/codex.js";
++import * as proxy from "../../open-sse/utils/proxyFetch.js";
++
++const model = "gpt-6.1-sol";
++const routes = (fetch) => fetch.mock.calls.map(([url]) => new URL(url).pathname.replace("/backend-api/codex", ""));
++const normal = "/responses";
++const compact = "/responses/compact";
++const send = (executor, connectionId, extra = {}) => executor.execute({
++  model, body: { model, input: "current request", ...extra }, stream: true,
++  credentials: { connectionId, accessToken: "fixture-token" },
++});
++
++afterEach(() => vi.restoreAllMocks());
++
++it("selects the endpoint of the current Codex request, not the preceding one", async () => {
++  const fetch = vi.spyOn(proxy, "proxyAwareFetch").mockImplementation(async () => new Response(null));
++  const executor = new CodexExecutor();
++  await send(executor, "one");
++  await send(executor, "two", { _compact: true });
++  await send(executor, "three");
++  expect(routes(fetch)).toEqual([normal, compact, normal]);
++  expect(executor.buildUrl(model, true)).toMatch(/\/responses$/);
++  for (const [, init] of fetch.mock.calls) expect(JSON.parse(init.body)).not.toHaveProperty("_compact");
++});
++
++it("does not borrow compact mode between overlapping sends", async () => {
++  const inFlight = Promise.withResolvers();
++  const release = Promise.withResolvers();
++  const fetch = vi.spyOn(proxy, "proxyAwareFetch")
++    .mockImplementationOnce(() => { inFlight.resolve(); return release.promise; })
++    .mockImplementation(async () => new Response(null));
++  const executor = new CodexExecutor();
++  const first = send(executor, "compact-connection", { _compact: true });
++  try {
++    await inFlight.promise;
++    await send(executor, "normal-connection");
++  } finally {
++    release.resolve(new Response(null));
++    await first;
++  }
++  expect(routes(fetch)).toEqual([compact, normal]);
++});
++
++it.each(["http", "sse"])("keeps compact URL and tool policy on a %s retry", async (layer) => {
++  const initial = layer === "http"
++    ? new Response(null, { status: 502 })
++    : new Response('event: error\ndata: {"type":"error","error":{"type":"server_is_overloaded","message":"overloaded"}}\n\n', {
++      headers: { "content-type": "text/event-stream" },
++    });
++  const fetch = vi.spyOn(proxy, "proxyAwareFetch").mockResolvedValueOnce(initial)
++    .mockImplementation(async () => new Response(null));
++  const executor = new CodexExecutor();
++  executor.config = { ...executor.config, retry: { 502: { attempts: 1, delayMs: 0 }, 503: { attempts: 1, delayMs: 0 } } };
++  const result = await send(executor, `retry-${layer}`, {
++    _compact: true,
++    input: [{ role: "user", content: [{ type: "input_text", text: "compact now" }] }, { type: "web_search_call", status: "completed" }],
++  });
++  expect(result.response.status).toBe(200);
++  expect(routes(fetch)).toEqual([compact, compact]);
++  for (const [, init] of fetch.mock.calls) {
++    const body = JSON.parse(init.body);
++    expect(body).not.toHaveProperty("_compact");
++    expect(body.tools ?? []).not.toContainEqual({ type: "web_search" });
++  }
++});
+diff --git a/tests/unit/deepseek-web-history-window.test.js b/tests/unit/deepseek-web-history-window.test.js
+new file mode 100644
+index 0000000..93ec320
+--- /dev/null
++++ b/tests/unit/deepseek-web-history-window.test.js
+@@ -0,0 +1,38 @@
++import { expect, it } from "vitest";
++import { deepSeekSessionCacheKey as key, messagesToPrompt } from "../../open-sse/executors/deepseek-web.js";
++
++const user = (content) => ({ role: "user", content });
++const assistant = (content) => ({ role: "assistant", content });
++const system = (content) => ({ role: "system", content });
++const summary = "<CONTEXT_SUMMARY>Current goal.</CONTEXT_SUMMARY>";
++
++it("retains the first user turn at and over the default window boundary", () => {
++  const head = [system("System first"), user(summary)];
++  const tail = Array.from({ length: 20 }, (_, i) => (i % 2 ? user : assistant)(`tail-${i}`));
++  const atLimit = messagesToPrompt([...head, ...tail.slice(0, 19)]);
++  const overLimit = messagesToPrompt([...head, ...tail]);
++  expect(atLimit).toContain("Assistant: tail-0");
++  expect(overLimit.startsWith(`System first\n\nUser: ${summary}`)).toBe(true);
++  expect(overLimit).not.toContain("Assistant: tail-0");
++  expect(overLimit).toContain("User: tail-19");
++  expect(atLimit.split(summary)).toHaveLength(2);
++  expect(overLimit.split(summary)).toHaveLength(2);
++});
++
++it("keeps a plain first user task and the latest turn even with a one-message window", () => {
++  const head = user("Initial task without a summary tag");
++  expect(messagesToPrompt([head], 1)).toBe(head.content);
++  expect(messagesToPrompt([head, assistant("ack"), user("continue")], 1))
++    .toBe(`User: ${head.content}\n\nUser: continue`);
++});
++
++it("scopes the persistent session to account, model, system and current head", () => {
++  const initial = [system("original system"), user("original task")];
++  const original = key("fixture-a", "model-a", initial);
++  expect(key("fixture-a", "model-a", [...initial, assistant("answer"), user("continue")])).toBe(original);
++  expect(key("fixture-a", "model-a", [initial[0], user(summary)])).not.toBe(original);
++  expect(key("fixture-a", "model-a", [system("new system"), initial[1]])).not.toBe(original);
++  expect(key("fixture-a", "model-b", initial)).not.toBe(original);
++  expect(key("fixture-b", "model-a", initial)).not.toBe(original);
++  expect(original).toMatch(/^[a-f0-9]{64}$/);
++});
+diff --git a/tests/unit/perplexity-web-compaction.test.js b/tests/unit/perplexity-web-compaction.test.js
+new file mode 100644
+index 0000000..301d247
+--- /dev/null
++++ b/tests/unit/perplexity-web-compaction.test.js
+@@ -0,0 +1,75 @@
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { PerplexityWebExecutor } from "../../open-sse/executors/perplexity-web.js";
++
++const user = (content) => ({ role: "user", content });
++const assistant = (content) => ({ role: "assistant", content });
++const system = (content) => ({ role: "system", content });
++const credentials = { connectionId: "fixture-connection", apiKey: "fixture-cookie" };
++const tools = [{ type: "function", function: { name: "original_tool" } }];
++const summary = '<CONTEXT_SUMMARY>Current goal: "new".\nUse the new task.</CONTEXT_SUMMARY>';
++let requests;
++
++beforeEach(() => {
++  requests = [];
++  vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
++    requests.push(JSON.parse(init.body));
++    const event = {
++      backend_uuid: `fixture-uuid-${requests.length}`, status: "COMPLETED",
++      blocks: [{ intended_usage: "markdown", markdown_block: { chunks: ["answer"], progress: "DONE" } }],
++    };
++    return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, {
++      headers: { "content-type": "text/event-stream" },
++    });
++  }));
++});
++afterEach(() => vi.unstubAllGlobals());
++
++async function send(executor, messages, options = {}) {
++  const { model = "pplx-auto", stream = false, creds = credentials, ...body } = options;
++  const { response } = await executor.execute({ model, body: { messages, ...body }, stream, credentials: creds });
++  await response.text();
++  return response.status;
++}
++
++it("bounds a long query structurally, keeps the head and question, and does not cache unsent history", async () => {
++  const executor = new PerplexityWebExecutor();
++  const history = [system("short rule"), user(summary), assistant('a"\\\n'.repeat(32000)), user("new question")];
++  expect(await send(executor, history)).toBe(200);
++  const first = requests[0];
++  expect(first.query_str.length).toBeLessThanOrEqual(96000);
++  const query = JSON.parse(first.query_str);
++  expect(query.history[0]).toEqual(user(summary));
++  expect(query.instructions).toContain("short rule");
++  expect(query.query).toBe("new question");
++  expect(first.params.query_str).toBe(first.query_str);
++  expect(await send(executor, [...history, assistant("answer"), user("continue")])).toBe(200);
++  expect(requests[1].params.last_backend_uuid).toBeNull();
++});
++
++it("rejects an oversized current question before the network boundary", async () => {
++  const status = await send(new PerplexityWebExecutor(), [user('"'.repeat(96000))]);
++  expect(status).toBeGreaterThanOrEqual(400);
++  expect(status).toBeLessThan(500);
++  expect(requests).toHaveLength(0);
++});
++
++it.each([false, true])("keeps an unchanged prefix hit and rejects changed scope (stream=%s)", async (stream) => {
++  const executor = new PerplexityWebExecutor();
++  const initial = [system(`rule-${stream}`), user(`initial-${stream}`)];
++  const next = [...initial, assistant("answer"), user("continue")];
++  expect(await send(executor, initial, { stream, tools })).toBe(200);
++  expect(await send(executor, next, { stream, tools })).toBe(200);
++  expect(requests[1].params.last_backend_uuid).toBe("fixture-uuid-1");
++  expect(requests[1].query_str).toBe("continue");
++  const changes = [
++    [[system("changed rule"), ...next.slice(1)], { tools }],
++    [next, { tools: [{ type: "function", function: { name: "other_tool" } }] }],
++    [next, { tools, model: "pplx-opus" }],
++    [next, { tools, creds: { connectionId: "another-connection", apiKey: "another-cookie" } }],
++  ];
++  for (const [messages, options] of changes) {
++    expect(await send(executor, messages, { stream, ...options })).toBe(200);
++    expect(requests.at(-1).params.last_backend_uuid).toBeNull();
++    expect(JSON.parse(requests.at(-1).query_str).history).toHaveLength(2);
++  }
++});
+diff --git a/tests/unit/responses-continuity-compaction.test.js b/tests/unit/responses-continuity-compaction.test.js
+new file mode 100644
+index 0000000..0a742ab
+--- /dev/null
++++ b/tests/unit/responses-continuity-compaction.test.js
+@@ -0,0 +1,135 @@
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import "../translator/registerAll.js";
++import { getExecutor } from "../../open-sse/executors/index.js";
++import { MuseExecutor, dropMuseReasoningItems, sanitizeMuseForeignReasoning } from "../../open-sse/executors/muse.js";
++import { OpenCodeExecutor } from "../../open-sse/executors/opencode.js";
++import { OpenCodeGoExecutor } from "../../open-sse/executors/opencode-go.js";
++import { OpenCodeZenExecutor } from "../../open-sse/executors/opencode-zen.js";
++import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
++import { proxyAwareFetch as fetch } from "../../open-sse/utils/proxyFetch.js";
++
++vi.mock("../../open-sse/utils/proxyFetch.js", () => {
++  const fetch = vi.fn();
++  return { default: fetch, proxyAwareFetch: fetch };
++});
++vi.mock("../../open-sse/utils/requestLogger.js", () => ({
++  createRequestLogger: async () => ({
++    logClientRawRequest: vi.fn(), logRawRequest: vi.fn(), logTargetRequest: vi.fn(), logError: vi.fn(),
++  }),
++}));
++vi.mock("../../open-sse/handlers/chatCore/nonStreamingHandler.js", () => ({
++  handleNonStreamingResponse: async () => ({ success: true }),
++}));
++vi.mock("../../open-sse/handlers/chatCore/streamingHandler.js", () => ({
++  buildOnStreamComplete: () => ({}),
++  handleStreamingResponse: async () => ({ success: true }),
++}));
++vi.mock("@/lib/usageDb.js", () => ({
++  trackPendingRequest: vi.fn(), appendRequestLog: async () => {}, saveRequestDetail: async () => {},
++}));
++
++const compact = { type: "compaction", id: "cmp_fixture", encrypted_content: "opaque-fixture-content" };
++const summary = "Summary: the active task is the new task.";
++const ref = "resp_stored_fixture";
++const compatible = "openai-compatible-responses-11111111-2222-3333-4444-555555555555";
++const chat = "openai-compatible-chat-11111111-2222-3333-4444-555555555555";
++const museModel = "muse-spark-1.3-contributor";
++const user = (text) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
++const nativeBody = (extra = {}) => ({ stream: false, input: [compact, user("Continue.")], ...extra });
++const upstreamBody = (index = 0) => JSON.parse(fetch.mock.calls[index][1].body);
++const upstreamResponse = (status, data) => new Response(JSON.stringify(data), {
++  status, headers: { "content-type": "application/json" },
++});
++
++function send(provider, model, body, data = {}) {
++  return handleChatCore({
++    body: structuredClone({ ...body, model }),
++    modelInfo: { provider, model },
++    credentials: {
++      apiKey: "fixture-key", connectionId: "fixture-connection",
++      providerSpecificData: { baseUrl: "https://wire.example.invalid/v1", ...data },
++    },
++    connectionId: "fixture-connection",
++  });
++}
++
++beforeEach(() => {
++  fetch.mockReset().mockImplementation(async () => upstreamResponse(200, { output: [] }));
++});
++afterEach(() => vi.restoreAllMocks());
++
++it.each([
++  ["Chat", chat, "fixture-model", { apiType: "chat" }],
++  ["Claude", "anthropic-compatible-fixture", "fixture-model", {}],
++  ["Gemini", "aistudio", "gemini-3.1-pro-preview", {}],
++])("rejects opaque compaction before executing a %s request", async (_label, provider, model, data) => {
++  const execute = vi.spyOn(getExecutor(provider), "execute");
++  const result = await send(provider, model, nativeBody(), data);
++  expect(result).toMatchObject({ success: false, status: 400 });
++  expect(result.error).toMatch(/compaction/i);
++  expect(await result.response.text()).not.toContain(compact.encrypted_content);
++  expect(execute).not.toHaveBeenCalled();
++  expect(fetch).not.toHaveBeenCalled();
++});
++
++it.each([false, true, undefined])("keeps native compaction and an explicit prior response with store=%s", async (store) => {
++  const body = nativeBody({ previous_response_id: ref, ...(store === undefined ? {} : { store }) });
++  expect((await send(compatible, "fixture-model", body, { apiType: "responses" })).success).toBe(true);
++  expect(fetch.mock.calls[0][0]).toBe("https://wire.example.invalid/v1/responses");
++  expect(upstreamBody().input).toEqual(body.input);
++  expect(upstreamBody().previous_response_id).toBe(ref);
++  expect(upstreamBody().store).toBe(store);
++});
++
++it("retains textual summaries across formats without inventing a Responses reference", async () => {
++  expect((await send(chat, "fixture-model", { stream: false, input: [user(summary)] }, { apiType: "chat" })).success).toBe(true);
++  expect(upstreamBody().messages).toEqual([{ role: "user", content: [{ type: "text", text: summary }] }]);
++  expect((await send(compatible, "fixture-model", {
++    stream: false, messages: [{ role: "user", content: summary }],
++  }, { apiType: "responses" })).success).toBe(true);
++  expect(upstreamBody(1).input).toEqual([user(summary)]);
++  expect(upstreamBody(1)).not.toHaveProperty("previous_response_id");
++});
++
++it.each([
++  ["OpenCode Free", OpenCodeExecutor, `${museModel}-free`],
++  ["OpenCode Go", OpenCodeGoExecutor, museModel],
++  ["OpenCode Zen", OpenCodeZenExecutor, `${museModel}-free`],
++])("preserves opaque compaction and the supplied reference at the %s wire boundary", (_label, Executor, model) => {
++  const body = structuredClone(nativeBody({ model, previous_response_id: ref }));
++  const sent = new Executor().transformRequest(model, body, true, {});
++  expect(sent.store).toBe(false);
++  expect(sent.previous_response_id).toBe(ref);
++  expect(sent.input[0]).toEqual(compact);
++});
++
++it("keeps the whole compaction item during Muse reasoning recovery", () => {
++  const reasoning = {
++    type: "reasoning", id: "rs_foreign", encrypted_content: "foreign-reasoning",
++    summary: [{ type: "summary_text", text: "Readable reasoning" }],
++  };
++  const message = user("Continue.");
++  const body = nativeBody({ input: [compact, reasoning, message] });
++  const sanitized = sanitizeMuseForeignReasoning(body);
++  expect(sanitized.removedHashes).toHaveLength(1);
++  expect(sanitized.body.input).toEqual([compact, { type: "reasoning", summary: reasoning.summary }, message]);
++  expect(dropMuseReasoningItems(body).body.input).toEqual([compact, message]);
++});
++
++it("surfaces Muse's own rejection instead of retrying an emptied compaction item", async () => {
++  const error = { error: { message: "reasoning `encrypted_content` was not issued to this caller" } };
++  fetch.mockResolvedValueOnce(upstreamResponse(400, error));
++  const executor = new MuseExecutor();
++  const result = await executor.execute({
++    model: museModel, body: structuredClone(nativeBody({ previous_response_id: ref, store: false })), stream: false,
++    credentials: {
++      apiKey: "fixture-key",
++      runtimeTransport: { baseUrl: "https://wire.example.invalid/v1/responses", format: "openai-responses" },
++    },
++  });
++  expect(result.response.status).toBe(400);
++  expect(await result.response.json()).toEqual(error);
++  expect(fetch).toHaveBeenCalledTimes(1);
++  expect(upstreamBody().input[0]).toEqual(compact);
++  expect(upstreamBody().previous_response_id).toBe(ref);
++});
+-- 
+2.55.0
+

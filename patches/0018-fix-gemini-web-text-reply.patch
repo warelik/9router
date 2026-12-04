@@ -1,0 +1,119 @@
+From 44e84481618a67d2434f0439a6637c1a8a392bf3 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Fri, 4 Dec 2026 11:31:39 +0000
+Subject: [PATCH] Fix plain Gemini Web replies after submission
+
+---
+ open-sse/executors/gemini-web.js              | 20 ------
+ .../unit/gemini-web-no-tools-execute.test.js  | 68 +++++++++++++++++++
+ 2 files changed, 68 insertions(+), 20 deletions(-)
+ create mode 100644 tests/unit/gemini-web-no-tools-execute.test.js
+
+diff --git a/open-sse/executors/gemini-web.js b/open-sse/executors/gemini-web.js
+index 1085669..d51ba70 100644
+--- a/open-sse/executors/gemini-web.js
++++ b/open-sse/executors/gemini-web.js
+@@ -593,26 +593,6 @@ export class GeminiWebExecutor extends BaseExecutor {
+       // and those bodies can't be re-read via CDP once the stream completes.
+       const baseReply = await readReplyState(page);
+ 
+-      if (hasTools) {
+-        const responseText = await waitForGeminiReply({
+-          page,
+-          baseCount: baseReply.count,
+-          baseText: baseReply.lastText,
+-          signal,
+-        });
+-        const cid = `chatcmpl-gwe-${crypto.randomUUID().slice(0, 12)}`;
+-        const created = Math.floor(Date.now() / 1000);
+-        const toolResponse = await buildGeminiToolResponse(
+-          responseText,
+-          requestedTools,
+-          Boolean(stream),
+-          modelId,
+-          cid,
+-          created
+-        );
+-        return { response: toolResponse, url: GEMINI_URL, headers: {}, transformedBody: body };
+-      }
+-
+       if (stream) {
+         const encoder = new TextEncoder();
+         const streamPage = page;
+diff --git a/tests/unit/gemini-web-no-tools-execute.test.js b/tests/unit/gemini-web-no-tools-execute.test.js
+new file mode 100644
+index 0000000..ff8f1d5
+--- /dev/null
++++ b/tests/unit/gemini-web-no-tools-execute.test.js
+@@ -0,0 +1,68 @@
++import { beforeEach, expect, it, vi } from "vitest";
++import { GeminiWebExecutor } from "../../open-sse/executors/gemini-web.js";
++import { acquireGeminiBrowser, releaseGeminiBrowser } from "../../open-sse/executors/gemini-web/browserLease.js";
++import { readReplyState, waitForGeminiReply } from "../../open-sse/executors/gemini-web/domCapture.js";
++
++vi.mock("../../open-sse/executors/gemini-web/browserLease.js", () => ({
++  acquireGeminiBrowser: vi.fn(), releaseGeminiBrowser: vi.fn(),
++}));
++vi.mock("../../open-sse/executors/gemini-web/domCapture.js", () => ({
++  readReplyState: vi.fn(), waitForGeminiReply: vi.fn(),
++}));
++
++const model = "gemini-3.1-pro";
++const reply = "Fixture reply.";
++const request = (stream, extra = {}) => ({
++  model, stream, credentials: { cookie: "__Secure-1PSID=fixture-only" },
++  body: { messages: [{ role: "user", content: "Fixture question." }], ...extra },
++});
++let page, context, browser, released;
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  page = {
++    on: vi.fn(), goto: vi.fn(), close: vi.fn().mockResolvedValue(),
++    locator: () => ({ count: async () => 1 }),
++    waitForSelector: async () => ({ click: vi.fn() }), waitForTimeout: vi.fn(),
++    keyboard: { insertText: vi.fn(), press: vi.fn() },
++  };
++  context = { addCookies: vi.fn(), newPage: async () => page, close: vi.fn().mockResolvedValue() };
++  browser = { newContext: async () => context };
++  released = Promise.withResolvers();
++  acquireGeminiBrowser.mockResolvedValue(browser);
++  releaseGeminiBrowser.mockImplementation(async () => { released.resolve(); });
++  readReplyState.mockResolvedValue({ count: 0, lastText: "" });
++  waitForGeminiReply.mockImplementation(async ({ onDelta }) => { onDelta?.(reply); return reply; });
++});
++
++it.each([false, true])("returns a plain reply and releases its browser lease (stream=%s)", async (stream) => {
++  const { response } = await new GeminiWebExecutor().execute(request(stream));
++  expect(page.keyboard.insertText).toHaveBeenCalledWith("Fixture question.");
++  expect(page.keyboard.press).toHaveBeenCalledWith("Enter");
++  expect(readReplyState).toHaveBeenCalledWith(page);
++  const body = await response.text();
++  expect(response.status, body).toBe(200);
++  if (stream) {
++    expect(response.headers.get("content-type")).toBe("text/event-stream");
++    const events = body.split("\n\n").filter(Boolean).map((chunk) => chunk.replace(/^data: /, ""));
++    expect(events.pop()).toBe("[DONE]");
++    const choices = events.map((event) => JSON.parse(event).choices[0]);
++    expect(choices.map((choice) => choice.delta.content ?? "").join("")).toBe(reply);
++    expect(choices.at(-1).finish_reason).toBe("stop");
++  } else {
++    expect(JSON.parse(body).choices[0]).toMatchObject({
++      message: { role: "assistant", content: reply }, finish_reason: "stop",
++    });
++  }
++  await released.promise;
++  expect(context.close).toHaveBeenCalledTimes(1);
++  expect(releaseGeminiBrowser).toHaveBeenCalledExactlyOnceWith(browser);
++  if (stream) expect(page.close).toHaveBeenCalledTimes(1);
++});
++
++it.each(["tools", "functions"])("rejects %s before opening a browser context", async (field) => {
++  const { response } = await new GeminiWebExecutor().execute(request(false, { [field]: [{ name: "fixture" }] }));
++  expect(response.status).toBe(400);
++  expect(await response.text()).toContain("does not support");
++  expect(acquireGeminiBrowser).not.toHaveBeenCalled();
++});
+-- 
+2.55.0
+

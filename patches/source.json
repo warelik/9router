@@ -93,6 +93,13 @@
     "tests/unit/proxy-fetch-formdata-compat.test.js",
     "tests/unit/antigravity-prompt-rejection.test.js",
     "tests/unit/gemini-long-decode.test.js",
-    "tests/unit/kiro-session-replay-compaction.test.js"
+    "tests/unit/kiro-session-replay-compaction.test.js",
+    "tests/unit/codex-compact-routing.test.js",
+    "tests/unit/deepseek-web-history-window.test.js",
+    "tests/unit/perplexity-web-compaction.test.js",
+    "tests/unit/responses-continuity-compaction.test.js",
+    "tests/unit/gemini-thought-signature-scoping.test.js",
+    "tests/unit/combo-body-isolation.test.js",
+    "tests/unit/gemini-web-no-tools-execute.test.js"
   ]
 }

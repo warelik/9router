@@ -1,0 +1,981 @@
+From e3a321acd1c188df53dd0b97755b7665afad6d0d Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Fri, 4 Dec 2026 11:29:39 +0000
+Subject: [PATCH] Isolate conversation and combo request state
+
+---
+ open-sse/executors/antigravity.js             |   2 +-
+ open-sse/handlers/chatCore.js                 |   2 +-
+ .../handlers/chatCore/nonStreamingHandler.js  |   9 +-
+ open-sse/services/combo.js                    |  41 ++--
+ open-sse/services/thoughtSignatureStore.js    | 208 ++++++++----------
+ open-sse/translator/index.js                  |   4 +-
+ open-sse/translator/request/claude-to-kiro.js |   1 +
+ .../translator/request/openai-to-gemini.js    |  11 +-
+ open-sse/translator/request/openai-to-kiro.js |   1 +
+ .../translator/response/gemini-to-openai.js   |   5 +-
+ open-sse/utils/kiroSessionReplay.js           |  13 +-
+ src/sse/handlers/chat.js                      |   2 +
+ tests/unit/combo-body-isolation.test.js       |  75 +++++++
+ .../gemini-server-parts-isolation.test.js     |   2 +-
+ .../gemini-thought-signature-scoping.test.js  | 136 ++++++++++++
+ .../kiro-session-replay-compaction.test.js    |  35 +++
+ 16 files changed, 387 insertions(+), 160 deletions(-)
+ create mode 100644 tests/unit/combo-body-isolation.test.js
+ create mode 100644 tests/unit/gemini-thought-signature-scoping.test.js
+
+diff --git a/open-sse/executors/antigravity.js b/open-sse/executors/antigravity.js
+index 057cc68..df5539f 100644
+--- a/open-sse/executors/antigravity.js
++++ b/open-sse/executors/antigravity.js
+@@ -425,7 +425,7 @@ export class AntigravityExecutor extends BaseExecutor {
+       const modifiedParts = parts?.map(p => {
+         if (!p.functionCall) return p;
+         const callId = p.functionCall.id;
+-        const cachedSig = callId ? getGeminiThoughtSignatureSync(callId, sessionId, body.model || model) : null;
++        const cachedSig = callId ? getGeminiThoughtSignatureSync(callId, sessionId, body.model || model, p.functionCall) : null;
+         const callSig = p.thoughtSignature || cachedSig || (!firstFunctionCallSeen ? DEFAULT_THINKING_AG_SIGNATURE : undefined);
+         firstFunctionCallSeen = true;
+         if (callSig) {
+diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
+index e72f9f4..61eeb31 100644
+--- a/open-sse/handlers/chatCore.js
++++ b/open-sse/handlers/chatCore.js
+@@ -67,7 +67,7 @@ export function stripContinuityFields(body) {
+   return body;
+ }
+ 
+-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
++export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
+   if (credentials) credentials._geminiServerPartsSessionId = null;
+   const { provider, model } = modelInfo;
+   if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
+index ebde406..5edd8da 100644
+--- a/open-sse/handlers/chatCore/nonStreamingHandler.js
++++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
+@@ -165,20 +165,21 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
+         if (part.thought === true && part.text) reasoningContent += part.text;
+         else if (part.text !== undefined) textContent += part.text;
+         if (part.functionCall) {
+-          const callId = part.functionCall.id || `call_${part.functionCall.name}_${Date.now()}_${toolCalls.length}`;
++          const call = part.functionCall;
++          const callId = call.id || `call_${call.name}_${Date.now()}_${toolCalls.length}`;
+           // The call's own signature (or the one just before it) must come back with the call.
+           if (turnSignature) {
+-            storeGeminiThoughtSignature(callId, turnSignature, sessionId, response.modelVersion);
++            storeGeminiThoughtSignature(callId, turnSignature, sessionId, response.modelVersion, call);
+             turnSignature = null;
+           }
+           if (serverParts.length) {
+-            storeGeminiServerParts(callId, serverParts, serverPartsSessionId, response.modelVersion, turnScope);
++            storeGeminiServerParts(callId, serverParts, serverPartsSessionId, response.modelVersion, turnScope, call);
+             serverParts.length = 0;
+           }
+           toolCalls.push({
+             id: callId,
+             type: "function",
+-            function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args || {}) }
++            function: { name: call.name, arguments: JSON.stringify(call.args || {}) }
+           });
+         }
+         // Handle inline image data (from image generation models)
+diff --git a/open-sse/services/combo.js b/open-sse/services/combo.js
+index 53847c4..240a1df 100644
+--- a/open-sse/services/combo.js
++++ b/open-sse/services/combo.js
+@@ -355,6 +355,7 @@ export function isZeroContentResponse(data, nativeResponseProjection = null) {
+  * @param {number|string} [options.comboStickyLimit=1] - Requests per combo model before switching
+  * @param {boolean} [options.autoSwitch=true] - Capability auto-switching
+  * @param {string|null} [options.sessionId=null] - Client session identifier for prompt cache retention
++ * @param {string|null} [options.tenant] - Trusted scope for sticky routing; null disables it
+  * @param {string} [options.smartPolicy="smart"] - Policy: "smart" (adaptive ≥80%), "strict" (lock 1st model), "per-turn", or "custom"
+  * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
+  * @param {number} [options.confidenceThreshold=0.8] - Minimum confidence required for model switch (0-1)
+@@ -381,6 +382,7 @@ export async function handleComboChat({
+   comboStickyLimit = 1,
+   autoSwitch = true,
+   sessionId = null,
++  tenant,
+   smartPolicy = "smart",
+   sessionSticky = true,
+   confidenceThreshold = 0.8,
+@@ -394,6 +396,7 @@ export async function handleComboChat({
+   let sawAccountFailure = false;
+   let rotatedModels = models;
+   let activeStickyModel = null;
++  const stickySessionId = sessionId && (tenant === undefined ? sessionId : tenant ? JSON.stringify([tenant, sessionId]) : null);
+ 
+   if (comboStrategy === "smart") {
+     const policy = (typeof smartPolicy === "string" ? smartPolicy : "smart").toLowerCase();
+@@ -411,8 +414,8 @@ export async function handleComboChat({
+       if (Number.isFinite(custom) && custom > 0) switchThreshold = custom;
+     }
+ 
+-    if (!isPerTurn && sessionId) {
+-      activeStickyModel = getStickyComboModel(comboName, sessionId, models);
++    if (!isPerTurn && stickySessionId) {
++      activeStickyModel = getStickyComboModel(comboName, stickySessionId, models);
+     }
+ 
+     if (activeStickyModel) {
+@@ -431,8 +434,8 @@ export async function handleComboChat({
+             // Task changed with high confidence: switch model and update session
+             rotatedModels = orderModelsByChoice(models, smartResult);
+             log.info("COMBO", `smart-router [smart-switch] task changed → switched from ${activeStickyModel} to ${newChoice} (confidence: ${conf} >= ${switchThreshold})`);
+-            if (sessionId) {
+-              setStickyComboModel(comboName, sessionId, newChoice);
++            if (stickySessionId) {
++              setStickyComboModel(comboName, stickySessionId, newChoice);
+               activeStickyModel = newChoice;
+             }
+           } else {
+@@ -460,8 +463,8 @@ export async function handleComboChat({
+           } else {
+             rotatedModels = orderModelsByChoice(models, smartResult);
+             log.info("COMBO", `smart-router selected ${smartResult.choice} (confidence: ${conf ?? "N/A"})`);
+-            if (!isPerTurn && sessionId) {
+-              setStickyComboModel(comboName, sessionId, smartResult.choice);
++            if (!isPerTurn && stickySessionId) {
++              setStickyComboModel(comboName, stickySessionId, smartResult.choice);
+               activeStickyModel = smartResult.choice;
+             }
+           }
+@@ -507,7 +510,7 @@ export async function handleComboChat({
+       const holdMs = holdDeadlineAt
+         ? Math.max(0, Math.min(COMBO_MODEL_WAIT_MS, holdDeadlineAt - Date.now()))
+         : undefined;
+-      const result = await handleSingleModel(body, modelStr, holdMs);
++      const result = await handleSingleModel(structuredClone(body), modelStr, holdMs);
+       
+       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
+       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
+@@ -540,8 +543,8 @@ export async function handleComboChat({
+                 const peekBody = await result.clone().json();
+                 if (isZeroContentResponse(peekBody, nativeResponseProjection)) {
+                   log.warn("COMBO", `Model ${modelStr} returned HTTP 200 with zero usable content, falling back to next model`);
+-                  if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+-                    clearStickyComboSession(comboName, sessionId);
++                  if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
++                    clearStickyComboSession(comboName, stickySessionId);
+                   }
+                   lastEmptyError = "Zero usable content";
+                   continue;
+@@ -572,8 +575,8 @@ export async function handleComboChat({
+         }
+ 
+         log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — falling through to next candidate`);
+-        if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+-          clearStickyComboSession(comboName, sessionId);
++        if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
++          clearStickyComboSession(comboName, stickySessionId);
+         }
+         // Drain/close the discarded stream in the background so its usage logging still runs.
+         peeked.response.body?.cancel?.().catch(() => {});
+@@ -583,8 +586,8 @@ export async function handleComboChat({
+       }
+ 
+       // If the model that failed was the session-sticky model, clear it so next turns re-evaluate
+-      if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+-        clearStickyComboSession(comboName, sessionId);
++      if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
++        clearStickyComboSession(comboName, stickySessionId);
+       }
+ 
+       // Extract error info from response
+@@ -644,8 +647,8 @@ export async function handleComboChat({
+       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
+     } catch (error) {
+       // Catch unexpected exceptions to ensure fallback continues
+-      if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+-        clearStickyComboSession(comboName, sessionId);
++      if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
++        clearStickyComboSession(comboName, stickySessionId);
+       }
+       sawAccountFailure = true;
+       lastError = error.message || String(error);
+@@ -877,7 +880,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
+ 
+   // A single-model fusion has nothing to fuse — just answer directly.
+   if (panel.length === 1) {
+-    return handleSingleModel(body, panel[0]);
++    return handleSingleModel(structuredClone(body), panel[0]);
+   }
+ 
+   const cfg = { ...FUSION_DEFAULTS, ...(tuning || {}) };
+@@ -900,7 +903,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
+   }
+ 
+   const t0 = Date.now();
+-  const calls = panel.map((m) => withTimeout(handleSingleModel(panelBody, m, true), cfg.panelHardTimeoutMs));
++  const calls = panel.map((m) => withTimeout(handleSingleModel(structuredClone(panelBody), m, true), cfg.panelHardTimeoutMs));
+   const settled = await collectPanel(calls, { ...cfg, minPanel });
+   log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
+ 
+@@ -937,11 +940,11 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
+   }
+   if (answers.length === 1) {
+     log.info("FUSION", `Only ${answers[0].model} succeeded — answering directly (no fusion)`);
+-    return handleSingleModel(body, answers[0].model);
++    return handleSingleModel(structuredClone(body), answers[0].model);
+   }
+ 
+   // 4. Judge analyzes + writes one final answer (streams to client if requested).
+-  const judgeBody = appendUserTurn(body, buildJudgePrompt(answers));
++  const judgeBody = appendUserTurn(structuredClone(body), buildJudgePrompt(answers));
+   log.info("FUSION", `Judging ${answers.length} answers with ${judge}`);
+   return handleSingleModel(judgeBody, judge);
+ }
+diff --git a/open-sse/services/thoughtSignatureStore.js b/open-sse/services/thoughtSignatureStore.js
+index f11fc82..319ed41 100644
+--- a/open-sse/services/thoughtSignatureStore.js
++++ b/open-sse/services/thoughtSignatureStore.js
+@@ -7,6 +7,10 @@ const MAX_PERSISTED_SIGNATURES = 10_000;
+ const MEMORY_TTL_MS = 1000 * 60 * 60; // 1 hour
+ const PERSISTED_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+ const SCOPE = "gemini_thought_signatures";
++const SIGNATURE = "signature";
++const SERVER_PARTS = "serverParts";
++const SIGNATURE_PREFIX = "signature:v2:";
++const isNonEmptyString = (value) => typeof value === "string" && value.length > 0;
+ 
+ const signatureKv = makeKv(SCOPE);
+ const memorySignatures = new Map();
+@@ -25,9 +29,38 @@ export function signatureFamily(model) {
+   return m;
+ }
+ 
+-// Entries stored before families were recorded (no `family`) stay usable for any model.
+-function isCompatible(entry, family) {
+-  return !entry.family || !family || entry.family === family;
++function fingerprintCall(call) {
++  if (!isNonEmptyString(call?.name) || !call.name.trim() || !call.args || typeof call.args !== "object") return null;
++  const canonical = JSON.stringify([call.name, call.args], (_key, value) => {
++    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
++    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
++  });
++  return createHash("sha256").update(canonical).digest("hex");
++}
++
++// Legacy entries lack a family and a call fingerprint.
++function isCompatible(entry, family, fingerprint) {
++  return (!entry.family || !family || entry.family === family)
++    && (!entry.fingerprint || !fingerprint || entry.fingerprint === fingerprint);
++}
++
++function entryHasKind(key, entry, kind) {
++  if (typeof entry?.signature !== "string") return false;
++  if (entry.kind !== undefined) return entry.kind === kind;
++  if (key.startsWith(SIGNATURE_PREFIX)) return false;
++  return kind === (key.startsWith(SERVER_PARTS_PREFIX) ? SERVER_PARTS : SIGNATURE);
++}
++
++function signatureKey(toolCallId, sessionId) {
++  if (!isNonEmptyString(toolCallId) || toolCallId.startsWith(SERVER_PARTS_PREFIX)) return null;
++  const scope = isNonEmptyString(sessionId) ? sessionId : null;
++  const digest = createHash("sha256").update(JSON.stringify([SIGNATURE, scope, toolCallId])).digest("hex");
++  return `${SIGNATURE_PREFIX}${digest}`;
++}
++
++function legacyBareKey(toolCallId, sessionId) {
++  // Old colon-delimited keys do not identify which part was the session.
++  return !isNonEmptyString(sessionId) && !toolCallId.includes(":") ? toolCallId : null;
+ }
+ 
+ function pruneMemoryExpired() {
+@@ -81,123 +114,59 @@ async function maybePrunePersisted() {
+   }
+ }
+ 
+-/**
+- * Store a thought signature for a tool_call_id with optional sessionId namespace (RAM + SQLite async).
+- * `model` is the model that produced the signature; lookups for another model family skip it.
+- */
+-export function storeGeminiThoughtSignature(toolCallId, signature, sessionId = null, model = null) {
+-  if (typeof toolCallId !== "string" || !toolCallId) return;
+-  if (typeof signature !== "string" || !signature) return;
+-
++function putEntry(key, kind, signature, model, call) {
++  if (!key || !isNonEmptyString(signature)) return;
+   const now = Date.now();
+-  const family = signatureFamily(model);
++  const entry = { kind, signature, family: signatureFamily(model), fingerprint: fingerprintCall(call) };
+   pruneMemoryExpired();
+-
+-  const keys = [];
+-  if (sessionId && typeof sessionId === "string") {
+-    keys.push(`${sessionId}:${toolCallId}`);
+-  }
+-  keys.push(toolCallId);
+-
+-  for (const k of keys) {
+-    memorySignatures.set(k, {
+-      signature,
+-      family,
+-      expiresAt: now + MEMORY_TTL_MS,
+-    });
+-
+-    // Async persist to SQLite kv table without blocking
+-    signatureKv.set(k, {
+-      signature,
+-      family,
+-      createdAt: now,
+-      expiresAt: now + PERSISTED_TTL_MS,
+-    }).catch(() => {});
+-  }
+-
++  memorySignatures.set(key, { ...entry, expiresAt: now + MEMORY_TTL_MS });
++  signatureKv.set(key, { ...entry, createdAt: now, expiresAt: now + PERSISTED_TTL_MS }).catch(() => {});
+   maybePrunePersisted().catch(() => {});
+ }
+ 
+-/**
+- * Retrieve a thought signature by tool_call_id (RAM first, then SQLite fallback).
+- * `model` is the target model; signatures produced by another model family are ignored.
+- */
+-export async function getGeminiThoughtSignature(toolCallId, sessionId = null, model = null) {
+-  if (typeof toolCallId !== "string" || !toolCallId) return null;
+-
+-  const family = signatureFamily(model);
+-  pruneMemoryExpired();
+-
+-  if (sessionId && typeof sessionId === "string") {
+-    const sessionKey = `${sessionId}:${toolCallId}`;
+-    const sessionEntry = memorySignatures.get(sessionKey);
+-    if (sessionEntry && sessionEntry.expiresAt > Date.now() && isCompatible(sessionEntry, family)) {
+-      return sessionEntry.signature;
+-    }
+-  }
+-
+-  const entry = memorySignatures.get(toolCallId);
+-  if (entry && entry.expiresAt > Date.now() && isCompatible(entry, family)) {
+-    return entry.signature;
+-  }
++function getMemoryEntry(key, kind) {
++  if (!key) return null;
++  const entry = memorySignatures.get(key);
++  return entryHasKind(key, entry, kind) ? entry : null;
++}
+ 
++async function getPersistedEntry(key, kind) {
++  if (!key) return null;
+   try {
+-    if (sessionId && typeof sessionId === "string") {
+-      const sessionKey = `${sessionId}:${toolCallId}`;
+-      const sessionRow = await signatureKv.get(sessionKey);
+-      if (sessionRow && typeof sessionRow.signature === "string" && (!sessionRow.expiresAt || sessionRow.expiresAt > Date.now()) && isCompatible(sessionRow, family)) {
+-        memorySignatures.set(sessionKey, {
+-          signature: sessionRow.signature,
+-          family: sessionRow.family || null,
+-          expiresAt: Date.now() + MEMORY_TTL_MS,
+-        });
+-        return sessionRow.signature;
+-      }
+-    }
+-
+-    const row = await signatureKv.get(toolCallId);
+-    if (row && typeof row.signature === "string") {
+-      if (row.expiresAt && row.expiresAt <= Date.now()) {
+-        signatureKv.remove(toolCallId).catch(() => {});
+-        return null;
+-      }
+-      if (!isCompatible(row, family)) return null;
+-      memorySignatures.set(toolCallId, {
+-        signature: row.signature,
+-        family: row.family || null,
+-        expiresAt: Date.now() + MEMORY_TTL_MS,
+-      });
+-      return row.signature;
++    const entry = await signatureKv.get(key);
++    if (!entryHasKind(key, entry, kind)) return null;
++    if (entry.expiresAt && entry.expiresAt <= Date.now()) {
++      signatureKv.remove(key).catch(() => {});
++      return null;
+     }
++    memorySignatures.set(key, { ...entry, expiresAt: Date.now() + MEMORY_TTL_MS });
++    return entry;
+   } catch {
+-    // Fail-open
++    return null;
+   }
++}
+ 
+-  return null;
++export function storeGeminiThoughtSignature(toolCallId, signature, sessionId = null, model = null, call = null) {
++  putEntry(signatureKey(toolCallId, sessionId), SIGNATURE, signature, model, call);
+ }
+ 
+-/**
+- * Synchronous get from RAM cache only (for sync translators).
+- * `model` is the target model; signatures produced by another model family are ignored.
+- */
+-export function getGeminiThoughtSignatureSync(toolCallId, sessionId = null, model = null) {
+-  if (typeof toolCallId !== "string" || !toolCallId) return null;
+-  const family = signatureFamily(model);
++export async function getGeminiThoughtSignature(toolCallId, sessionId = null, model = null, call = null) {
++  const key = signatureKey(toolCallId, sessionId);
++  if (!key) return null;
+   pruneMemoryExpired();
++  const legacy = legacyBareKey(toolCallId, sessionId);
++  const entry = getMemoryEntry(key, SIGNATURE) ?? await getPersistedEntry(key, SIGNATURE)
++    ?? getMemoryEntry(legacy, SIGNATURE) ?? await getPersistedEntry(legacy, SIGNATURE);
++  return entry && isCompatible(entry, signatureFamily(model), fingerprintCall(call)) ? entry.signature : null;
++}
+ 
+-  if (sessionId && typeof sessionId === "string") {
+-    const sessionKey = `${sessionId}:${toolCallId}`;
+-    const sessionEntry = memorySignatures.get(sessionKey);
+-    if (sessionEntry && sessionEntry.expiresAt > Date.now() && isCompatible(sessionEntry, family)) {
+-      return sessionEntry.signature;
+-    }
+-  }
+-
+-  const entry = memorySignatures.get(toolCallId);
+-  if (entry && entry.expiresAt > Date.now() && isCompatible(entry, family)) {
+-    return entry.signature;
+-  }
+-  return null;
++// Translators are synchronous and only use RAM.
++export function getGeminiThoughtSignatureSync(toolCallId, sessionId = null, model = null, call = null) {
++  const key = signatureKey(toolCallId, sessionId);
++  if (!key) return null;
++  pruneMemoryExpired();
++  const entry = getMemoryEntry(key, SIGNATURE) ?? getMemoryEntry(legacyBareKey(toolCallId, sessionId), SIGNATURE);
++  return entry && isCompatible(entry, signatureFamily(model), fingerprintCall(call)) ? entry.signature : null;
+ }
+ 
+ /**
+@@ -249,21 +218,20 @@ function scopedTurnKey(kind, text, scope, sessionId) {
+ 
+ export function storeGeminiTurnSignature({ reasoning, content, scope, sessionId = null }, signature, model = null) {
+   for (const key of [scopedTurnKey("r", reasoning, scope, sessionId), scopedTurnKey("c", content, scope, sessionId)]) {
+-    if (key) storeGeminiThoughtSignature(key, signature, null, model);
++    putEntry(key, SIGNATURE, signature, model);
+   }
+ }
+ 
+ export function findGeminiTurnSignature({ reasoning, content, scope, sessionId = null }, model = null) {
++  pruneMemoryExpired();
++  const family = signatureFamily(model);
+   for (const key of [scopedTurnKey("r", reasoning, scope, sessionId), scopedTurnKey("c", content, scope, sessionId)]) {
+-    const sig = key ? getGeminiThoughtSignatureSync(key, null, model) : null;
+-    if (sig) return sig;
++    const entry = getMemoryEntry(key, SIGNATURE);
++    if (entry && isCompatible(entry, family)) return entry.signature;
+   }
+   return null;
+ }
+ 
+-
+-const isNonEmptyString = (value) => typeof value === "string" && value.length > 0;
+-
+ // Server-side tool parts are plaintext conversation data: they are only ever addressed
+ // by session AND conversation scope AND anchor, never by the anchor alone.
+ function serverPartsKey(anchorId, sessionId, scope) {
+@@ -285,15 +253,18 @@ function decodeServerParts(raw) {
+  * Server-side tool parts (toolCall/toolResponse, e.g. googleSearch on Gemini 3) anchored to the
+  * functionCall they precede. Stored as a JSON string so the shared KV prune keeps working.
+  */
+-export function storeGeminiServerParts(anchorId, parts, sessionId = null, model = null, scope = null) {
++export function storeGeminiServerParts(anchorId, parts, sessionId = null, model = null, scope = null, call = null) {
+   const key = serverPartsKey(anchorId, sessionId, scope);
+   if (!key || !Array.isArray(parts) || parts.length === 0) return;
+-  storeGeminiThoughtSignature(key, JSON.stringify(parts), null, model);
++  putEntry(key, SERVER_PARTS, JSON.stringify(parts), model, call);
+ }
+ 
+-export function getGeminiServerPartsSync(anchorId, sessionId = null, model = null, scope = null) {
++export function getGeminiServerPartsSync(anchorId, sessionId = null, model = null, scope = null, call = null) {
+   const key = serverPartsKey(anchorId, sessionId, scope);
+-  return key ? decodeServerParts(getGeminiThoughtSignatureSync(key, null, model)) : null;
++  if (!key) return null;
++  pruneMemoryExpired();
++  const entry = getMemoryEntry(key, SERVER_PARTS);
++  return entry && isCompatible(entry, signatureFamily(model), fingerprintCall(call)) ? decodeServerParts(entry.signature) : null;
+ }
+ 
+ /**
+@@ -301,17 +272,14 @@ export function getGeminiServerPartsSync(anchorId, sessionId = null, model = nul
+  * parts are keyed by the turn's reasoning/content text inside its conversation scope.
+  */
+ export function storeGeminiServerPartsForTurn({ reasoning, content, scope, sessionId = null }, parts, model = null) {
+-  if (!Array.isArray(parts) || parts.length === 0) return;
+   for (const anchor of [turnKey("r", reasoning, scope), turnKey("c", content, scope)]) {
+-    const key = serverPartsKey(anchor, sessionId, scope);
+-    if (key) storeGeminiThoughtSignature(key, JSON.stringify(parts), null, model);
++    storeGeminiServerParts(anchor, parts, sessionId, model, scope);
+   }
+ }
+ 
+ export function findGeminiServerPartsForTurn({ reasoning, content, scope, sessionId = null }, model = null) {
+   for (const anchor of [turnKey("r", reasoning, scope), turnKey("c", content, scope)]) {
+-    const key = serverPartsKey(anchor, sessionId, scope);
+-    const parts = key ? decodeServerParts(getGeminiThoughtSignatureSync(key, null, model)) : null;
++    const parts = getGeminiServerPartsSync(anchor, sessionId, model, scope);
+     if (parts) return parts;
+   }
+   return null;
+diff --git a/open-sse/translator/index.js b/open-sse/translator/index.js
+index 6428202..eda70a1 100644
+--- a/open-sse/translator/index.js
++++ b/open-sse/translator/index.js
+@@ -70,7 +70,7 @@ function detectClientLastRole(body) {
+ }
+ 
+ // Translate request: source -> openai -> target
+-export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, serverPartsTenant = null) {
++export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, serverPartsTenant = undefined) {
+   ensureInitialized();
+   let result = body;
+   // Role the client actually ended on, before any translator drops an emptied turn.
+@@ -108,6 +108,8 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+   if (credentials) credentials._clientSessionId = clientSessionId;
+   const conversationId = captureConversationId(result, credentials);
+   if (credentials) {
++    if (serverPartsTenant === undefined) delete credentials._serverPartsTenant;
++    else credentials._serverPartsTenant = serverPartsTenant ?? null;
+     credentials._geminiServerPartsSessionId = serverPartsTenant && conversationId
+       ? JSON.stringify([serverPartsTenant, conversationId])
+       : null;
+diff --git a/open-sse/translator/request/claude-to-kiro.js b/open-sse/translator/request/claude-to-kiro.js
+index cffe59e..4eae33c 100644
+--- a/open-sse/translator/request/claude-to-kiro.js
++++ b/open-sse/translator/request/claude-to-kiro.js
+@@ -283,6 +283,7 @@ export function claudeToKiroRequest(model, body, stream, credentials) {
+     ephemeral: sessionIdentity.ephemeral,
+   });
+   const replay = applyKiroSessionReplay({
++    tenant: Object.hasOwn(credentials ?? {}, "_serverPartsTenant") ? credentials._serverPartsTenant : undefined,
+     conversationId,
+     connectionId: credentials?.connectionId,
+     modelId: upstreamModel,
+diff --git a/open-sse/translator/request/openai-to-gemini.js b/open-sse/translator/request/openai-to-gemini.js
+index b42a48f..74bd5c3 100644
+--- a/open-sse/translator/request/openai-to-gemini.js
++++ b/open-sse/translator/request/openai-to-gemini.js
+@@ -254,13 +254,15 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
+             if (tc.type !== OPENAI_BLOCK.FUNCTION) continue;
+             if (tc.id && tc.function?.name) tcID2Name.set(tc.id, tc.function.name);
+ 
+-            const args = tryParseJSON(tc.function?.arguments || "{}");
+-            const cachedSig = tc.id ? getGeminiThoughtSignatureSync(tc.id, sessionId, model) : null;
++            const rawArgs = tc.function?.arguments;
++            const args = tryParseJSON(rawArgs || "{}");
++            const call = { name: tc.function?.name, args: rawArgs ? args : null };
++            const cachedSig = tc.id ? getGeminiThoughtSignatureSync(tc.id, sessionId, model, call) : null;
+             // First call gets cached signature or fallback; sibling calls remain unsigned if no cached sig
+             const callSig = cachedSig || (!firstFunctionCallSeen ? signature : undefined);
+             firstFunctionCallSeen = true;
+ 
+-            const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope) : null;
++            const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope, call) : null;
+             if (serverParts) parts.push(...serverParts);
+             // Emitted id is uniquified; signature and server-part lookups stay on
+             // the ORIGINAL id so cached entries are still found.
+@@ -479,7 +481,8 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
+           if (block.type === CLAUDE_BLOCK.TEXT) {
+             parts.push({ text: block.text });
+           } else if (block.type === CLAUDE_BLOCK.TOOL_USE) {
+-            const cachedSig = block.id ? getGeminiThoughtSignatureSync(block.id, credentials?._clientSessionId, model) : null;
++            const call = { name: block.name, args: block.input };
++            const cachedSig = block.id ? getGeminiThoughtSignatureSync(block.id, credentials?._clientSessionId, model, call) : null;
+             const callSig = cachedSig || (!firstToolUseSeen ? signature : undefined);
+             firstToolUseSeen = true;
+ 
+diff --git a/open-sse/translator/request/openai-to-kiro.js b/open-sse/translator/request/openai-to-kiro.js
+index b884666..54cc775 100644
+--- a/open-sse/translator/request/openai-to-kiro.js
++++ b/open-sse/translator/request/openai-to-kiro.js
+@@ -365,6 +365,7 @@ export function openaiToKiroRequest(model, body, stream, credentials) {
+     ephemeral: sessionIdentity.ephemeral,
+   });
+   const replay = applyKiroSessionReplay({
++    tenant: Object.hasOwn(credentials ?? {}, "_serverPartsTenant") ? credentials._serverPartsTenant : undefined,
+     conversationId,
+     connectionId: credentials?.connectionId,
+     modelId: upstreamModel,
+diff --git a/open-sse/translator/response/gemini-to-openai.js b/open-sse/translator/response/gemini-to-openai.js
+index 1e9da0b..581646b 100644
+--- a/open-sse/translator/response/gemini-to-openai.js
++++ b/open-sse/translator/response/gemini-to-openai.js
+@@ -20,15 +20,16 @@ function emitFunctionCall(functionCall, state, signature = null) {
+   // Restore original tool name from mapping (AG cloaking)
+   const fcName = state.toolNameMap ? resolveToolName(rawName, state.toolNameMap).name : rawName;
+   const fcArgs = functionCall.args || {};
++  const call = { name: fcName, args: functionCall.args };
+   const toolCallIndex = state.functionIndex++;
+   const callId = functionCall.id || `${fcName}-${Date.now()}-${toolCallIndex}`;
+   if (signature) {
+-    storeGeminiThoughtSignature(callId, signature, state.sessionId, state.model);
++    storeGeminiThoughtSignature(callId, signature, state.sessionId, state.model, call);
+   }
+   // Server-side parts accumulated so far in this turn belong to this call: they
+   // must be replayed verbatim ahead of its functionCall on later requests.
+   if (state.geminiServerParts?.length) {
+-    storeGeminiServerParts(callId, state.geminiServerParts, state.serverPartsSessionId, state.model, state.turnScope);
++    storeGeminiServerParts(callId, state.geminiServerParts, state.serverPartsSessionId, state.model, state.turnScope, call);
+     state.geminiServerParts = [];
+   }
+   const toolCall = {
+diff --git a/open-sse/utils/kiroSessionReplay.js b/open-sse/utils/kiroSessionReplay.js
+index f893180..8f13479 100644
+--- a/open-sse/utils/kiroSessionReplay.js
++++ b/open-sse/utils/kiroSessionReplay.js
+@@ -8,10 +8,6 @@ function clone(value) {
+   return value == null ? value : JSON.parse(JSON.stringify(value));
+ }
+ 
+-function sessionKey(connectionId, conversationId) {
+-  return `${connectionId || ""}:${conversationId || ""}`;
+-}
+-
+ function ensureUserMessageModelId(message, modelId) {
+   if (message?.userInputMessage && !message.userInputMessage.modelId && modelId) {
+     message.userInputMessage.modelId = modelId;
+@@ -77,6 +73,7 @@ function rememberSessionStart(key, entry) {
+  * A rewritten first turn becomes the new frozen start instead of being overwritten.
+  */
+ export function applyKiroSessionReplay({
++  tenant,
+   conversationId,
+   connectionId,
+   modelId,
+@@ -86,8 +83,10 @@ export function applyKiroSessionReplay({
+   history = [],
+   currentMessage,
+ } = {}) {
+-  const key = sessionKey(connectionId, conversationId);
+-  const existing = conversationId ? sessionStartStore.get(key) : null;
++  // Omitted tenant preserves direct callers; an untrusted HTTP caller has an explicit null.
++  const canCache = conversationId && (tenant === undefined || (typeof tenant === "string" && tenant.length > 0));
++  const key = canCache ? JSON.stringify([tenant ?? null, connectionId || null, conversationId]) : null;
++  const existing = key ? sessionStartStore.get(key) : null;
+   const baseHistory = clone(history) || [];
+   const baseCurrent = clone(currentMessage) || { userInputMessage: { content: "" } };
+ 
+@@ -136,7 +135,7 @@ export function applyKiroSessionReplay({
+     nextCurrent = clone(sessionStart);
+   }
+ 
+-  if (conversationId) {
++  if (key) {
+     rememberSessionStart(key, {
+       sessionStart: clone(sessionStart),
+       sessionStartFingerprint,
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index eaa3a67..5f126d6 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -298,6 +298,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+       comboStrategy,
+       comboStickyLimit,
+       sessionId,
++      tenant: serverPartsTenant,
+       smartPolicy: comboCfg.smartPolicy || "smart",
+       sessionSticky: comboCfg.sessionSticky !== false,
+       confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
+@@ -407,6 +408,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+         comboStrategy,
+         comboStickyLimit,
+         sessionId: nestedSessionId,
++        tenant: options.serverPartsTenant,
+         smartPolicy: comboCfg.smartPolicy || "smart",
+         sessionSticky: comboCfg.sessionSticky !== false,
+         confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
+diff --git a/tests/unit/combo-body-isolation.test.js b/tests/unit/combo-body-isolation.test.js
+new file mode 100644
+index 0000000..f8d5e7f
+--- /dev/null
++++ b/tests/unit/combo-body-isolation.test.js
+@@ -0,0 +1,75 @@
++import { expect, it, vi } from "vitest";
++import { handleComboChat, handleFusionChat } from "../../open-sse/services/combo.js";
++
++const log = { info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
++const image = () => ({ type: "image_url", image_url: { url: "data:image/png;base64,fixture" } });
++const request = () => ({
++  model: "combo-fixture",
++  stream: true,
++  messages: [{ role: "user", content: [{ type: "text", text: "Describe it." }, image()] }],
++});
++const media = (body) => body.messages[0].content[1];
++const answer = (content) => Response.json({ choices: [{ message: { role: "assistant", content } }] });
++
++it("runs the next combo candidate with the original nested media", async () => {
++  const body = request();
++  const observations = [];
++  const handleSingleModel = async (attempt, model) => {
++    observations.push([model, structuredClone(media(attempt))]);
++    if (model === "p/first") {
++      media(attempt).image_url.url = "data:image/png;base64,changed";
++      return Response.json({ error: { message: "Account exhausted" } }, { status: 429 });
++    }
++    media(attempt).image_url.url = "data:image/png;base64,second";
++    return answer("Second candidate");
++  };
++  const response = await handleComboChat({ body, models: ["p/first", "p/second"], handleSingleModel, log });
++  expect(response.status).toBe(200);
++  expect(observations).toEqual([["p/first", image()], ["p/second", image()]]);
++  expect(body).toEqual(request());
++});
++
++it("isolates fusion panel calls and the judge from each other's nested changes", async () => {
++  const body = request();
++  const secondMutated = Promise.withResolvers();
++  const observations = new Map();
++  const handleSingleModel = async (attempt, model) => {
++    observations.set(model, { image: structuredClone(media(attempt)), stream: attempt.stream });
++    if (model === "p/first") {
++      media(attempt).image_url.url = "data:image/png;base64,first";
++      await secondMutated.promise;
++      observations.get(model).after = media(attempt).image_url.url;
++    } else if (model === "p/second") {
++      media(attempt).image_url.url = "data:image/png;base64,second";
++      secondMutated.resolve();
++    } else {
++      observations.get(model).prompt = attempt.messages.at(-1).content;
++      media(attempt).image_url.url = "data:image/png;base64,judge";
++    }
++    return answer(model);
++  };
++  const response = await handleFusionChat({
++    body, models: ["p/first", "p/second"], judgeModel: "p/judge", handleSingleModel, log, comboName: "fusion-fixture",
++  });
++  expect(response.status).toBe(200);
++  expect([...observations.keys()]).toEqual(["p/first", "p/second", "p/judge"]);
++  expect(observations.get("p/first")).toEqual({ image: image(), stream: false, after: "data:image/png;base64,first" });
++  expect(observations.get("p/second")).toEqual({ image: image(), stream: false });
++  expect(observations.get("p/judge")).toMatchObject({ image: image(), stream: true, prompt: expect.stringContaining("Source 1") });
++  expect(body).toEqual(request());
++});
++
++it("does not inherit another tenant's sticky model for the same client session", async () => {
++  const chosen = [];
++  const run = (tenant, choice) => handleComboChat({
++    body: request(), models: ["p/first", "p/second"], log,
++    comboName: "sticky-tenant-fixture", comboStrategy: "smart", smartPolicy: "strict",
++    sessionId: "same-client-session", tenant,
++    resolveSmartChoice: async () => ({ choice, confidence: 1 }),
++    handleSingleModel: async (_body, model) => { chosen.push(model); return answer(model); },
++  });
++  await run("trusted-fixture-a", "p/first");
++  await run("trusted-fixture-b", "p/second");
++  await run("trusted-fixture-a", "p/second");
++  expect(chosen).toEqual(["p/first", "p/second", "p/first"]);
++});
+diff --git a/tests/unit/gemini-server-parts-isolation.test.js b/tests/unit/gemini-server-parts-isolation.test.js
+index e2949f2..4cf08b8 100644
+--- a/tests/unit/gemini-server-parts-isolation.test.js
++++ b/tests/unit/gemini-server-parts-isolation.test.js
+@@ -83,7 +83,7 @@ describe("server-side tool parts are bound to session and scope", () => {
+   it("leaves the opaque thought-signature cache compatible", () => {
+     store.storeGeminiThoughtSignature("call_x", "opaque-sig", "session-a", MODEL);
+     expect(store.getGeminiThoughtSignatureSync("call_x", "session-a", MODEL)).toBe("opaque-sig");
+-    expect(store.getGeminiThoughtSignatureSync("call_x", null, MODEL)).toBe("opaque-sig");
++    expect(store.getGeminiThoughtSignatureSync("call_x", null, MODEL)).toBeNull();
+   });
+ });
+ 
+diff --git a/tests/unit/gemini-thought-signature-scoping.test.js b/tests/unit/gemini-thought-signature-scoping.test.js
+new file mode 100644
+index 0000000..90bb5a6
+--- /dev/null
++++ b/tests/unit/gemini-thought-signature-scoping.test.js
+@@ -0,0 +1,136 @@
++import { beforeEach, expect, it, vi } from "vitest";
++import { FORMATS } from "../../open-sse/translator/formats.js";
++import { SERVER_PARTS_PREFIX } from "../../open-sse/config/defaultThinkingSignature.js";
++
++const rows = new Map();
++vi.mock("../../src/lib/db/helpers/kvStore.js", () => ({
++  makeKv: () => ({
++    get: async (key) => rows.get(key) ?? null,
++    set: async (key, value) => { rows.set(key, value); },
++    remove: async (key) => { rows.delete(key); },
++    getAll: async () => Object.fromEntries(rows),
++  }),
++}));
++
++let store;
++const loadStore = async () => {
++  vi.resetModules();
++  store = await import("../../open-sse/services/thoughtSignatureStore.js");
++};
++beforeEach(async () => { rows.clear(); await loadStore(); });
++
++const MODEL = "gemini-3.8-flash";
++const CALL_ID = "call_fixture";
++const SIG = "fixture-thought-signature";
++const name = "record_version";
++const args = { version: "24.21.0", metadata: { b: 2, a: 1 }, priority: ["stable", "next"] };
++const sameArgs = { priority: ["stable", "next"], metadata: { a: 1, b: 2 }, version: "24.21.0" };
++const changedArgs = { ...args, version: "26.11.1" };
++const hostedParts = [{ toolCall: { id: "search_fixture", toolType: "GOOGLE_SEARCH_WEB", args: { queries: ["version"] } } }];
++
++it("uses only the exact session key in memory, including when a bare entry exists", () => {
++  store.storeGeminiThoughtSignature(CALL_ID, "first", "session-a", MODEL);
++  store.storeGeminiThoughtSignature(CALL_ID, "second", "session-b", MODEL);
++  expect(store.getGeminiThoughtSignatureSync(CALL_ID, "session-a", MODEL)).toBe("first");
++  expect(store.getGeminiThoughtSignatureSync(CALL_ID, "session-b", MODEL)).toBe("second");
++  expect(store.getGeminiThoughtSignatureSync(CALL_ID, "session-c", MODEL)).toBeNull();
++  expect(store.getGeminiThoughtSignatureSync(CALL_ID, null, MODEL)).toBeNull();
++  expect(rows.size).toBe(2);
++  store.storeGeminiThoughtSignature(CALL_ID, "unscoped", null, MODEL);
++  expect(store.getGeminiThoughtSignatureSync(CALL_ID, null, MODEL)).toBe("unscoped");
++  expect(store.getGeminiThoughtSignatureSync(CALL_ID, "session-c", MODEL)).toBeNull();
++});
++
++it("reads only the exact scoped address from persistent storage after a cold start", async () => {
++  store.storeGeminiThoughtSignature(CALL_ID, SIG, "session-a", MODEL, { name, args });
++  const legacyId = "legacy-unscoped";
++  rows.set(legacyId, { signature: "legacy-sig", family: "gemini", expiresAt: Date.now() + 60_000 });
++  await loadStore();
++  expect(await store.getGeminiThoughtSignature(CALL_ID, "session-b", MODEL)).toBeNull();
++  expect(await store.getGeminiThoughtSignature(CALL_ID, null, MODEL)).toBeNull();
++  expect(await store.getGeminiThoughtSignature(CALL_ID, "session-a", MODEL, { name, args: sameArgs })).toBe(SIG);
++  expect(await store.getGeminiThoughtSignature(CALL_ID, "session-a", MODEL, { name, args: changedArgs })).toBeNull();
++  expect(await store.getGeminiThoughtSignature(legacyId, null, MODEL)).toBe("legacy-sig");
++  expect(await store.getGeminiThoughtSignature(legacyId, "session-b", MODEL)).toBeNull();
++});
++
++it("keeps distinct session and call tuples apart even with punctuation in either part", async () => {
++  store.storeGeminiThoughtSignature("b:c", "first", "a", MODEL);
++  store.storeGeminiThoughtSignature("c", "second", "a:b", MODEL);
++  store.storeGeminiThoughtSignature("a:b:c", "unscoped", null, MODEL);
++  expect(store.getGeminiThoughtSignatureSync("b:c", "a", MODEL)).toBe("first");
++  expect(store.getGeminiThoughtSignatureSync("c", "a:b", MODEL)).toBe("second");
++  expect(store.getGeminiThoughtSignatureSync("a:b:c", null, MODEL)).toBe("unscoped");
++  await loadStore();
++  expect(await store.getGeminiThoughtSignature("b:c", "a", MODEL)).toBe("first");
++  expect(await store.getGeminiThoughtSignature("c", "a:b", MODEL)).toBe("second");
++});
++
++it("does not reuse ambiguous legacy addresses", async () => {
++  const row = { signature: "legacy-sig", family: "gemini", expiresAt: Date.now() + 60_000 };
++  rows.set("a:b:c", row);
++  rows.set("a:b", row);
++  expect(await store.getGeminiThoughtSignature("b:c", "a", MODEL)).toBeNull();
++  expect(await store.getGeminiThoughtSignature("c", "a:b", MODEL)).toBeNull();
++  expect(await store.getGeminiThoughtSignature("a:b", null, MODEL)).toBeNull();
++});
++
++it("does not return plaintext server parts as thought signatures, even for legacy rows", async () => {
++  store.storeGeminiServerParts(CALL_ID, hostedParts, "session-a", MODEL, "scope-a");
++  expect(store.getGeminiServerPartsSync(CALL_ID, "session-a", MODEL, "scope-a")).toEqual(hostedParts);
++  const serverKey = [...rows.keys()].find((key) => key.startsWith(SERVER_PARTS_PREFIX));
++  expect(serverKey).toBeDefined();
++  expect(store.getGeminiThoughtSignatureSync(serverKey, null, MODEL)).toBeNull();
++  const legacyKey = `${SERVER_PARTS_PREFIX}legacy`;
++  rows.set(legacyKey, { signature: JSON.stringify(hostedParts), family: "gemini", expiresAt: Date.now() + 60_000 });
++  await loadStore();
++  expect(await store.getGeminiThoughtSignature(serverKey, null, MODEL)).toBeNull();
++  expect(await store.getGeminiThoughtSignature(legacyKey, null, MODEL)).toBeNull();
++});
++
++it("compares call names and canonical arguments without inventing fingerprints for legacy callers", () => {
++  store.storeGeminiThoughtSignature(CALL_ID, SIG, "session-a", MODEL, { name, args });
++  const read = (call) => store.getGeminiThoughtSignatureSync(CALL_ID, "session-a", MODEL, call);
++  expect(read({ name, args: sameArgs })).toBe(SIG);
++  expect(read({ name: "other_tool", args })).toBeNull();
++  expect(read({ name, args: changedArgs })).toBeNull();
++  expect(read({ name, args: { ...args, priority: [...args.priority].reverse() } })).toBeNull();
++  expect(read({ name })).toBe(SIG);
++  store.storeGeminiThoughtSignature("legacy-call", "legacy-sig", "session-a", MODEL);
++  expect(store.getGeminiThoughtSignatureSync("legacy-call", "session-a", MODEL, { name, args })).toBe("legacy-sig");
++});
++
++it.each(["stream", "json"])("replays server parts and signatures only for the matching anchored call (%s)", async (mode) => {
++  const { openaiToGeminiRequest } = await import("../../open-sse/translator/request/openai-to-gemini.js");
++  const sessionId = "session-a";
++  const serverPartsSessionId = JSON.stringify(["trusted-fixture", "conversation-a"]);
++  const credentials = { _clientSessionId: sessionId, _geminiServerPartsSessionId: serverPartsSessionId };
++  const first = { role: "user", content: "Check the release." };
++  openaiToGeminiRequest(MODEL, { messages: [first] }, false, credentials);
++  const turnScope = credentials._geminiTurnScope;
++  const response = {
++    modelVersion: MODEL,
++    candidates: [{ content: { role: "model", parts: [
++      ...hostedParts,
++      { thoughtSignature: SIG, functionCall: { id: CALL_ID, name, args } },
++    ] } }],
++  };
++  if (mode === "stream") {
++    const { geminiToOpenAIResponse } = await import("../../open-sse/translator/response/gemini-to-openai.js");
++    geminiToOpenAIResponse(response, { turnScope, sessionId, serverPartsSessionId });
++  } else {
++    const { translateNonStreamingResponse } = await import("../../open-sse/handlers/chatCore/nonStreamingHandler.js");
++    translateNonStreamingResponse(response, FORMATS.GEMINI, FORMATS.OPENAI, null, turnScope, sessionId, serverPartsSessionId);
++  }
++  const replay = (callArgs) => openaiToGeminiRequest(MODEL, { messages: [
++    first,
++    { role: "assistant", tool_calls: [{ id: CALL_ID, type: "function", function: { name, arguments: JSON.stringify(callArgs) } }] },
++    { role: "tool", tool_call_id: CALL_ID, content: "ok" },
++  ] }, false, credentials).contents.find((turn) => turn.role === "model").parts;
++  const unchanged = replay(sameArgs);
++  expect(unchanged.filter((part) => part.toolCall)).toEqual(hostedParts);
++  expect(unchanged.find((part) => part.functionCall).thoughtSignature).toBe(SIG);
++  const rewritten = replay(changedArgs);
++  expect(rewritten.filter((part) => part.toolCall)).toEqual([]);
++  expect(rewritten.find((part) => part.functionCall).thoughtSignature).not.toBe(SIG);
++});
+diff --git a/tests/unit/kiro-session-replay-compaction.test.js b/tests/unit/kiro-session-replay-compaction.test.js
+index ae2c3db..fe108b3 100644
+--- a/tests/unit/kiro-session-replay-compaction.test.js
++++ b/tests/unit/kiro-session-replay-compaction.test.js
+@@ -1,4 +1,7 @@
+ import { beforeEach, describe, expect, it } from "vitest";
++import "../translator/registerAll.js";
++import { translateRequest } from "../../open-sse/translator/index.js";
++import { FORMATS } from "../../open-sse/translator/formats.js";
+ import { claudeToKiroRequest } from "../../open-sse/translator/request/claude-to-kiro.js";
+ import { applyKiroSessionReplay, clearKiroSessionReplayStore } from "../../open-sse/utils/kiroSessionReplay.js";
+ import { clearSessionStore } from "../../open-sse/utils/sessionManager.js";
+@@ -23,6 +26,16 @@ const replay = (turn, currentMessage, history = []) => applyKiroSessionReplay({
+   currentMessage,
+ });
+ 
++function translateKiro(source, text, tenant) {
++  const credentials = { connectionId: "shared-kiro-account", rawHeaders: { "x-session-id": "same-session" } };
++  const messages = [{ role: "user", content: text }];
++  const body = source === FORMATS.CLAUDE
++    ? { system: systemPrompt, messages }
++    : { messages: [{ role: "system", content: systemPrompt }, ...messages] };
++  return translateRequest(source, FORMATS.KIRO, modelId, body, true, credentials, "kiro", null,
++    [], credentials.connectionId, null, tenant).conversationState;
++}
++
+ beforeEach(() => {
+   clearKiroSessionReplayStore();
+   clearSessionStore();
+@@ -93,6 +106,28 @@ describe("Kiro session replay after compaction", () => {
+     expect(second.replayed).toBe(true);
+   });
+ 
++  it.each([FORMATS.CLAUDE, FORMATS.OPENAI])("isolates current-only %s replay between trusted tenants", (source) => {
++    const first = translateKiro(source, original, "authenticated-fixture-a");
++    const other = translateKiro(source, "Tenant B task", "authenticated-fixture-b");
++    expect(other.history).toEqual([]);
++    expect(JSON.stringify(other)).not.toContain(original);
++    expect(other.currentMessage.userInputMessage.content).toContain("Tenant B task");
++    const continuation = translateKiro(source, followUp, "authenticated-fixture-a");
++    const { content, modelId } = first.currentMessage.userInputMessage;
++    expect(continuation.history[0]).toEqual({ userInputMessage: { content, modelId } });
++    expect(JSON.stringify(continuation)).not.toContain("Tenant B task");
++  });
++
++  it.each([FORMATS.CLAUDE, FORMATS.OPENAI])("does not cache plaintext for an explicit null %s tenant", (source) => {
++    const anonymous = translateKiro(source, "Anonymous first task", null);
++    expect(anonymous.history).toEqual([]);
++    const anonymousNext = translateKiro(source, "Anonymous next task", null);
++    expect(anonymousNext.history).toEqual([]);
++    expect(anonymousNext.currentMessage.userInputMessage.content).toContain("Anonymous next task");
++    expect(translateKiro(source, "Fresh trusted task", "authenticated-fixture-c").history).toEqual([]);
++    expect(translateKiro(source, "Legacy direct task", undefined).history).toEqual([]);
++  });
++
+   it("preserves a compacted start in the Claude-to-Kiro target payload", () => {
+     const credentials = {
+       connectionId: "kiro-account",
+-- 
+2.55.0
+
