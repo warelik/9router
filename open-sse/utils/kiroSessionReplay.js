@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { MEMORY_CONFIG } from "../config/runtimeConfig.js";
 
 const sessionStartStore = new Map();
@@ -50,6 +51,18 @@ function canReplaceSessionStart(history, firstUserIndex) {
   return firstUserIndex === 0 && !hasToolResults(history[firstUserIndex]);
 }
 
+function fingerprintSessionStart(message) {
+  const raw = clone(message?.userInputMessage) || {};
+  delete raw.modelId;
+  return crypto.createHash("sha256").update(JSON.stringify(raw)).digest("hex");
+}
+
+function isContextSummary(message) {
+  const content = message?.userInputMessage?.content;
+  return typeof content === "string" && content.trimStart().startsWith("<CONTEXT_SUMMARY>") &&
+    content.includes("</CONTEXT_SUMMARY>");
+}
+
 function rememberSessionStart(key, entry) {
   if (sessionStartStore.size >= MAX_SESSION_STARTS) {
     sessionStartStore.delete(sessionStartStore.keys().next().value);
@@ -61,6 +74,7 @@ function rememberSessionStart(key, entry) {
  * Preserve Kiro cacheability by freezing the first user message (`msg0`) for a
  * session, replaying that exact message as the first history user on later
  * turns, and injecting volatile current-time context only into the current turn.
+ * A rewritten first turn becomes the new frozen start instead of being overwritten.
  */
 export function applyKiroSessionReplay({
   conversationId,
@@ -77,11 +91,17 @@ export function applyKiroSessionReplay({
   const baseHistory = clone(history) || [];
   const baseCurrent = clone(currentMessage) || { userInputMessage: { content: "" } };
 
-  if (existing && existing.modelId === modelId && existing.systemPrompt === systemPrompt) {
+  const firstUserIndex = findFirstUserIndex(baseHistory);
+  const replaceableSessionStart = canReplaceSessionStart(baseHistory, firstUserIndex);
+  const currentOnlyCompaction = existing && baseHistory.length === 0 && isContextSummary(baseCurrent) &&
+    fingerprintSessionStart(baseCurrent) !== existing.sessionStartFingerprint;
+
+  if (existing && existing.modelId === modelId && existing.systemPrompt === systemPrompt &&
+      !currentOnlyCompaction && (!replaceableSessionStart ||
+        fingerprintSessionStart(baseHistory[firstUserIndex]) === existing.sessionStartFingerprint)) {
     existing.lastUsed = Date.now();
-    const firstUserIndex = findFirstUserIndex(baseHistory);
     const sessionStart = ensureUserMessageModelId(clone(existing.sessionStart), modelId);
-    if (canReplaceSessionStart(baseHistory, firstUserIndex)) {
+    if (replaceableSessionStart) {
       baseHistory[firstUserIndex] = sessionStart;
     } else {
       baseHistory.unshift(sessionStart);
@@ -96,22 +116,22 @@ export function applyKiroSessionReplay({
     };
   }
 
-  const firstUserIndex = findFirstUserIndex(baseHistory);
   let sessionStart;
+  let sessionStartFingerprint;
   let nextCurrent = ensureUserMessageModelId(baseCurrent, modelId);
-  if (canReplaceSessionStart(baseHistory, firstUserIndex)) {
+  if (replaceableSessionStart) {
+    sessionStartFingerprint = fingerprintSessionStart(baseHistory[firstUserIndex]);
     sessionStart = prefixUserMessage(baseHistory[firstUserIndex], contentPrefix, modelId);
     baseHistory[firstUserIndex] = clone(sessionStart);
     nextCurrent = prefixUserMessage(baseCurrent, currentContentPrefix, modelId);
   } else if (firstUserIndex >= 0) {
-    sessionStart = prefixUserMessage(
-      { userInputMessage: { content: "", modelId } },
-      contentPrefix,
-      modelId
-    );
+    const syntheticStart = { userInputMessage: { content: "", modelId } };
+    sessionStartFingerprint = fingerprintSessionStart(syntheticStart);
+    sessionStart = prefixUserMessage(syntheticStart, contentPrefix, modelId);
     baseHistory.unshift(clone(sessionStart));
     nextCurrent = prefixUserMessage(baseCurrent, currentContentPrefix, modelId);
   } else {
+    sessionStartFingerprint = fingerprintSessionStart(baseCurrent);
     sessionStart = prefixUserMessage(baseCurrent, contentPrefix, modelId);
     nextCurrent = clone(sessionStart);
   }
@@ -119,6 +139,7 @@ export function applyKiroSessionReplay({
   if (conversationId) {
     rememberSessionStart(key, {
       sessionStart: clone(sessionStart),
+      sessionStartFingerprint,
       modelId,
       systemPrompt,
     });
