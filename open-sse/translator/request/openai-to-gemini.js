@@ -254,13 +254,15 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
             if (tc.type !== OPENAI_BLOCK.FUNCTION) continue;
             if (tc.id && tc.function?.name) tcID2Name.set(tc.id, tc.function.name);
 
-            const args = tryParseJSON(tc.function?.arguments || "{}");
-            const cachedSig = tc.id ? getGeminiThoughtSignatureSync(tc.id, sessionId, model) : null;
+            const rawArgs = tc.function?.arguments;
+            const args = tryParseJSON(rawArgs || "{}");
+            const call = { name: tc.function?.name, args: rawArgs ? args : null };
+            const cachedSig = tc.id ? getGeminiThoughtSignatureSync(tc.id, sessionId, model, call) : null;
             // First call gets cached signature or fallback; sibling calls remain unsigned if no cached sig
             const callSig = cachedSig || (!firstFunctionCallSeen ? signature : undefined);
             firstFunctionCallSeen = true;
 
-            const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope) : null;
+            const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope, call) : null;
             if (serverParts) parts.push(...serverParts);
             // Emitted id is uniquified; signature and server-part lookups stay on
             // the ORIGINAL id so cached entries are still found.
@@ -479,7 +481,8 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
           if (block.type === CLAUDE_BLOCK.TEXT) {
             parts.push({ text: block.text });
           } else if (block.type === CLAUDE_BLOCK.TOOL_USE) {
-            const cachedSig = block.id ? getGeminiThoughtSignatureSync(block.id, credentials?._clientSessionId, model) : null;
+            const call = { name: block.name, args: block.input };
+            const cachedSig = block.id ? getGeminiThoughtSignatureSync(block.id, credentials?._clientSessionId, model, call) : null;
             const callSig = cachedSig || (!firstToolUseSeen ? signature : undefined);
             firstToolUseSeen = true;
 
