@@ -173,7 +173,7 @@ export async function handleForcedSSEToJson(options) {
   return readForcedSSE(options).finally(options.trackDone);
 }
 
-async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, appendLog, reqTag, log }) {
+async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, appendLog, reqTag, log, codexCompact = false }) {
 
   const ctx = {
     provider, model, connectionId,
@@ -189,6 +189,14 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
   if (isCodexResponsesApi) {
     try {
       const jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
+      if (codexCompact) {
+        const checkpoints = jsonResponse.output.filter(item => item?.type === RESPONSES_ITEM.COMPACTION);
+        if (jsonResponse.status !== "completed" || checkpoints.length !== 1
+          || typeof checkpoints[0].encrypted_content !== "string" || !checkpoints[0].encrypted_content) {
+          return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Codex compaction did not return a checkpoint");
+        }
+        jsonResponse.object = "response.compaction";
+      }
       if (onRequestSuccess) await onRequestSuccess();
 
       const usage = jsonResponse.usage || {};

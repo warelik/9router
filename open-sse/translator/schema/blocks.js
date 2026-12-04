@@ -46,6 +46,7 @@ export const RESPONSES_ITEM = {
   WEB_SEARCH_CALL: "web_search_call",
   ADDITIONAL_TOOLS: "additional_tools",
   COMPACTION: "compaction",
+  COMPACTION_TRIGGER: "compaction_trigger",
   REASONING: "reasoning",
   MCP_APPROVAL_REQUEST: "mcp_approval_request",
   OUTPUT_TEXT: "output_text",
