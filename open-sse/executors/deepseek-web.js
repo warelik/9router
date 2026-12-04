@@ -3,6 +3,7 @@
 // The web endpoint (`/api/v0/chat/completion`) accepts only a flat `prompt` string
 // guarded by a DeepSeekHashV1 proof-of-work header; auth is the `userToken` from
 // DeepSeek localStorage exchanged for a short-lived access token via /users/current.
+import { createHash } from "node:crypto";
 import { BaseExecutor } from "./base.js";
 import { ACCEPT_ENCODING } from "../utils/zstdCompat.js";
 import { SSE_DONE, SSE_HEADERS_NO_BUFFER } from "../utils/sseConstants.js";
@@ -506,9 +507,9 @@ const DEFAULT_AUTO_HISTORY_WINDOW = 20;
  *
  * The web endpoint takes only a `prompt` string, not a `messages` array. For a
  * single-turn request we keep the minimal behavior — system prompt(s) + the last
- * user message. For multi-turn, `historyWindow > 0` stitches the last N
- * non-system messages into a role-tagged transcript (rolling-window memory);
- * when unset we auto-apply a bounded window instead of dropping every earlier turn.
+ * user message. For multi-turn, the role-tagged transcript keeps the first
+ * user turn and fills the window with the most recent non-system turns.
+ * A one-turn window keeps both the first and latest turn when they differ.
  */
 export function messagesToPrompt(messages, historyWindow = 0) {
   if (messages.length === 0) return "";
@@ -547,6 +548,11 @@ export function messagesToPrompt(messages, historyWindow = 0) {
 
   if (effectiveWindow > 0 && conversation.length > 1) {
     const recent = conversation.slice(-effectiveWindow);
+    const firstUserIndex = conversation.findIndex((turn) => turn.role === "user");
+    if (firstUserIndex >= 0 && firstUserIndex < conversation.length - recent.length) {
+      if (recent.length > 1) recent.shift();
+      recent.unshift(conversation[firstUserIndex]);
+    }
     const transcript = recent
       .map((turn) =>
         turn.role === "assistant"
@@ -562,6 +568,22 @@ export function messagesToPrompt(messages, historyWindow = 0) {
   }
 
   return parts.join("\n\n").replace(/!\[.*?\]\(.*?\)/g, "");
+}
+
+export function deepSeekSessionCacheKey(userToken, modelType, messages) {
+  const systemParts = [];
+  let firstUserText = "";
+  for (const message of messages) {
+    if (message.role === "system") {
+      const text = extractMessageText(message.content).trim();
+      if (text) systemParts.push(text);
+    } else if (message.role === "user" && !firstUserText) {
+      firstUserText = extractMessageText(message.content).trim();
+    }
+  }
+  return createHash("sha256")
+    .update(JSON.stringify([userToken, modelType, systemParts, firstUserText]))
+    .digest("hex");
 }
 
 // ── DeepSeek API calls (Bearer token auth) ──────────────────────────────
@@ -825,10 +847,9 @@ export class DeepSeekWebExecutor extends BaseExecutor {
 
     const { modelType, thinkingEnabled, searchEnabled } = resolveModelOptions(model, bodyObj);
 
-    // Per-connection memory config. Defaults preserve the legacy
-    // fresh-session-per-request, last-user-message-only behavior.
     const psd = rawCreds.providerSpecificData ?? {};
     const persistSession = psd.persistSession === true;
+    const sessionKey = persistSession ? deepSeekSessionCacheKey(userToken, modelType, promptMessages) : null;
     const historyWindow =
       typeof psd.historyWindow === "number" && psd.historyWindow > 0 ? psd.historyWindow : 0;
 
@@ -879,17 +900,14 @@ export class DeepSeekWebExecutor extends BaseExecutor {
         return { resp, reqHeaders, requestPayload };
       };
 
-      // Acquire a session. With persistSession we reuse one upstream session per
-      // userToken (rolling-window memory); otherwise we create a fresh one per
-      // request (legacy behavior — dodges stale sessions when the user deletes
-      // chats in the DeepSeek UI).
+      // Reuse a session only within the same account, model and current head.
       const acquireSession = async () => {
         if (persistSession) {
-          const cached = sessionCache.get(userToken);
+          const cached = sessionCache.get(sessionKey);
           if (cached) return { sessionId: cached.sessionId, reused: true };
           const created = await createSession(accessToken, signal);
           evictOldest(sessionCache);
-          sessionCache.set(userToken, { sessionId: created, createdAt: Date.now() });
+          sessionCache.set(sessionKey, { sessionId: created, createdAt: Date.now() });
           return { sessionId: created, reused: false };
         }
         return { sessionId: await createSession(accessToken, signal), reused: false };
@@ -914,10 +932,10 @@ export class DeepSeekWebExecutor extends BaseExecutor {
       // DeepSeek UI). Drop it, create a fresh session, and retry once.
       if (!resp.ok && persistSession && reusedSession) {
         log?.warn?.("DEEPSEEK-WEB", "Reused session failed — retrying with a fresh session");
-        sessionCache.delete(userToken);
+        sessionCache.delete(sessionKey);
         sessionId = await createSession(accessToken, signal);
         evictOldest(sessionCache);
-        sessionCache.set(userToken, { sessionId, createdAt: Date.now() });
+        sessionCache.set(sessionKey, { sessionId, createdAt: Date.now() });
         reusedSession = false;
         ({ resp, reqHeaders, requestPayload } = await performCompletion(sessionId));
       }
@@ -942,7 +960,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
           /* ignore */
         }
 
-        if (persistSession) sessionCache.delete(userToken);
+        if (persistSession) sessionCache.delete(sessionKey);
         deleteSessionOnDeepSeek(accessToken, sessionId).catch(() => {});
         return {
           response: errorResponse(status, errMsg),
@@ -965,7 +983,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
             if (parsed.code === 40003) {
               tokenCache.delete(userToken);
             }
-            if (persistSession) sessionCache.delete(userToken);
+            if (persistSession) sessionCache.delete(sessionKey);
             deleteSessionOnDeepSeek(accessToken, sessionId).catch(() => {});
             return {
               response: errorResponse(status, errMsg, parsed.code),
@@ -1019,12 +1037,12 @@ export class DeepSeekWebExecutor extends BaseExecutor {
         };
         if (hasMalformedDeepSeekToolIntent(parsed.content, requestedTools)) {
           log?.warn?.("DEEPSEEK-WEB", "Malformed tool envelope — retrying once with nonce binding");
-          sessionCache.delete(userToken);
+          sessionCache.delete(sessionKey);
           await deleteSessionOnDeepSeek(accessToken, sessionId).catch(() => {});
           sessionId = await createSession(accessToken, signal);
           if (persistSession) {
             evictOldest(sessionCache);
-            sessionCache.set(userToken, { sessionId, createdAt: Date.now() });
+            sessionCache.set(sessionKey, { sessionId, createdAt: Date.now() });
           }
           const repairPrompt = [
             prompt,
