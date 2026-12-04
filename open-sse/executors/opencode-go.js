@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { DefaultExecutor } from "./default.js";
+import { RESPONSES_ITEM } from "../translator/schema/blocks.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { getModelTargetFormat } from "../config/providerModels.js";
 import { FORMATS } from "../translator/formats.js";
@@ -91,7 +92,8 @@ function sanitizeResponsesItems(body) {
     // Strip prior-turn reasoning items: Muse Spark contributor models route to
     // an upstream Console backend where encrypted_content cannot be validated across
     // rotated accounts or sessions, causing 400 "reasoning encrypted_content was not issued to this caller".
-    if (item.type === "reasoning") return false;
+    if (item.type === RESPONSES_ITEM.REASONING) return false;
+    if (item.type === RESPONSES_ITEM.COMPACTION) return true;
     delete item.encrypted_content;
     delete item.reasoning_encrypted_content;
     if (item.type === "function_call") {

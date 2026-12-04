@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { DefaultExecutor } from "./default.js";
+import { RESPONSES_ITEM } from "../translator/schema/blocks.js";
 
 const FOREIGN_REASONING_ERROR = "reasoning `encrypted_content` was not issued to this caller";
 const EXPIRED_REASONING_REFERENCE = /Referenced reasoning item '([^']+)' was not found or has expired/;
@@ -36,8 +37,8 @@ function hasContent(item) {
  * dropped because an anonymous empty reasoning item carries no usable state.
  *
  * When incompatibleHashes is provided, only payloads already known to be
- * rejected for this caller are removed. Without it, every encrypted payload
- * is removed for a recovery attempt after Meta has identified a mismatch.
+ * rejected for this caller are removed. A compaction item is never stripped:
+ * without its opaque payload it cannot carry the compacted history.
  */
 export function sanitizeMuseForeignReasoning(body, incompatibleHashes = null) {
   if (!body || typeof body !== "object" || Array.isArray(body) || !Array.isArray(body.input)) {
@@ -49,7 +50,7 @@ export function sanitizeMuseForeignReasoning(body, incompatibleHashes = null) {
   const input = [];
 
   for (const item of body.input) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
+    if (!item || typeof item !== "object" || Array.isArray(item) || item.type === RESPONSES_ITEM.COMPACTION) {
       input.push(item);
       continue;
     }
