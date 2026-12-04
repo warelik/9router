@@ -4,24 +4,36 @@ import * as proxy from "../../open-sse/utils/proxyFetch.js";
 
 const model = "gpt-6.1-sol";
 const routes = (fetch) => fetch.mock.calls.map(([url]) => new URL(url).pathname.replace("/backend-api/codex", ""));
+const wire = (fetch, index) => JSON.parse(fetch.mock.calls[index][1].body);
 const normal = "/responses";
-const compact = "/responses/compact";
+const trigger = { type: "compaction_trigger" };
+const isTrigger = (item) => item?.type === trigger.type;
+const userMessage = { type: "message", role: "user", content: [{ type: "input_text", text: "current request" }] };
 const send = (executor, connectionId, extra = {}) => executor.execute({
   model, body: { model, input: "current request", ...extra }, stream: true,
   credentials: { connectionId, accessToken: "fixture-token" },
 });
 
+function expectCompactWire(body) {
+  expect(body.input.filter(isTrigger)).toEqual([trigger]);
+  expect(body.input.at(-1)).toEqual(trigger);
+  expect(body).not.toHaveProperty("_compact");
+}
+
 afterEach(() => vi.restoreAllMocks());
 
-it("selects the endpoint of the current Codex request, not the preceding one", async () => {
+it("adapts only the compact request in an ordinary–compact–ordinary sequence", async () => {
   const fetch = vi.spyOn(proxy, "proxyAwareFetch").mockImplementation(async () => new Response(null));
   const executor = new CodexExecutor();
   await send(executor, "one");
   await send(executor, "two", { _compact: true });
   await send(executor, "three");
-  expect(routes(fetch)).toEqual([normal, compact, normal]);
-  expect(executor.buildUrl(model, true)).toMatch(/\/responses$/);
-  for (const [, init] of fetch.mock.calls) expect(JSON.parse(init.body)).not.toHaveProperty("_compact");
+  expect(routes(fetch)).toEqual([normal, normal, normal]);
+  expect(wire(fetch, 0).input.some(isTrigger)).toBe(false);
+  expectCompactWire(wire(fetch, 1));
+  expect(wire(fetch, 1).input[0].type).toBe("additional_tools");
+  expect(wire(fetch, 1).input).toContainEqual(userMessage);
+  expect(wire(fetch, 2).input.some(isTrigger)).toBe(false);
 });
 
 it("does not borrow compact mode between overlapping sends", async () => {
@@ -39,10 +51,12 @@ it("does not borrow compact mode between overlapping sends", async () => {
     release.resolve(new Response(null));
     await first;
   }
-  expect(routes(fetch)).toEqual([compact, normal]);
+  expect(routes(fetch)).toEqual([normal, normal]);
+  expectCompactWire(wire(fetch, 0));
+  expect(wire(fetch, 1).input.some(isTrigger)).toBe(false);
 });
 
-it.each(["http", "sse"])("keeps compact URL and tool policy on a %s retry", async (layer) => {
+it.each(["http", "sse"])("keeps exactly one compact trigger on a %s retry", async (layer) => {
   const initial = layer === "http"
     ? new Response(null, { status: 502 })
     : new Response('event: error\ndata: {"type":"error","error":{"type":"server_is_overloaded","message":"overloaded"}}\n\n', {
@@ -52,15 +66,44 @@ it.each(["http", "sse"])("keeps compact URL and tool policy on a %s retry", asyn
     .mockImplementation(async () => new Response(null));
   const executor = new CodexExecutor();
   executor.config = { ...executor.config, retry: { 502: { attempts: 1, delayMs: 0 }, 503: { attempts: 1, delayMs: 0 } } };
-  const result = await send(executor, `retry-${layer}`, {
+  const body = {
+    model,
     _compact: true,
-    input: [{ role: "user", content: [{ type: "input_text", text: "compact now" }] }, { type: "web_search_call", status: "completed" }],
+    input: [userMessage, { type: "web_search_call", status: "completed" }],
+  };
+  let result = await executor.execute({
+    model, body, stream: true,
+    credentials: { connectionId: `retry-${layer}`, accessToken: "fixture-token" },
   });
-  expect(result.response.status).toBe(200);
-  expect(routes(fetch)).toEqual([compact, compact]);
-  for (const [, init] of fetch.mock.calls) {
-    const body = JSON.parse(init.body);
-    expect(body).not.toHaveProperty("_compact");
-    expect(body.tools ?? []).not.toContainEqual({ type: "web_search" });
+  if (layer === "sse") {
+    expect(result.response.status).toBe(503);
+    result = await executor.execute({
+      model, body, stream: true,
+      credentials: { connectionId: `retry-${layer}-failover`, accessToken: "fixture-token" },
+    });
   }
+  expect(result.response.status).toBe(200);
+  expect(routes(fetch)).toEqual([normal, normal]);
+  for (const [, init] of fetch.mock.calls) {
+    const wireBody = JSON.parse(init.body);
+    expectCompactWire(wireBody);
+    expect(wireBody.tools.filter((tool) => tool.type === "web_search")).toHaveLength(1);
+    expect(init.headers["x-openai-internal-codex-responses-lite"]).toBeUndefined();
+  }
+});
+
+it("moves a duplicate or misplaced trigger to one final item only for the compact adapter", async () => {
+  const fetch = vi.spyOn(proxy, "proxyAwareFetch").mockImplementation(async () => new Response(null));
+  const executor = new CodexExecutor();
+  await send(executor, "compact", { _compact: true, input: [trigger, userMessage, trigger] });
+  expectCompactWire(wire(fetch, 0));
+  expect(wire(fetch, 0).input.at(-2)).toEqual(userMessage);
+  expect(routes(fetch)).toEqual([normal]);
+});
+
+it("leaves a client-supplied native trigger in ordinary Responses input", async () => {
+  const fetch = vi.spyOn(proxy, "proxyAwareFetch").mockImplementation(async () => new Response(null));
+  await send(new CodexExecutor(), "native", { input: [trigger, userMessage] });
+  expect(routes(fetch)).toEqual([normal]);
+  expect(wire(fetch, 0).input.slice(-2)).toEqual([trigger, userMessage]);
 });
