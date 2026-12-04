@@ -365,6 +365,7 @@ export function openaiToKiroRequest(model, body, stream, credentials) {
     ephemeral: sessionIdentity.ephemeral,
   });
   const replay = applyKiroSessionReplay({
+    tenant: Object.hasOwn(credentials ?? {}, "_serverPartsTenant") ? credentials._serverPartsTenant : undefined,
     conversationId,
     connectionId: credentials?.connectionId,
     modelId: upstreamModel,

@@ -227,8 +227,10 @@ function openaiToGeminiBase(model, body, stream, serverPartsSessionId = null) {
             if (tc.type !== OPENAI_BLOCK.FUNCTION) continue;
             if (tc.id && tc.function?.name) tcID2Name.set(tc.id, tc.function.name);
 
-            const args = tryParseJSON(tc.function?.arguments || "{}");
-            const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope) : null;
+            const rawArgs = tc.function?.arguments;
+            const args = tryParseJSON(rawArgs || "{}");
+            const call = { name: tc.function?.name, args: rawArgs ? args : null };
+            const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope, call) : null;
             if (serverParts) parts.push(...serverParts);
             const emitId = toolCallIdUniquifier.next(tc.id);
 

@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import "../translator/registerAll.js";
+import { translateRequest } from "../../open-sse/translator/index.js";
+import { FORMATS } from "../../open-sse/translator/formats.js";
 import { claudeToKiroRequest } from "../../open-sse/translator/request/claude-to-kiro.js";
 import { applyKiroSessionReplay, clearKiroSessionReplayStore } from "../../open-sse/utils/kiroSessionReplay.js";
 import { clearSessionStore } from "../../open-sse/utils/sessionManager.js";
@@ -22,6 +25,16 @@ const replay = (turn, currentMessage, history = []) => applyKiroSessionReplay({
   history,
   currentMessage,
 });
+
+function translateKiro(source, text, tenant) {
+  const credentials = { connectionId: "shared-kiro-account", rawHeaders: { "x-session-id": "same-session" } };
+  const messages = [{ role: "user", content: text }];
+  const body = source === FORMATS.CLAUDE
+    ? { system: systemPrompt, messages }
+    : { messages: [{ role: "system", content: systemPrompt }, ...messages] };
+  return translateRequest(source, FORMATS.KIRO, modelId, body, true, credentials, "kiro", null,
+    [], credentials.connectionId, null, tenant).conversationState;
+}
 
 beforeEach(() => {
   clearKiroSessionReplayStore();
@@ -91,6 +104,28 @@ describe("Kiro session replay after compaction", () => {
     expect(second.history).toEqual([first.currentMessage, result, assistant]);
     expect(second.currentMessage).toEqual(user(`${time(2)}\n\n${followUp}`));
     expect(second.replayed).toBe(true);
+  });
+
+  it.each([FORMATS.CLAUDE, FORMATS.OPENAI])("isolates current-only %s replay between trusted tenants", (source) => {
+    const first = translateKiro(source, original, "authenticated-fixture-a");
+    const other = translateKiro(source, "Tenant B task", "authenticated-fixture-b");
+    expect(other.history).toEqual([]);
+    expect(JSON.stringify(other)).not.toContain(original);
+    expect(other.currentMessage.userInputMessage.content).toContain("Tenant B task");
+    const continuation = translateKiro(source, followUp, "authenticated-fixture-a");
+    const { content, modelId } = first.currentMessage.userInputMessage;
+    expect(continuation.history[0]).toEqual({ userInputMessage: { content, modelId } });
+    expect(JSON.stringify(continuation)).not.toContain("Tenant B task");
+  });
+
+  it.each([FORMATS.CLAUDE, FORMATS.OPENAI])("does not cache plaintext for an explicit null %s tenant", (source) => {
+    const anonymous = translateKiro(source, "Anonymous first task", null);
+    expect(anonymous.history).toEqual([]);
+    const anonymousNext = translateKiro(source, "Anonymous next task", null);
+    expect(anonymousNext.history).toEqual([]);
+    expect(anonymousNext.currentMessage.userInputMessage.content).toContain("Anonymous next task");
+    expect(translateKiro(source, "Fresh trusted task", "authenticated-fixture-c").history).toEqual([]);
+    expect(translateKiro(source, "Legacy direct task", undefined).history).toEqual([]);
   });
 
   it("preserves a compacted start in the Claude-to-Kiro target payload", () => {
