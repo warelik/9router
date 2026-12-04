@@ -8,10 +8,6 @@ function clone(value) {
   return value == null ? value : JSON.parse(JSON.stringify(value));
 }
 
-function sessionKey(connectionId, conversationId) {
-  return `${connectionId || ""}:${conversationId || ""}`;
-}
-
 function ensureUserMessageModelId(message, modelId) {
   if (message?.userInputMessage && !message.userInputMessage.modelId && modelId) {
     message.userInputMessage.modelId = modelId;
@@ -77,6 +73,7 @@ function rememberSessionStart(key, entry) {
  * A rewritten first turn becomes the new frozen start instead of being overwritten.
  */
 export function applyKiroSessionReplay({
+  tenant,
   conversationId,
   connectionId,
   modelId,
@@ -86,8 +83,10 @@ export function applyKiroSessionReplay({
   history = [],
   currentMessage,
 } = {}) {
-  const key = sessionKey(connectionId, conversationId);
-  const existing = conversationId ? sessionStartStore.get(key) : null;
+  // Omitted tenant preserves direct callers; an untrusted HTTP caller has an explicit null.
+  const canCache = conversationId && (tenant === undefined || (typeof tenant === "string" && tenant.length > 0));
+  const key = canCache ? JSON.stringify([tenant ?? null, connectionId || null, conversationId]) : null;
+  const existing = key ? sessionStartStore.get(key) : null;
   const baseHistory = clone(history) || [];
   const baseCurrent = clone(currentMessage) || { userInputMessage: { content: "" } };
 
@@ -136,7 +135,7 @@ export function applyKiroSessionReplay({
     nextCurrent = clone(sessionStart);
   }
 
-  if (conversationId) {
+  if (key) {
     rememberSessionStart(key, {
       sessionStart: clone(sessionStart),
       sessionStartFingerprint,

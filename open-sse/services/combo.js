@@ -356,6 +356,7 @@ export function isZeroContentResponse(data, nativeResponseProjection = null) {
  * @param {number|string} [options.comboStickyLimit=1] - Requests per combo model before switching
  * @param {boolean} [options.autoSwitch=true] - Capability auto-switching
  * @param {string|null} [options.sessionId=null] - Client session identifier for prompt cache retention
+ * @param {string|null} [options.tenant] - Trusted scope for sticky routing; null disables it
  * @param {string} [options.smartPolicy="smart"] - Policy: "smart" (adaptive ≥80%), "strict" (lock 1st model), "per-turn", or "custom"
  * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
  * @param {number} [options.confidenceThreshold=0.8] - Minimum confidence required for model switch (0-1)
@@ -382,6 +383,7 @@ export async function handleComboChat({
   comboStickyLimit = 1,
   autoSwitch = true,
   sessionId = null,
+  tenant,
   smartPolicy = "smart",
   sessionSticky = true,
   confidenceThreshold = 0.8,
@@ -395,6 +397,7 @@ export async function handleComboChat({
   let sawAccountFailure = false;
   let rotatedModels = models;
   let activeStickyModel = null;
+  const stickySessionId = sessionId && (tenant === undefined ? sessionId : tenant ? JSON.stringify([tenant, sessionId]) : null);
 
   if (comboStrategy === "smart") {
     const policy = (typeof smartPolicy === "string" ? smartPolicy : "smart").toLowerCase();
@@ -412,8 +415,8 @@ export async function handleComboChat({
       if (Number.isFinite(custom) && custom > 0) switchThreshold = custom;
     }
 
-    if (!isPerTurn && sessionId) {
-      activeStickyModel = getStickyComboModel(comboName, sessionId, models);
+    if (!isPerTurn && stickySessionId) {
+      activeStickyModel = getStickyComboModel(comboName, stickySessionId, models);
     }
 
     if (activeStickyModel) {
@@ -432,8 +435,8 @@ export async function handleComboChat({
             // Task changed with high confidence: switch model and update session
             rotatedModels = orderModelsByChoice(models, smartResult);
             log.info("COMBO", `smart-router [smart-switch] task changed → switched from ${activeStickyModel} to ${newChoice} (confidence: ${conf} >= ${switchThreshold})`);
-            if (sessionId) {
-              setStickyComboModel(comboName, sessionId, newChoice);
+            if (stickySessionId) {
+              setStickyComboModel(comboName, stickySessionId, newChoice);
               activeStickyModel = newChoice;
             }
           } else {
@@ -461,8 +464,8 @@ export async function handleComboChat({
           } else {
             rotatedModels = orderModelsByChoice(models, smartResult);
             log.info("COMBO", `smart-router selected ${smartResult.choice} (confidence: ${conf ?? "N/A"})`);
-            if (!isPerTurn && sessionId) {
-              setStickyComboModel(comboName, sessionId, smartResult.choice);
+            if (!isPerTurn && stickySessionId) {
+              setStickyComboModel(comboName, stickySessionId, smartResult.choice);
               activeStickyModel = smartResult.choice;
             }
           }
@@ -508,7 +511,7 @@ export async function handleComboChat({
       const holdMs = holdDeadlineAt
         ? Math.max(0, Math.min(COMBO_MODEL_WAIT_MS, holdDeadlineAt - Date.now()))
         : undefined;
-      const result = await handleSingleModel(body, modelStr, holdMs);
+      const result = await handleSingleModel(structuredClone(body), modelStr, holdMs);
       
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
@@ -541,8 +544,8 @@ export async function handleComboChat({
                 const peekBody = await result.clone().json();
                 if (isZeroContentResponse(peekBody, nativeResponseProjection)) {
                   log.warn("COMBO", `Model ${modelStr} returned HTTP 200 with zero usable content, falling back to next model`);
-                  if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-                    clearStickyComboSession(comboName, sessionId);
+                  if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
+                    clearStickyComboSession(comboName, stickySessionId);
                   }
                   lastEmptyError = "Zero usable content";
                   continue;
@@ -573,8 +576,8 @@ export async function handleComboChat({
         }
 
         log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — falling through to next candidate`);
-        if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-          clearStickyComboSession(comboName, sessionId);
+        if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
+          clearStickyComboSession(comboName, stickySessionId);
         }
         // Drain/close the discarded stream in the background so its usage logging still runs.
         peeked.response.body?.cancel?.().catch(() => {});
@@ -584,8 +587,8 @@ export async function handleComboChat({
       }
 
       // If the model that failed was the session-sticky model, clear it so next turns re-evaluate
-      if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-        clearStickyComboSession(comboName, sessionId);
+      if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
+        clearStickyComboSession(comboName, stickySessionId);
       }
 
       // Extract error info from response
@@ -654,8 +657,8 @@ export async function handleComboChat({
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
       // Catch unexpected exceptions to ensure fallback continues
-      if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-        clearStickyComboSession(comboName, sessionId);
+      if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
+        clearStickyComboSession(comboName, stickySessionId);
       }
       sawAccountFailure = true;
       lastError = error.message || String(error);
@@ -887,7 +890,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 
   // A single-model fusion has nothing to fuse — just answer directly.
   if (panel.length === 1) {
-    return handleSingleModel(body, panel[0]);
+    return handleSingleModel(structuredClone(body), panel[0]);
   }
 
   const cfg = { ...FUSION_DEFAULTS, ...(tuning || {}) };
@@ -910,7 +913,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   }
 
   const t0 = Date.now();
-  const calls = panel.map((m) => withTimeout(handleSingleModel(panelBody, m, true), cfg.panelHardTimeoutMs));
+  const calls = panel.map((m) => withTimeout(handleSingleModel(structuredClone(panelBody), m, true), cfg.panelHardTimeoutMs));
   const settled = await collectPanel(calls, { ...cfg, minPanel });
   log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
 
@@ -947,11 +950,11 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   }
   if (answers.length === 1) {
     log.info("FUSION", `Only ${answers[0].model} succeeded — answering directly (no fusion)`);
-    return handleSingleModel(body, answers[0].model);
+    return handleSingleModel(structuredClone(body), answers[0].model);
   }
 
   // 4. Judge analyzes + writes one final answer (streams to client if requested).
-  const judgeBody = appendUserTurn(body, buildJudgePrompt(answers));
+  const judgeBody = appendUserTurn(structuredClone(body), buildJudgePrompt(answers));
   log.info("FUSION", `Judging ${answers.length} answers with ${judge}`);
   return handleSingleModel(judgeBody, judge);
 }
