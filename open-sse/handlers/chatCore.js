@@ -196,6 +196,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model);
   if (clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
   reqLogger.logRawRequest(body);
+  const codexCompact = provider === "codex" && body?._compact === true;
+  if (codexCompact && (sourceFormat !== FORMATS.OPENAI_RESPONSES
+    || !(typeof body.input === "string" ? body.input.trim().length > 0
+      : Array.isArray(body.input) && body.input.some(item => item != null && item.type !== RESPONSES_ITEM.COMPACTION_TRIGGER)))) {
+    return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Codex compaction requires the full Responses input history.");
+  }
   if (sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat !== FORMATS.OPENAI_RESPONSES
     && Array.isArray(body.input) && body.input.some(item => item?.type === RESPONSES_ITEM.COMPACTION)) {
     return createErrorResult(HTTP_STATUS.BAD_REQUEST,
@@ -611,7 +617,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // non-stream OpenAI/native client behind a Responses upstream must also take
   // this path — handleForcedSSEToJson returns null when the body is not SSE.
   if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
-    const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog });
+    const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog, codexCompact });
     if (result) { streamController.handleComplete(); return result; }
   }
 

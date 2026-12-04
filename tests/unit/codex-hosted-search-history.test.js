@@ -71,7 +71,7 @@ describe("Codex hosted search history forces regular transport", () => {
     expect(headers["x-openai-internal-codex-responses-lite"]).toBeUndefined();
   });
 
-  it("does not inject web_search into compact requests", () => {
+  it("declares web_search for compact history on the regular Responses wire", () => {
     const executor = new CodexExecutor();
     const body = executor.transformRequest("gpt-6.1-sol", {
       model: "gpt-6.1-sol",
@@ -82,9 +82,9 @@ describe("Codex hosted search history forces regular transport", () => {
     }, true, credentials);
 
     const tools = Array.isArray(body.tools) ? body.tools : [];
-    expect(tools.some(t => t.type === "web_search")).toBe(false);
+    expect(tools.filter(t => t.type === "web_search")).toEqual([{ type: "web_search" }]);
     const headers = executor.buildHeaders(credentials, true, null, "gpt-6.1-sol", body);
-    expect(headers["x-openai-internal-codex-responses-lite"]).toBe("true");
+    expect(headers["x-openai-internal-codex-responses-lite"]).toBeUndefined();
   });
 
   it("declares web_search for non-Lite cx models too", () => {
