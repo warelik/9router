@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { BaseExecutor } from "./base.js";
+import { RESPONSES_ITEM } from "../translator/schema/blocks.js";
 import { PROVIDERS } from "../config/providers.js";
 import { MEMORY_CONFIG } from "../config/runtimeConfig.js";
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
@@ -351,7 +352,8 @@ function sanitizeResponsesItems(body) {
     // causes OpenAI to reject the referenced reasoning item as "not found or was deleted".
     // Dropping prior reasoning items allows multi-turn conversations and tool-calling
     // loops to succeed cleanly.
-    if (item.type === "reasoning") return false;
+    if (item.type === RESPONSES_ITEM.REASONING) return false;
+    if (item.type === RESPONSES_ITEM.COMPACTION) return true;
     delete item.encrypted_content;
     delete item.reasoning_encrypted_content;
     if (item.type === "function_call") {

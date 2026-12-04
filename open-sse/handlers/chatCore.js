@@ -2,6 +2,7 @@ import { detectFormat, getTargetFormat, resolveTransport, supportsNativeGemini }
 import { translateRequest } from "../translator/index.js";
 import { applyThinking, applyNativeGeminiThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
+import { RESPONSES_ITEM } from "../translator/schema/blocks.js";
 import { toPortableResponsesInput } from "../translator/formats/responsesApi.js";
 import { hasUndeliverableAgentMessage, preparePortableCollaboration } from "../translator/concerns/portableCollaboration.js";
 import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
@@ -195,6 +196,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model);
   if (clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
   reqLogger.logRawRequest(body);
+  if (sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat !== FORMATS.OPENAI_RESPONSES
+    && Array.isArray(body.input) && body.input.some(item => item?.type === RESPONSES_ITEM.COMPACTION)) {
+    return createErrorResult(HTTP_STATUS.BAD_REQUEST,
+      "This history contains a Responses compaction item that cannot be translated to this provider's format. Use a Responses route or send a plaintext summary.");
+  }
   // Reject opaque-only tasks before a translator or strict Responses transport drops their payload; readable mixed histories keep the provider's existing contract.
   if (sourceFormat === FORMATS.OPENAI_RESPONSES
     && (targetFormat !== FORMATS.OPENAI_RESPONSES || effectiveTransport?.quirks?.portableResponsesInput)
