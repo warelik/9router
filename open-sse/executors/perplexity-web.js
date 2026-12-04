@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { SSE_DONE, SSE_HEADERS_NO_BUFFER } from "../utils/sseConstants.js";
@@ -31,25 +32,20 @@ const RESPONSE_TAG_RE = /<\/?response\b[^>]*>/gi;
 const MULTI_SPACE = / {2,}/g;
 const MULTI_NL = /\n{3,}/g;
 
+const MAX_QUERY_LENGTH = 96_000;
+const SEARCH_INSTRUCTION = "You have built-in web search. Answer questions directly using search results.";
 const SESSION_MAX_AGE_MS = 3600_000;
 const SESSION_MAX_ENTRIES = 200;
 
 const sessionCache = new Map();
 
-// FNV-1a hash for session key lookup
-function sessionKey(history) {
-  const parts = history.map((h) => `${h.role}:${h.content}`).join("\n");
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < parts.length; i++) {
-    hash ^= parts.charCodeAt(i);
-    hash = (hash * 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, "0");
+function sessionKey(context, history) {
+  return createHash("sha256").update(JSON.stringify([context, history])).digest("hex");
 }
 
-function sessionLookup(history) {
-  if (history.length === 0) return null;
-  const key = sessionKey(history);
+function sessionLookup(context, history) {
+  if (!context || history.length === 0) return null;
+  const key = sessionKey(context, history);
   const entry = sessionCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.ts > SESSION_MAX_AGE_MS) {
@@ -59,10 +55,10 @@ function sessionLookup(history) {
   return entry.backendUuid;
 }
 
-function sessionStore(history, currentMsg, responseText, backendUuid) {
-  if (!backendUuid) return;
+function sessionStore(context, { history, currentMsg }, responseText, backendUuid) {
+  if (!context || !backendUuid) return;
   const full = [...history, { role: "user", content: currentMsg }, { role: "assistant", content: responseText }];
-  const key = sessionKey(full);
+  const key = sessionKey(context, full);
   sessionCache.set(key, { backendUuid, ts: Date.now() });
   if (sessionCache.size > SESSION_MAX_ENTRIES) {
     let oldestKey = null;
@@ -192,20 +188,72 @@ function formatToolsHint(tools) {
   return `Available tools (reference only, cannot invoke):\n${lines.join("\n")}`;
 }
 
+function jsonStringPrefix(value, budget) {
+  let end = 0;
+  for (const character of value) {
+    budget -= JSON.stringify(character).length - 2;
+    if (budget < 0) break;
+    end += character.length;
+  }
+  return value.slice(0, end);
+}
+
+function buildBoundedQuery({ systemMsg, history, currentMsg }, followUpUuid, toolsHint) {
+  if (followUpUuid) {
+    return { query: currentMsg.length <= MAX_QUERY_LENGTH ? currentMsg : null, complete: true };
+  }
+
+  const system = systemMsg.trim();
+  const question = currentMsg || !history.length ? { query: currentMsg } : {};
+  const full = JSON.stringify({
+    instructions: [system, toolsHint, SEARCH_INSTRUCTION].filter(Boolean),
+    ...(history.length ? { history } : {}),
+    ...question,
+  });
+  if (full.length <= MAX_QUERY_LENGTH) return { query: full, complete: true };
+
+  const instructions = [SEARCH_INSTRUCTION];
+  const kept = [];
+  let budget = MAX_QUERY_LENGTH - JSON.stringify({ instructions, ...question }).length;
+  if (budget < 0) return { query: null, complete: false };
+
+  const historyOverhead = ',"history":[]'.length;
+  const head = history[0];
+  if (head) {
+    const overhead = historyOverhead + JSON.stringify({ ...head, content: "" }).length;
+    const content = jsonStringPrefix(head.content, budget - overhead);
+    if (content) {
+      kept.push({ ...head, content });
+      budget -= overhead + JSON.stringify(content).length - 2;
+    }
+  }
+
+  if (system) {
+    const content = jsonStringPrefix(system, budget - 3);
+    if (content) {
+      instructions.unshift(content);
+      budget -= 1 + JSON.stringify(content).length;
+    }
+  }
+
+  const suffix = [];
+  for (let index = history.length - 1; index > 0; index--) {
+    const cost = JSON.stringify(history[index]).length + (kept.length || suffix.length ? 1 : historyOverhead);
+    if (cost > budget) break;
+    suffix.push(history[index]);
+    budget -= cost;
+  }
+  kept.push(...suffix.reverse());
+
+  if (toolsHint && JSON.stringify(toolsHint).length + 1 <= budget) {
+    instructions.splice(-1, 0, toolsHint);
+  }
+  const query = JSON.stringify({ instructions, ...(kept.length ? { history: kept } : {}), ...question });
+  return { query, complete: false };
+}
+
 function buildQuery(parsed, followUpUuid, tools) {
-  if (followUpUuid) return parsed.currentMsg;
-  const obj = {};
-  const instr = [];
-  if (parsed.systemMsg.trim()) instr.push(parsed.systemMsg.trim());
-  const toolsHint = formatToolsHint(tools);
-  if (toolsHint) instr.push(toolsHint);
-  instr.push("You have built-in web search. Answer questions directly using search results.");
-  obj.instructions = instr;
-  if (parsed.history.length > 0) obj.history = parsed.history;
-  if (parsed.currentMsg) obj.query = parsed.currentMsg;
-  else if (parsed.history.length === 0) obj.query = "";
-  const json = JSON.stringify(obj);
-  return json.length > 96000 ? json.slice(-96000) : json;
+  return buildBoundedQuery(parsed, followUpUuid, formatToolsHint(tools)).query;
 }
 
 async function* extractContent(eventStream, signal) {
@@ -291,7 +339,7 @@ async function* extractContent(eventStream, signal) {
   yield { delta: "", answer: fullAnswer, backendUuid: backendUuid ?? undefined, done: true };
 }
 
-function buildStreamingResponse(eventStream, model, cid, created, history, currentMsg, signal) {
+function buildStreamingResponse(eventStream, model, cid, created, rememberSession, signal) {
   const encoder = new TextEncoder();
   return new ReadableStream({
     async start(controller) {
@@ -340,7 +388,7 @@ function buildStreamingResponse(eventStream, model, cid, created, history, curre
         })));
         controller.enqueue(encoder.encode(SSE_DONE));
 
-        sessionStore(history, currentMsg, cleanResponse(fullAnswer), respBackendUuid);
+        rememberSession(cleanResponse(fullAnswer), respBackendUuid);
       } catch (err) {
         controller.enqueue(encoder.encode(sseChunk({
           id: cid, object: "chat.completion.chunk", created, model, system_fingerprint: null,
@@ -354,7 +402,7 @@ function buildStreamingResponse(eventStream, model, cid, created, history, curre
   });
 }
 
-async function buildNonStreamingResponse(eventStream, model, cid, created, history, currentMsg, signal) {
+async function buildNonStreamingResponse(eventStream, model, cid, created, currentMsg, rememberSession, signal) {
   let fullAnswer = "";
   let respBackendUuid = null;
   const thinkingParts = [];
@@ -372,7 +420,7 @@ async function buildNonStreamingResponse(eventStream, model, cid, created, histo
   }
 
   fullAnswer = cleanResponse(fullAnswer);
-  sessionStore(history, currentMsg, fullAnswer, respBackendUuid);
+  rememberSession(fullAnswer, respBackendUuid);
 
   const reasoningContent = thinkingParts.length > 0 ? thinkingParts.join("\n") : undefined;
   const msg = { role: "assistant", content: fullAnswer };
@@ -419,18 +467,28 @@ export class PerplexityWebExecutor extends BaseExecutor {
     }
 
     const parsed = parseOpenAIMessages(messages);
-    const followUpUuid = sessionLookup(parsed.history);
+    const toolsHint = formatToolsHint(body?.tools);
+    const account = credentials.accessToken ? ["bearer", credentials.accessToken]
+      : credentials.apiKey ? ["cookie", credentials.apiKey] : null;
+    const context = credentials.connectionId || account
+      ? [credentials.connectionId ?? null, account, model, pplxMode, modelPref, parsed.systemMsg.trim(), toolsHint]
+      : null;
+    const followUpUuid = sessionLookup(context, parsed.history);
     if (followUpUuid) log?.info?.("PPLX-WEB", `Session continue: ${followUpUuid.slice(0, 12)}...`);
 
-    const query = buildQuery(parsed, followUpUuid, body?.tools);
-    if (!query.trim()) {
+    const { query, complete } = buildBoundedQuery(parsed, followUpUuid, toolsHint);
+    if (!query?.trim()) {
+      const message = query === null ? `Current query exceeds the ${MAX_QUERY_LENGTH} character limit` : "Empty query after processing";
       const errResp = new Response(JSON.stringify({
-        error: { message: "Empty query after processing", type: "invalid_request" },
+        error: { message, type: "invalid_request" },
       }), { status: 400, headers: { "Content-Type": "application/json" } });
       return { response: errResp, url: PPLX_SSE_ENDPOINT, headers: {}, transformedBody: body };
     }
 
     const pplxBody = buildPplxRequestBody(query, pplxMode, modelPref, followUpUuid);
+    const rememberSession = (answer, uuid) => {
+      if (complete) sessionStore(context, parsed, answer, uuid);
+    };
 
     const headers = {
       "Content-Type": "application/json",
@@ -488,13 +546,13 @@ export class PerplexityWebExecutor extends BaseExecutor {
 
     let finalResponse;
     if (stream) {
-      const sseStream = buildStreamingResponse(response.body, model, cid, created, parsed.history, parsed.currentMsg, signal);
+      const sseStream = buildStreamingResponse(response.body, model, cid, created, rememberSession, signal);
       finalResponse = new Response(sseStream, {
         status: 200,
         headers: { ...SSE_HEADERS_NO_BUFFER },
       });
     } else {
-      finalResponse = await buildNonStreamingResponse(response.body, model, cid, created, parsed.history, parsed.currentMsg, signal);
+      finalResponse = await buildNonStreamingResponse(response.body, model, cid, created, parsed.currentMsg, rememberSession, signal);
     }
     return { response: finalResponse, url: PPLX_SSE_ENDPOINT, headers, transformedBody: pplxBody };
   }
