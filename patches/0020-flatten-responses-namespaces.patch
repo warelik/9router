@@ -1,26 +1,26 @@
-From df2dd5377901d20a1cf6c29f0e2b93c69bd5dfee Mon Sep 17 00:00:00 2001
+From fc897909db2d6c233cc77c84701ec36b2b086ca7 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Tue, 8 Dec 2026 15:21:00 +0000
 Subject: [PATCH 20/20] Flatten Responses namespaces for non-native providers
 
 ---
- .../concerns/responsesNamespaces.js           | 126 ++++++++++++++++++
- open-sse/translator/index.js                  |  15 +++
+ .../concerns/responsesNamespaces.js           | 134 ++++++++++++++++++
+ open-sse/translator/index.js                  |  15 ++
  open-sse/utils/museCloaking.js                |  12 +-
- open-sse/utils/opencodeFingerprint.js         |  10 ++
+ open-sse/utils/opencodeFingerprint.js         | 114 +++++++++++++--
  tests/unit/muse-cloaking.test.js              |  19 +--
  tests/unit/muse-custom-tools.test.js          |  32 +++--
- .../responses-universal-namespaces.test.js    |  65 +++++++++
- 7 files changed, 254 insertions(+), 25 deletions(-)
+ .../responses-universal-namespaces.test.js    | 104 ++++++++++++++
+ 7 files changed, 391 insertions(+), 39 deletions(-)
  create mode 100644 open-sse/translator/concerns/responsesNamespaces.js
  create mode 100644 tests/unit/responses-universal-namespaces.test.js
 
 diff --git a/open-sse/translator/concerns/responsesNamespaces.js b/open-sse/translator/concerns/responsesNamespaces.js
 new file mode 100644
-index 00000000..300ac9a5
+index 00000000..767f1851
 --- /dev/null
 +++ b/open-sse/translator/concerns/responsesNamespaces.js
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,134 @@
 +import { createHash } from "node:crypto";
 +import { FORMATS } from "../formats.js";
 +import { RESPONSES_ITEM, RESPONSES_TOOL } from "../schema/index.js";
@@ -78,11 +78,19 @@ index 00000000..300ac9a5
 +      }
 +      return alias;
 +    }
-+    const stem = `${RESPONSES_NAMESPACE_ALIAS.prefix}${namespace}_${name}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, RESPONSES_NAMESPACE_ALIAS.stemLength);
-+    const hash = createHash("sha256").update(identity).digest("hex").slice(0, RESPONSES_NAMESPACE_ALIAS.hashLength);
-+    const base = `${stem}_${hash}`;
-+    let alias = base;
-+    for (let n = 1; reserved.has(alias); n++) alias = `${base.slice(0, 58)}_${n}`;
++    const cleanNs = String(namespace).replace(/[^A-Za-z0-9_-]/g, "_");
++    const cleanName = String(name).replace(/[^A-Za-z0-9_-]/g, "_");
++    const readable = `${cleanNs}__${cleanName}`;
++    let alias;
++    if (cleanNs && cleanName && readable.length <= RESPONSES_NAMESPACE_ALIAS.maxLength && !reserved.has(readable)) {
++      alias = readable;
++    } else {
++      const stem = `${RESPONSES_NAMESPACE_ALIAS.prefix}${namespace}_${name}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, RESPONSES_NAMESPACE_ALIAS.stemLength);
++      const hash = createHash("sha256").update(identity).digest("hex").slice(0, RESPONSES_NAMESPACE_ALIAS.hashLength);
++      const base = `${stem}_${hash}`;
++      alias = base;
++      for (let n = 1; reserved.has(alias); n++) alias = `${base.slice(0, 58)}_${n}`;
++    }
 +    reserved.add(alias); aliases.set(identity, alias);
 +    map.set(alias, { name, namespace, type, ...(type === RESPONSES_TOOL.CUSTOM && format !== undefined ? { format } : {}) });
 +    if (declared) {
@@ -101,7 +109,7 @@ index 00000000..300ac9a5
 +    if (PORTABLE_COLLABORATION.messageTools.includes(name) && message && typeof message === "object" && message.encrypted !== undefined) {
 +      out.parameters = { ...out.parameters, properties: { ...out.parameters.properties, message: (({ encrypted, ...rest }) => rest)(message) } };
 +    }
-+    const description = [`[${namespace}.${name}]`, parent?.description, child.description].filter(value => typeof value === "string" && value).join("\n\n");
++    const description = [parent?.description, child.description].filter(value => typeof value === "string" && value).join("\n\n");
 +    if (description) out.description = description;
 +    return out;
 +  };
@@ -218,28 +226,148 @@ index c8e8e91e..0f44de36 100644
      ? body.input.filter(item => item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS).map(item => item.tools)
      : [];
 diff --git a/open-sse/utils/opencodeFingerprint.js b/open-sse/utils/opencodeFingerprint.js
-index 0dac903c..df2c7f5b 100644
+index 0dac903c..213dee53 100644
 --- a/open-sse/utils/opencodeFingerprint.js
 +++ b/open-sse/utils/opencodeFingerprint.js
-@@ -511,6 +511,16 @@ export function restoreToolNames(payload, map) {
+@@ -458,6 +458,20 @@ export function resolveToolName(name, map) {
      }
+     return { name: current, descriptor: value && typeof value === "object" ? value : null };
    }
++  if (current.includes(".")) {
++    let matched = null;
++    for (const value of map.values()) {
++      if (value && typeof value === "object" && typeof value.namespace === "string" && typeof value.name === "string"
++        && `${value.namespace}.${value.name}` === current) {
++        if (matched && (matched.namespace !== value.namespace || matched.name !== value.name || matched.type !== value.type)) {
++          matched = null;
++          break;
++        }
++        matched = value;
++      }
++    }
++    if (matched) return { name: current, descriptor: matched };
++  }
+   return { name: current, descriptor: null };
+ }
  
+@@ -492,22 +506,31 @@ export function restoreToolNames(payload, map) {
+ 
+   if ((payload.type === RESPONSES_ITEM.FUNCTION_CALL || payload.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) && typeof payload.name === "string") {
+     if (typeof payload.namespace === "string" && payload.namespace) return out;
+-    if (map.has(payload.name)) {
+-      const resolved = resolveToolName(payload.name, map);
+-      if (resolved.descriptor) {
+-        put("name", resolved.descriptor.name);
+-        put("namespace", resolved.descriptor.namespace);
+-        if (resolved.descriptor.type === RESPONSES_TOOL.CUSTOM) {
+-          put("type", RESPONSES_ITEM.CUSTOM_TOOL_CALL);
+-          if (Object.hasOwn(payload, "arguments")) {
+-            put("input", payload.arguments);
+-            if (out === payload) out = { ...payload };
+-            delete out.arguments;
+-          }
++    const resolved = resolveToolName(payload.name, map);
++    if (resolved.descriptor) {
++      put("name", resolved.descriptor.name);
++      put("namespace", resolved.descriptor.namespace);
++      if (resolved.descriptor.type === RESPONSES_TOOL.CUSTOM) {
++        put("type", RESPONSES_ITEM.CUSTOM_TOOL_CALL);
++        if (Object.hasOwn(payload, "arguments")) {
++          put("input", payload.arguments);
++          delete out.arguments;
+         }
+-      } else if (resolved.name !== payload.name) {
+-        put("name", resolved.name);
+       }
++    } else if (resolved.name !== payload.name) {
++      put("name", resolved.name);
++    }
++  }
++
 +  const argumentEventTypes = new Set([
 +    "response.function_call_arguments.delta", "response.function_call_arguments.done",
 +    "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
 +  ]);
-+  if (argumentEventTypes.has(payload.type) && typeof payload.name === "string" && map.has(payload.name)) {
++  if (argumentEventTypes.has(payload.type) && typeof payload.name === "string") {
 +    const resolved = resolveToolName(payload.name, map);
-+    put("name", resolved.descriptor?.name || resolved.name);
-+    if (resolved.descriptor?.namespace) put("namespace", resolved.descriptor.namespace);
++    if (resolved.descriptor || resolved.name !== payload.name) {
++      put("name", resolved.descriptor?.name || resolved.name);
++      if (resolved.descriptor?.namespace) put("namespace", resolved.descriptor.namespace);
+     }
+   }
+ 
+@@ -585,6 +608,69 @@ export function restoreToolNames(payload, map) {
+     if (restored !== item) put("item", restored);
+   }
+ 
++  // Responses lifecycle events can echo the provider-side declarations and choice.
++  if (Array.isArray(payload.tools)) {
++    let changed = false;
++    const tools = [];
++    const groups = new Map();
++    for (const tool of payload.tools) {
++      if (tool?.type === RESPONSES_TOOL.FUNCTION || tool?.type === RESPONSES_TOOL.CUSTOM) {
++        if (typeof tool.name === "string") {
++          const { name, descriptor } = resolveToolName(tool.name, map);
++          if (descriptor?.namespace) {
++            let group = groups.get(descriptor.namespace);
++            if (!group) {
++              group = { type: RESPONSES_TOOL.NAMESPACE, name: descriptor.namespace, tools: [] };
++              groups.set(descriptor.namespace, group);
++              tools.push(group);
++            }
++            if (descriptor.type === RESPONSES_TOOL.CUSTOM) {
++              group.tools.push({
++                type: RESPONSES_TOOL.CUSTOM,
++                name: descriptor.name,
++                ...(typeof tool.description === "string" ? { description: tool.description } : {}),
++                ...(descriptor.format !== undefined ? { format: descriptor.format } : {}),
++              });
++            } else {
++              const { namespace: _, ...child } = tool;
++              group.tools.push({ ...child, name: descriptor.name, type: descriptor.type || tool.type });
++            }
++            changed = true;
++            continue;
++          }
++          if (name !== tool.name) {
++            tools.push({ ...tool, name });
++            changed = true;
++            continue;
++          }
++        } else if (typeof tool.function?.name === "string") {
++          const { name } = resolveToolName(tool.function.name, map);
++          if (name !== tool.function.name) {
++            tools.push({ ...tool, function: { ...tool.function, name } });
++            changed = true;
++            continue;
++          }
++        }
++      }
++      tools.push(tool);
++    }
++    if (changed) put("tools", tools);
 +  }
 +
-   // Claude streaming content_block_start event.
-   if (payload.type === "content_block_start") {
-     const block = payload.content_block;
++  const restoreChoice = (choice) => {
++    if (!choice || typeof choice !== "object" || Array.isArray(choice)) return choice;
++    if (choice.type === RESPONSES_TOOL.ALLOWED_TOOLS && Array.isArray(choice.tools)) {
++      const tools = choice.tools.map(restoreChoice);
++      return tools.some((entry, index) => entry !== choice.tools[index]) ? { ...choice, tools } : choice;
++    }
++    if ((choice.type !== RESPONSES_TOOL.FUNCTION && choice.type !== RESPONSES_TOOL.CUSTOM) || typeof choice.name !== "string") return choice;
++    const { name, descriptor } = resolveToolName(choice.name, map);
++    if (descriptor) return { ...choice, type: descriptor.type || choice.type, name: descriptor.name, namespace: descriptor.namespace };
++    return name === choice.name ? choice : { ...choice, name };
++  };
++  const choice = restoreChoice(payload.tool_choice);
++  if (choice !== payload.tool_choice) put("tool_choice", choice);
++
+   if (payload.data && typeof payload.data === "object") {
+     const restored = restoreToolNames(payload.data, map);
+     if (restored !== payload.data) put("data", restored);
 diff --git a/tests/unit/muse-cloaking.test.js b/tests/unit/muse-cloaking.test.js
-index 5c5aea23..e95307c5 100644
+index 5c5aea23..0ba6c9df 100644
 --- a/tests/unit/muse-cloaking.test.js
 +++ b/tests/unit/muse-cloaking.test.js
 @@ -52,6 +52,7 @@ function derive() {
@@ -255,7 +383,7 @@ index 5c5aea23..e95307c5 100644
      expect(upstreamRequest.tools[1].name).toBe("exec_muse");
      expect(upstreamRequest.tools[2]).toEqual({ type: "web_search" });
 -    expect(upstreamRequest.tools[3]).toEqual(original.tools[3]);
-+    expect(upstreamRequest.tools[3]).toMatchObject({ type: "function", name: nsAlias(toolNameMap, "collaboration", "read_file"), description: "[collaboration.read_file]" });
++    expect(upstreamRequest.tools[3]).toMatchObject({ type: "function", name: nsAlias(toolNameMap, "collaboration", "read_file") });
      expect(upstreamRequest.input[0]).toMatchObject({ type: "function_call", call_id: "call_history", name: readAlias });
      expect(upstreamRequest.input[1]).toEqual(original.input[1]);
      expect(upstreamRequest.tool_choice).toEqual({ type: "function", name: readAlias });
@@ -408,25 +536,25 @@ index 397480a4..8ac91ef0 100644
      ].map(([name, args], i) => ({ ...providerItem(name, args), id: `fc_${i}`, call_id: `call_${i}` }));
 diff --git a/tests/unit/responses-universal-namespaces.test.js b/tests/unit/responses-universal-namespaces.test.js
 new file mode 100644
-index 00000000..148196fc
+index 00000000..ce6ae84f
 --- /dev/null
 +++ b/tests/unit/responses-universal-namespaces.test.js
-@@ -0,0 +1,65 @@
-+import { describe, expect, it } from "vitest";
+@@ -0,0 +1,104 @@
++import { expect, it } from "vitest";
 +import { FORMATS } from "../../open-sse/translator/formats.js";
 +import { RESPONSES_ITEM, RESPONSES_TOOL } from "../../open-sse/translator/schema/index.js";
 +import { flattenResponsesNamespaces, shouldPreserveNativeResponsesNamespaces } from "../../open-sse/translator/concerns/responsesNamespaces.js";
 +import { restoreToolNames } from "../../open-sse/utils/opencodeFingerprint.js";
 +
-+const ns = { type: RESPONSES_TOOL.NAMESPACE, name: "multi_agent_v1", tools: [
-+  { type: RESPONSES_TOOL.FUNCTION, name: "wait_agent", parameters: { type: "object", properties: { targets: { type: "array" } } } },
++const ns = { type: RESPONSES_TOOL.NAMESPACE, name: "multi_agent_v1", description: "Agent management.", tools: [
++  { type: RESPONSES_TOOL.FUNCTION, name: "wait_agent", description: "Wait for updates.", parameters: { type: "object", properties: { targets: { type: "array" } } } },
 +  { type: RESPONSES_TOOL.CUSTOM, name: "wait_agent", format: { type: "text" } },
 +] };
 +const base = () => ({ model: "m", tools: [{ type: RESPONSES_TOOL.FUNCTION, name: "wait_agent" }, ns], input: [
 +  { type: RESPONSES_ITEM.MESSAGE, role: "user", content: [{ type: "input_text", text: "wait" }] },
 +  { type: RESPONSES_ITEM.FUNCTION_CALL, name: "wait_agent", namespace: "multi_agent_v1", call_id: "c1", arguments: '{"targets":["a"]}' },
 +  { type: RESPONSES_ITEM.FUNCTION_CALL_OUTPUT, namespace: "multi_agent_v1", call_id: "c1", output: "ok" },
-+], tool_choice: { type: RESPONSES_TOOL.ALLOWED_TOOLS, tools: [{ type: RESPONSES_TOOL.NAMESPACE, name: "multi_agent_v1" }] }});
++], tool_choice: { type: RESPONSES_TOOL.ALLOWED_TOOLS, mode: "required", tools: [{ type: RESPONSES_TOOL.NAMESPACE, name: "multi_agent_v1" }] }});
 +
 +it("preserves namespace declarations for native OpenAI Responses providers", () => {
 +  for (const provider of [null, "openai", "codex"]) expect(shouldPreserveNativeResponsesNamespaces(provider, FORMATS.OPENAI_RESPONSES, {})).toBe(true);
@@ -441,7 +569,9 @@ index 00000000..148196fc
 +  expect(out).not.toBe(body);
 +  expect(out.tools.every(tool => tool.type !== RESPONSES_TOOL.NAMESPACE)).toBe(true);
 +  expect(out.input[1]).not.toHaveProperty("namespace");
-+  expect(out.input[1].name).toMatch(/^ns_/);
++  expect(out.input[1].name).toBe("multi_agent_v1__wait_agent");
++  expect(out.tools[1].description).toBe("Agent management.\n\nWait for updates.");
++  expect(out.tools[2].name).toMatch(/^ns_/);
 +  expect(out.input[2]).not.toHaveProperty("namespace");
 +  expect(out.tool_choice.tools.length).toBe(2);
 +  expect([...toolNameMap.values()]).toEqual(expect.arrayContaining([
@@ -464,11 +594,48 @@ index 00000000..148196fc
 +    tool_choice: { type: RESPONSES_TOOL.NAMESPACE, name: "workers" },
 +  };
 +  const { body: out } = flattenResponsesNamespaces(body);
-+  expect(out.input[0].name).toMatch(/^ns_/);
++  expect(out.input[0].name).toBe("workers__late");
 +  expect(out.input[0]).not.toHaveProperty("namespace");
 +  expect(out.input[1]).toEqual(body.input[1]);
 +  expect(out.input[2].tools[0].name).toBe(out.input[0].name);
 +  expect(out.tool_choice).toEqual({ type: RESPONSES_TOOL.ALLOWED_TOOLS, mode: "required", tools: [{ type: RESPONSES_TOOL.FUNCTION, name: out.input[0].name }] });
++});
++
++it.each(["response.created", "response.in_progress", "response.completed"])("restores echoed declarations and choices in %s", type => {
++  const { body: upstream, toolNameMap } = flattenResponsesNamespaces(base());
++  toolNameMap.set("read_file_muse", "read_file");
++  const response = {
++    tools: [...upstream.tools, { type: "function", name: "read_file_muse" }, { type: "web_search" }],
++    tool_choice: { ...upstream.tool_choice, tools: [...upstream.tool_choice.tools, { type: "function", name: "read_file_muse" }] },
++  };
++  const event = { type, response };
++  const before = structuredClone(event);
++  expect(restoreToolNames(event, toolNameMap)).toEqual({ type, response: {
++    tools: [
++      { type: "function", name: "wait_agent" },
++      { type: "namespace", name: ns.name, tools: [
++        { ...ns.tools[0], description: "Agent management.\n\nWait for updates." },
++        { ...ns.tools[1], description: "Agent management." },
++      ] },
++      { type: "function", name: "read_file" },
++      { type: "web_search" },
++    ],
++    tool_choice: { type: "allowed_tools", mode: "required", tools: [
++      { type: "function", name: "wait_agent", namespace: ns.name },
++      { type: "custom", name: "wait_agent", namespace: ns.name },
++      { type: "function", name: "read_file" },
++    ] },
++  } });
++  expect(event).toEqual(before);
++});
++
++it("restores only unambiguous dotted names and leaves streamed arguments untouched", () => {
++  const { toolNameMap } = flattenResponsesNamespaces({ tools: [{ ...ns, tools: [ns.tools[0]] }] });
++  const item = { type: "function_call", name: `${ns.name}.wait_agent`, call_id: "c1", id: "fc_1", arguments: '{"targets":["a"]}' };
++  expect(restoreToolNames(item, toolNameMap)).toEqual({ ...item, name: "wait_agent", namespace: ns.name });
++  const done = { type: "response.function_call_arguments.done", name: item.name, item_id: item.id, arguments: item.arguments };
++  expect(restoreToolNames(done, toolNameMap)).toEqual({ ...done, name: "wait_agent", namespace: ns.name });
++  expect(restoreToolNames(item, flattenResponsesNamespaces(base()).toolNameMap)).toBe(item);
 +});
 +
 +it("returns the original object for a namespace-free request", () => {
