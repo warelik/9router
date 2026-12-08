@@ -511,6 +511,16 @@ export function restoreToolNames(payload, map) {
     }
   }
 
+  const argumentEventTypes = new Set([
+    "response.function_call_arguments.delta", "response.function_call_arguments.done",
+    "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
+  ]);
+  if (argumentEventTypes.has(payload.type) && typeof payload.name === "string" && map.has(payload.name)) {
+    const resolved = resolveToolName(payload.name, map);
+    put("name", resolved.descriptor?.name || resolved.name);
+    if (resolved.descriptor?.namespace) put("namespace", resolved.descriptor.namespace);
+  }
+
   // Claude streaming content_block_start event.
   if (payload.type === "content_block_start") {
     const block = payload.content_block;

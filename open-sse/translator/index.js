@@ -12,6 +12,7 @@ import { applyThinking, captureThinking, stripThinkingSuffix } from "./concerns/
 import { captureSessionId, captureConversationId } from "../utils/sessionManager.js";
 import { ensureStreamToolCallIds } from "../utils/streamHelpers.js";
 import { AntigravityExecutor } from "../executors/antigravity.js";
+import { shouldPreserveNativeResponsesNamespaces, flattenResponsesNamespaces } from "./concerns/responsesNamespaces.js";
 import { PROVIDERS } from "../providers/index.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { ROLE, GEMINI_ROLE } from "./schema/roles.js";
@@ -234,6 +235,17 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
     }
   }
 
+  if (sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat === FORMATS.OPENAI_RESPONSES
+    && !shouldPreserveNativeResponsesNamespaces(provider, targetFormat, credentials)) {
+    const flattened = flattenResponsesNamespaces(result);
+    if (flattened.toolNameMap.size > 0) {
+      result = flattened.body;
+      const merged = result._toolNameMap instanceof Map ? result._toolNameMap : new Map();
+      for (const [key, value] of flattened.toolNameMap) merged.set(key, value);
+      result._toolNameMap = merged;
+    }
+  }
+
   // Meta's Responses executor accepts only a subset of the Codex tool
   // dialect: `search_content_types` is rejected on every search tool shape
   // and `custom` tools outright. Rewrite both into the accepted forms for
@@ -275,6 +287,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
       }
       reserveMuseTopLevelToolNames(result, normalized.namespaceToolNames, merged);
       result._toolNameMap = merged;
+    }
+    if (result._toolNameMap instanceof Map && result._toolNameMap.size > 0) {
+      reserveMuseTopLevelToolNames(result, result._toolNameMap, result._toolNameMap);
     }
   }
 
