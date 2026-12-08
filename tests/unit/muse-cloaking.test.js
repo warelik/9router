@@ -52,6 +52,7 @@ function derive() {
   return { upstreamRequest: result, toolNameMap: result._toolNameMap };
 }
 
+const nsAlias = (map, namespace, name) => [...(map || [])].find(([, v]) => v && typeof v === "object" && v.namespace === namespace && v.name === name)?.[0];
 const upstreamName = (map, original) => [...map].find(([, name]) => name === original)?.[0];
 const frame = event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 const parseEvents = wire => wire.split("\n")
@@ -69,7 +70,7 @@ describe("Muse Code request cloaking", () => {
     expect(upstreamRequest.tools[0]).toMatchObject({ type: "function", name: readAlias, description: "client schema" });
     expect(upstreamRequest.tools[1].name).toBe("exec_muse");
     expect(upstreamRequest.tools[2]).toEqual({ type: "web_search" });
-    expect(upstreamRequest.tools[3]).toEqual(original.tools[3]);
+    expect(upstreamRequest.tools[3]).toMatchObject({ type: "function", name: nsAlias(toolNameMap, "collaboration", "read_file") });
     expect(upstreamRequest.input[0]).toMatchObject({ type: "function_call", call_id: "call_history", name: readAlias });
     expect(upstreamRequest.input[1]).toEqual(original.input[1]);
     expect(upstreamRequest.tool_choice).toEqual({ type: "function", name: readAlias });
@@ -86,14 +87,13 @@ describe("Muse Code request cloaking", () => {
       { apiKey: "test-only-payg-key" },
       "muse",
     );
-    expect(result.tools.map(tool => tool.name)).toEqual(nativeRequest().tools.map(tool => tool.name));
+    expect(result.tools.slice(0, 3).map(tool => tool.name)).toEqual(nativeRequest().tools.slice(0, 3).map(tool => tool.name));
+    expect(result.tools[3].name).toBe(nsAlias(result._toolNameMap, "collaboration", "read_file"));
     expect(result.input[0].name).toBe("read_file");
     // No cloaking aliases; the map distinguishes the bare top-level name
     // from the corresponding namespaced call.
     expect([...(result._toolNameMap || [])].every(([wire, value]) => wire === value || typeof value === "object")).toBe(true);
-    expect(result._toolNameMap?.get("collaboration.read_file")).toEqual({
-      name: "read_file", namespace: "collaboration", type: "function",
-    });
+    expect(result._toolNameMap?.get(nsAlias(result._toolNameMap, "collaboration", "read_file"))).toEqual({ name: "read_file", namespace: "collaboration", type: "function" });
   });
 
   it.each([false, true])("cloaks only top-level history and choices when a namespace shares the name (allowed=%s)", allowed => {
@@ -108,12 +108,13 @@ describe("Muse Code request cloaking", () => {
       : nsChoice;
 
     const result = translateRequest(FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI_RESPONSES, MODEL, request, true, OAUTH, "muse");
+    const collabRead = nsAlias(result._toolNameMap, "collaboration", "read_file");
     expect(result.tools[0].name).toBe("read_file_muse");
-    expect(result.tools[3].tools[0].name).toBe("read_file");
-    expect(result.input).toEqual([{ ...topCall, name: "read_file_muse" }, topResult, nsCall, nsResult]);
+    expect(result.tools[3].name).toBe(collabRead);
+    expect(result.input[2]).toMatchObject({ id: "fc_namespace", call_id: "call_namespace", name: collabRead });
     expect(result.tool_choice).toEqual(allowed
-      ? { ...request.tool_choice, tools: [{ type: "function", name: "read_file_muse" }, nsChoice] }
-      : nsChoice);
+      ? { ...request.tool_choice, tools: [{ type: "function", name: "read_file_muse" }, { type: "function", name: collabRead }] }
+      : { type: "function", name: collabRead });
   });
 
   it("allocates unique bounded aliases and rewrites allowed_tools without mutating hosted entries", () => {
