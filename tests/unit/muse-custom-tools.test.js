@@ -47,6 +47,7 @@ import { createStreamController } from "../../open-sse/utils/streamHandler.js";
 const MODEL = "muse-wonder-full-1.0-contributor";
 const OAUTH = { accessToken: "test-only-muse-oauth" };
 const PATCH = "*** Begin Patch\n*** Add File: hello.txt\n+hello\n*** End Patch";
+const nsAlias = (map, namespace, name, type) => [...(map || [])].find(([, v]) => v && typeof v === "object" && v.namespace === namespace && v.name === name && (!type || v.type === type))?.[0];
 const PATCH_ARGS = JSON.stringify({ input: PATCH });
 
 function codexRequest() {
@@ -106,6 +107,8 @@ describe("Muse request tool normalization", () => {
 
   it("strips search_content_types everywhere and rewrites custom tools as functions", () => {
     const { upstreamRequest, customToolNames, toolNameMap } = derive();
+    const spawnAlias = nsAlias(toolNameMap, "collaboration", "spawn_agent", "function");
+    const sendPatchAlias = nsAlias(toolNameMap, "collaboration", "send_patch", "custom");
 
     expect(JSON.stringify(upstreamRequest)).not.toContain("search_content_types");
     expect(upstreamRequest.tools[2]).toEqual({ type: "web_search", external_web_access: true });
@@ -124,9 +127,8 @@ describe("Muse request tool normalization", () => {
     });
     expect(patch.format).toBeUndefined();
 
-    const namespace = upstreamRequest.tools[4];
-    expect(namespace.tools[0]).toMatchObject({ type: "function", name: "spawn_agent" });
-    expect(namespace.tools[1]).toMatchObject({ type: "function", name: "send_patch" });
+    expect(upstreamRequest.tools[4]).toMatchObject({ type: "function", name: spawnAlias });
+    expect(upstreamRequest.tools[5]).toMatchObject({ type: "function", name: sendPatchAlias });
 
     const deferred = upstreamRequest.input[0];
     // Cloaking renames body.tools only; deferred declarations keep their name.
@@ -143,14 +145,14 @@ describe("Muse request tool normalization", () => {
 
     expect(customToolNames).toContain("apply_patch_muse");
     expect(customToolNames).toContain("deferred_patch");
-    expect(customToolNames).toContain("collaboration/send_patch");
+    expect(customToolNames).toContain(sendPatchAlias);
 
     // Meta flattens namespace calls in its replies; the descriptors are
     // what the response restorers split them back with.
-    expect(toolNameMap.get("collaboration.spawn_agent")).toEqual({
+    expect(toolNameMap.get(spawnAlias)).toEqual({
       name: "spawn_agent", namespace: "collaboration", type: "function",
     });
-    expect(toolNameMap.get("collaboration.send_patch")).toEqual({
+    expect(toolNameMap.get(sendPatchAlias)).toEqual({
       name: "send_patch", namespace: "collaboration", type: "custom",
     });
   });
@@ -198,12 +200,14 @@ describe("Muse custom tool restore (non-streaming)", () => {
 
   it("splits Meta's flattened namespace calls back into name + namespace", async () => {
     const { toolNameMap, customToolNames } = derive();
+    const spawnAlias = nsAlias(toolNameMap, "collaboration", "spawn_agent");
+    const sendPatchAlias = nsAlias(toolNameMap, "collaboration", "send_patch");
     const result = await handleNonStreamingResponse({
       providerResponse: new Response(JSON.stringify({
         id: "resp_2", object: "response", status: "completed",
         output: [
-          { type: "function_call", id: "fc_2", call_id: "call_2", name: "collaboration.spawn_agent", arguments: '{"message":"hi"}' },
-          { type: "function_call", id: "fc_3", call_id: "call_3", name: "collaboration.send_patch", arguments: PATCH_ARGS },
+      { type: "function_call", id: "fc_2", call_id: "call_2", name: spawnAlias, arguments: '{"message":"hi"}' },
+      { type: "function_call", id: "fc_3", call_id: "call_3", name: sendPatchAlias, arguments: PATCH_ARGS },
           // Meta also sometimes answers with the bare child name.
           { type: "function_call", id: "fc_4", call_id: "call_4", name: "spawn_agent", arguments: '{"message":"again"}' },
         ],
@@ -247,10 +251,10 @@ const parseEvents = wire => wire.split(/\r?\n\r?\n/)
     return data.length ? [JSON.parse(data.join("\n"))] : [];
   });
 
-function customStreamEvents() {
+function customStreamEvents(toolNameMap) {
   const item = providerItem("apply_patch_muse");
   const fnItem = { type: "function_call", id: "fc_2", call_id: "call_2", name: "read_file_muse", arguments: '{"Path":"x"}' };
-  const nsItem = { type: "function_call", id: "fc_3", call_id: "call_3", name: "collaboration.spawn_agent", arguments: '{"message":"hi"}' };
+  const nsItem = { type: "function_call", id: "fc_3", call_id: "call_3", name: nsAlias(toolNameMap, "collaboration", "spawn_agent"), arguments: '{"message":"hi"}' };
   return [
     { type: "response.created", sequence_number: 0, response: { id: "resp_s", object: "response", status: "in_progress", output: [] } },
     { type: "response.output_item.added", sequence_number: 1, output_index: 0, item: { ...item, arguments: "" } },
@@ -279,7 +283,7 @@ function customStreamEvents() {
 
 async function runStream(fragmented) {
   const { toolNameMap, customToolNames } = derive();
-  const bytes = new TextEncoder().encode(customStreamEvents().map(frame).join(""));
+  const bytes = new TextEncoder().encode(customStreamEvents(toolNameMap).map(frame).join(""));
   const chunks = fragmented ? [...bytes].map(byte => Uint8Array.of(byte)) : [bytes];
   const providerResponse = new Response(new ReadableStream({
     start(controller) {
@@ -335,7 +339,7 @@ describe("Muse custom tool restore (streaming passthrough)", () => {
     expect(completed.response.output[2]).toMatchObject({
       type: "function_call", name: "spawn_agent", namespace: "collaboration", arguments: '{"message":"hi"}',
     });
-    expect(raw).not.toContain("collaboration.spawn_agent");
+    expect(raw).not.toContain(nsAlias(derive().toolNameMap, "collaboration", "spawn_agent"));
 
     expect(raw).toContain("event: response.custom_tool_call_input.delta");
     expect(raw).toContain("event: response.custom_tool_call_input.done");
@@ -393,9 +397,9 @@ describe("Muse call identity with both top-level and namespaced tools", () => {
     );
     const calls = [
       ["inspect", '{"path":"fixture"}'],
-      ["collaboration.inspect", PATCH_ARGS],
+      [nsAlias(translated._toolNameMap, "collaboration", "inspect"), PATCH_ARGS],
       ["send", PATCH_ARGS],
-      ["collaboration.send", '{"message":"hi"}'],
+      [nsAlias(translated._toolNameMap, "collaboration", "send"), '{"message":"hi"}'],
       ["write", '{"file":"fixture"}'],
       ["format", PATCH_ARGS],
     ].map(([name, args], i) => ({ ...providerItem(name, args), id: `fc_${i}`, call_id: `call_${i}` }));

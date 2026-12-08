@@ -458,6 +458,20 @@ export function resolveToolName(name, map) {
     }
     return { name: current, descriptor: value && typeof value === "object" ? value : null };
   }
+  if (current.includes(".")) {
+    let matched = null;
+    for (const value of map.values()) {
+      if (value && typeof value === "object" && typeof value.namespace === "string" && typeof value.name === "string"
+        && `${value.namespace}.${value.name}` === current) {
+        if (matched && (matched.namespace !== value.namespace || matched.name !== value.name || matched.type !== value.type)) {
+          matched = null;
+          break;
+        }
+        matched = value;
+      }
+    }
+    if (matched) return { name: current, descriptor: matched };
+  }
   return { name: current, descriptor: null };
 }
 
@@ -492,22 +506,31 @@ export function restoreToolNames(payload, map) {
 
   if ((payload.type === RESPONSES_ITEM.FUNCTION_CALL || payload.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) && typeof payload.name === "string") {
     if (typeof payload.namespace === "string" && payload.namespace) return out;
-    if (map.has(payload.name)) {
-      const resolved = resolveToolName(payload.name, map);
-      if (resolved.descriptor) {
-        put("name", resolved.descriptor.name);
-        put("namespace", resolved.descriptor.namespace);
-        if (resolved.descriptor.type === RESPONSES_TOOL.CUSTOM) {
-          put("type", RESPONSES_ITEM.CUSTOM_TOOL_CALL);
-          if (Object.hasOwn(payload, "arguments")) {
-            put("input", payload.arguments);
-            if (out === payload) out = { ...payload };
-            delete out.arguments;
-          }
+    const resolved = resolveToolName(payload.name, map);
+    if (resolved.descriptor) {
+      put("name", resolved.descriptor.name);
+      put("namespace", resolved.descriptor.namespace);
+      if (resolved.descriptor.type === RESPONSES_TOOL.CUSTOM) {
+        put("type", RESPONSES_ITEM.CUSTOM_TOOL_CALL);
+        if (Object.hasOwn(payload, "arguments")) {
+          put("input", payload.arguments);
+          delete out.arguments;
         }
-      } else if (resolved.name !== payload.name) {
-        put("name", resolved.name);
       }
+    } else if (resolved.name !== payload.name) {
+      put("name", resolved.name);
+    }
+  }
+
+  const argumentEventTypes = new Set([
+    "response.function_call_arguments.delta", "response.function_call_arguments.done",
+    "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
+  ]);
+  if (argumentEventTypes.has(payload.type) && typeof payload.name === "string") {
+    const resolved = resolveToolName(payload.name, map);
+    if (resolved.descriptor || resolved.name !== payload.name) {
+      put("name", resolved.descriptor?.name || resolved.name);
+      if (resolved.descriptor?.namespace) put("namespace", resolved.descriptor.namespace);
     }
   }
 
@@ -584,6 +607,69 @@ export function restoreToolNames(payload, map) {
     const restored = restoreResponsesItem(item);
     if (restored !== item) put("item", restored);
   }
+
+  // Responses lifecycle events can echo the provider-side declarations and choice.
+  if (Array.isArray(payload.tools)) {
+    let changed = false;
+    const tools = [];
+    const groups = new Map();
+    for (const tool of payload.tools) {
+      if (tool?.type === RESPONSES_TOOL.FUNCTION || tool?.type === RESPONSES_TOOL.CUSTOM) {
+        if (typeof tool.name === "string") {
+          const { name, descriptor } = resolveToolName(tool.name, map);
+          if (descriptor?.namespace) {
+            let group = groups.get(descriptor.namespace);
+            if (!group) {
+              group = { type: RESPONSES_TOOL.NAMESPACE, name: descriptor.namespace, tools: [] };
+              groups.set(descriptor.namespace, group);
+              tools.push(group);
+            }
+            if (descriptor.type === RESPONSES_TOOL.CUSTOM) {
+              group.tools.push({
+                type: RESPONSES_TOOL.CUSTOM,
+                name: descriptor.name,
+                ...(typeof tool.description === "string" ? { description: tool.description } : {}),
+                ...(descriptor.format !== undefined ? { format: descriptor.format } : {}),
+              });
+            } else {
+              const { namespace: _, ...child } = tool;
+              group.tools.push({ ...child, name: descriptor.name, type: descriptor.type || tool.type });
+            }
+            changed = true;
+            continue;
+          }
+          if (name !== tool.name) {
+            tools.push({ ...tool, name });
+            changed = true;
+            continue;
+          }
+        } else if (typeof tool.function?.name === "string") {
+          const { name } = resolveToolName(tool.function.name, map);
+          if (name !== tool.function.name) {
+            tools.push({ ...tool, function: { ...tool.function, name } });
+            changed = true;
+            continue;
+          }
+        }
+      }
+      tools.push(tool);
+    }
+    if (changed) put("tools", tools);
+  }
+
+  const restoreChoice = (choice) => {
+    if (!choice || typeof choice !== "object" || Array.isArray(choice)) return choice;
+    if (choice.type === RESPONSES_TOOL.ALLOWED_TOOLS && Array.isArray(choice.tools)) {
+      const tools = choice.tools.map(restoreChoice);
+      return tools.some((entry, index) => entry !== choice.tools[index]) ? { ...choice, tools } : choice;
+    }
+    if ((choice.type !== RESPONSES_TOOL.FUNCTION && choice.type !== RESPONSES_TOOL.CUSTOM) || typeof choice.name !== "string") return choice;
+    const { name, descriptor } = resolveToolName(choice.name, map);
+    if (descriptor) return { ...choice, type: descriptor.type || choice.type, name: descriptor.name, namespace: descriptor.namespace };
+    return name === choice.name ? choice : { ...choice, name };
+  };
+  const choice = restoreChoice(payload.tool_choice);
+  if (choice !== payload.tool_choice) put("tool_choice", choice);
 
   if (payload.data && typeof payload.data === "object") {
     const restored = restoreToolNames(payload.data, map);
