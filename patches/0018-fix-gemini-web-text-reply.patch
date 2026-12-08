@@ -1,7 +1,7 @@
-From 44e84481618a67d2434f0439a6637c1a8a392bf3 Mon Sep 17 00:00:00 2001
+From 0aa6369a813b9d7d0158ea1c2c1b40990b3ce442 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:31:39 +0000
-Subject: [PATCH] Fix plain Gemini Web replies after submission
+Subject: [PATCH 18/20] Fix plain Gemini Web replies after submission
 
 ---
  open-sse/executors/gemini-web.js              | 20 ------
@@ -10,7 +10,7 @@ Subject: [PATCH] Fix plain Gemini Web replies after submission
  create mode 100644 tests/unit/gemini-web-no-tools-execute.test.js
 
 diff --git a/open-sse/executors/gemini-web.js b/open-sse/executors/gemini-web.js
-index 1085669..d51ba70 100644
+index 10856694..d51ba706 100644
 --- a/open-sse/executors/gemini-web.js
 +++ b/open-sse/executors/gemini-web.js
 @@ -593,26 +593,6 @@ export class GeminiWebExecutor extends BaseExecutor {
@@ -42,7 +42,7 @@ index 1085669..d51ba70 100644
          const streamPage = page;
 diff --git a/tests/unit/gemini-web-no-tools-execute.test.js b/tests/unit/gemini-web-no-tools-execute.test.js
 new file mode 100644
-index 0000000..ff8f1d5
+index 00000000..ff8f1d52
 --- /dev/null
 +++ b/tests/unit/gemini-web-no-tools-execute.test.js
 @@ -0,0 +1,68 @@
@@ -114,6 +114,3 @@ index 0000000..ff8f1d5
 +  expect(await response.text()).toContain("does not support");
 +  expect(acquireGeminiBrowser).not.toHaveBeenCalled();
 +});
--- 
-2.55.0
-

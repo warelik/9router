@@ -1,7 +1,7 @@
-From 994eb4ad30d95c13fbb68c47bb4bfba81a077c38 Mon Sep 17 00:00:00 2001
+From 165c31c174107b090e2826cc68df13587a2b8114 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:10:49 +0000
-Subject: [PATCH] Preserve rewritten history and request-local compaction
+Subject: [PATCH 16/20] Preserve rewritten history and request-local compaction
 
 ---
  open-sse/executors/base.js                    |   2 +-
@@ -25,7 +25,7 @@ Subject: [PATCH] Preserve rewritten history and request-local compaction
  create mode 100644 tests/unit/responses-continuity-compaction.test.js
 
 diff --git a/open-sse/executors/base.js b/open-sse/executors/base.js
-index 109e0eb..ee68b26 100644
+index cdc60931..0438e442 100644
 --- a/open-sse/executors/base.js
 +++ b/open-sse/executors/base.js
 @@ -126,7 +126,7 @@ export class BaseExecutor {
@@ -38,10 +38,10 @@ index 109e0eb..ee68b26 100644
        const headers = this.buildHeaders(credentials, stream, url, model, transformedBody);
        // User per-provider override wins over registry headers (blocked names filtered at the API)
 diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
-index ee6f429..7e4304e 100644
+index 4013ecbb..0c39c42d 100644
 --- a/open-sse/executors/codex.js
 +++ b/open-sse/executors/codex.js
-@@ -213,6 +213,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -280,6 +280,7 @@ export class CodexExecutor extends BaseExecutor {
    constructor() {
      super("codex", PROVIDERS.codex);
      this._currentSessionId = null;
@@ -49,7 +49,7 @@ index ee6f429..7e4304e 100644
    }
  
    /**
-@@ -242,9 +243,9 @@ export class CodexExecutor extends BaseExecutor {
+@@ -309,9 +310,9 @@ export class CodexExecutor extends BaseExecutor {
      return headers;
    }
  
@@ -61,7 +61,7 @@ index ee6f429..7e4304e 100644
    }
  
    async refreshCredentials(credentials, log) {
-@@ -461,7 +462,8 @@ export class CodexExecutor extends BaseExecutor {
+@@ -602,7 +603,8 @@ export class CodexExecutor extends BaseExecutor {
     * Image fetching is handled separately in prefetchImages() so this stays sync.
     */
    transformRequest(model, body, stream, credentials) {
@@ -71,7 +71,7 @@ index ee6f429..7e4304e 100644
      delete body._compact;
      // Resolve conversation-stable session_id (priority: body → assistant-text → workspace → machine)
      this._currentSessionId = resolveCacheSessionId(body, credentials);
-@@ -479,7 +481,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -620,7 +622,7 @@ export class CodexExecutor extends BaseExecutor {
      // History with hosted web_search_call items requires the tool to be declared;
      // otherwise upstream answers 200 with a terminal SSE error. The /compact
      // endpoint was not observed failing this way, so its request is left unchanged.
@@ -81,7 +81,7 @@ index ee6f429..7e4304e 100644
      if ((autoWebSearch || hasHostedSearchHistory)
        && !body.tools?.some?.(tool => tool?.type === RESPONSES_TOOL.WEB_SEARCH)) {
 diff --git a/open-sse/executors/deepseek-web.js b/open-sse/executors/deepseek-web.js
-index 264d972..aa191f7 100644
+index 264d972c..aa191f7e 100644
 --- a/open-sse/executors/deepseek-web.js
 +++ b/open-sse/executors/deepseek-web.js
 @@ -3,6 +3,7 @@
@@ -220,7 +220,7 @@ index 264d972..aa191f7 100644
            const repairPrompt = [
              prompt,
 diff --git a/open-sse/executors/muse.js b/open-sse/executors/muse.js
-index 2bec85c..0359deb 100644
+index 2bec85ca..0359deb2 100644
 --- a/open-sse/executors/muse.js
 +++ b/open-sse/executors/muse.js
 @@ -1,6 +1,7 @@
@@ -252,7 +252,7 @@ index 2bec85c..0359deb 100644
        continue;
      }
 diff --git a/open-sse/executors/opencode-go.js b/open-sse/executors/opencode-go.js
-index 927fe6a..e9e1d62 100644
+index 927fe6a5..e9e1d628 100644
 --- a/open-sse/executors/opencode-go.js
 +++ b/open-sse/executors/opencode-go.js
 @@ -1,5 +1,6 @@
@@ -273,7 +273,7 @@ index 927fe6a..e9e1d62 100644
      delete item.reasoning_encrypted_content;
      if (item.type === "function_call") {
 diff --git a/open-sse/executors/opencode-zen.js b/open-sse/executors/opencode-zen.js
-index c908f71..e64f5ef 100644
+index c908f714..e64f5efb 100644
 --- a/open-sse/executors/opencode-zen.js
 +++ b/open-sse/executors/opencode-zen.js
 @@ -1,5 +1,6 @@
@@ -294,7 +294,7 @@ index c908f71..e64f5ef 100644
      delete item.reasoning_encrypted_content;
      if (item.type === "function_call") {
 diff --git a/open-sse/executors/opencode.js b/open-sse/executors/opencode.js
-index 91f616c..8189d8e 100644
+index 91f616c9..8189d8ef 100644
 --- a/open-sse/executors/opencode.js
 +++ b/open-sse/executors/opencode.js
 @@ -1,5 +1,6 @@
@@ -315,7 +315,7 @@ index 91f616c..8189d8e 100644
      delete item.reasoning_encrypted_content;
      if (item.type === "function_call") {
 diff --git a/open-sse/executors/perplexity-web.js b/open-sse/executors/perplexity-web.js
-index 87d6457..6a16af1 100644
+index 87d64574..6a16af18 100644
 --- a/open-sse/executors/perplexity-web.js
 +++ b/open-sse/executors/perplexity-web.js
 @@ -1,3 +1,4 @@
@@ -542,18 +542,18 @@ index 87d6457..6a16af1 100644
      return { response: finalResponse, url: PPLX_SSE_ENDPOINT, headers, transformedBody: pplxBody };
    }
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index dd8b90e..e72f9f4 100644
+index 90165c61..486f0102 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
-@@ -2,6 +2,7 @@ import { detectFormat, getTargetFormat, resolveTransport, supportsNativeGemini }
- import { translateRequest } from "../translator/index.js";
+@@ -3,6 +3,7 @@ import { translateRequest } from "../translator/index.js";
+ import { AntigravityInlineDataError } from "../translator/errors.js";
  import { applyThinking, applyNativeGeminiThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
  import { FORMATS } from "../translator/formats.js";
 +import { RESPONSES_ITEM } from "../translator/schema/blocks.js";
  import { toPortableResponsesInput } from "../translator/formats/responsesApi.js";
  import { hasUndeliverableAgentMessage, preparePortableCollaboration } from "../translator/concerns/portableCollaboration.js";
  import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
-@@ -195,6 +196,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -196,6 +197,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model);
    if (clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
    reqLogger.logRawRequest(body);
@@ -566,7 +566,7 @@ index dd8b90e..e72f9f4 100644
    if (sourceFormat === FORMATS.OPENAI_RESPONSES
      && (targetFormat !== FORMATS.OPENAI_RESPONSES || effectiveTransport?.quirks?.portableResponsesInput)
 diff --git a/open-sse/translator/schema/blocks.js b/open-sse/translator/schema/blocks.js
-index 6ed8d9e..786d60c 100644
+index 6ed8d9e8..786d60c8 100644
 --- a/open-sse/translator/schema/blocks.js
 +++ b/open-sse/translator/schema/blocks.js
 @@ -42,6 +42,7 @@ export const RESPONSES_ITEM = {
@@ -579,7 +579,7 @@ index 6ed8d9e..786d60c 100644
    INPUT_TEXT: "input_text",
 diff --git a/tests/unit/codex-compact-routing.test.js b/tests/unit/codex-compact-routing.test.js
 new file mode 100644
-index 0000000..ffa60ee
+index 00000000..ffa60ee5
 --- /dev/null
 +++ b/tests/unit/codex-compact-routing.test.js
 @@ -0,0 +1,66 @@
@@ -651,7 +651,7 @@ index 0000000..ffa60ee
 +});
 diff --git a/tests/unit/deepseek-web-history-window.test.js b/tests/unit/deepseek-web-history-window.test.js
 new file mode 100644
-index 0000000..93ec320
+index 00000000..93ec320c
 --- /dev/null
 +++ b/tests/unit/deepseek-web-history-window.test.js
 @@ -0,0 +1,38 @@
@@ -695,7 +695,7 @@ index 0000000..93ec320
 +});
 diff --git a/tests/unit/perplexity-web-compaction.test.js b/tests/unit/perplexity-web-compaction.test.js
 new file mode 100644
-index 0000000..301d247
+index 00000000..301d247e
 --- /dev/null
 +++ b/tests/unit/perplexity-web-compaction.test.js
 @@ -0,0 +1,75 @@
@@ -776,7 +776,7 @@ index 0000000..301d247
 +});
 diff --git a/tests/unit/responses-continuity-compaction.test.js b/tests/unit/responses-continuity-compaction.test.js
 new file mode 100644
-index 0000000..0a742ab
+index 00000000..0a742abe
 --- /dev/null
 +++ b/tests/unit/responses-continuity-compaction.test.js
 @@ -0,0 +1,135 @@
@@ -915,6 +915,3 @@ index 0000000..0a742ab
 +  expect(upstreamBody().input[0]).toEqual(compact);
 +  expect(upstreamBody().previous_response_id).toBe(ref);
 +});
--- 
-2.55.0
-

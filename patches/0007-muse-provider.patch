@@ -1,7 +1,7 @@
-From 0e4625f9a20abd62d93148e093a1bd1023a9ba52 Mon Sep 17 00:00:00 2001
+From 86e4a8268b20251627341ca694c2c06a867308b1 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 07/10] Adapt Muse transport, retry recovery, tools, and
+Subject: [PATCH 07/20] Adapt Muse transport, retry recovery, tools, and
  pricing
 
 Regroup existing application changes without changing the final tree.
@@ -419,10 +419,10 @@ index 00000000..2bec85ca
 +
 +export default MuseExecutor;
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index ab2dc75e..80730230 100644
+index 428995de..10f50341 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
-@@ -36,6 +36,7 @@ import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
+@@ -37,6 +37,7 @@ import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
  import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
  import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
  import { resolveSessionId } from "../utils/sessionManager.js";
@@ -430,7 +430,7 @@ index ab2dc75e..80730230 100644
  
  /**
   * Core chat handler - shared between SSE and Worker
-@@ -105,9 +106,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -106,9 +107,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    // translated to the Responses body (`input`) yet POSTed to the default Chat
    // Completions URL, and upstream rejects it: "unknown parameter `input`".
    const modelTargetTransport = modelTargetFormat ? resolveTransport(provider, modelTargetFormat) : null;
@@ -448,7 +448,7 @@ index ab2dc75e..80730230 100644
    // A source-format-matched endpoint keeps the request lossless. Prefer it
    // over a model-level targetFormat, which is only the fallback for clients
    // whose wire format has no supported transport (for example MiniMax-M3:
-@@ -271,7 +278,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -277,7 +284,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
      }
      toolNameMap = translatedBody._toolNameMap;
      delete translatedBody._toolNameMap;
@@ -499,7 +499,7 @@ index 3bcd7f81..f243ddca 100644
  
        // Build client-format response.
 diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
-index 094ae16f..ca9e6890 100644
+index d827b12b..2ab5e94a 100644
 --- a/open-sse/handlers/chatCore/streamingHandler.js
 +++ b/open-sse/handlers/chatCore/streamingHandler.js
 @@ -46,7 +46,9 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent,
@@ -514,7 +514,7 @@ index 094ae16f..ca9e6890 100644
  
  /**
 diff --git a/open-sse/providers/capabilities.js b/open-sse/providers/capabilities.js
-index b8993ce3..610285fc 100644
+index 4fcea5f6..b7062dec 100644
 --- a/open-sse/providers/capabilities.js
 +++ b/open-sse/providers/capabilities.js
 @@ -53,6 +53,7 @@ export const DEFAULT_CAPABILITIES = {
@@ -525,7 +525,7 @@ index b8993ce3..610285fc 100644
    tools: true,          // function / tool calling
    reasoning: false,     // thinking / reasoning
    // thinking wire format (only meaningful when reasoning:true). null → derive from transport.format.
-@@ -568,13 +569,13 @@ export const PATTERN_CAPABILITIES = [
+@@ -577,13 +578,13 @@ export const PATTERN_CAPABILITIES = [
    // Gemini 4 Hydrogen: text/image/video/audio/PDF in, 1M unified window, 64K per request
    // (models/gemini-4-hydrogen: inputTokenLimit 1048576, outputTokenLimit 65536). Levels in thinkingLevels.js.
    // longDecode: a max_tokens above 64K runs CONTINUATION hops up to 1M (utils/geminiLongDecode.js).
@@ -545,7 +545,7 @@ index b8993ce3..610285fc 100644
    { pattern: "*gemini-2.5*",    caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-budget", thinkingRange: { min: 0, max: 24576 }, contextWindow: 1048576, maxOutput: 65536 } },
    { pattern: "*gemini-2*",      caps: { vision: true, audioInput: true, videoInput: true, search: true, contextWindow: 1048576, maxOutput: 65536 } },
    { pattern: "*gemini*",        caps: { vision: true, search: true, contextWindow: 1048576 } },
-@@ -721,7 +722,8 @@ export const PATTERN_CAPABILITIES = [
+@@ -735,7 +736,8 @@ export const PATTERN_CAPABILITIES = [
    { pattern: "*laguna*",        caps: { reasoning: true, thinkingFormat: "openai", contextWindow: 200000, maxOutput: 32000 } },
  
  
@@ -556,10 +556,10 @@ index b8993ce3..610285fc 100644
    // ── Others ───────────────────────────────────────────────────────
    { pattern: "*hunyuan*",       caps: { reasoning: true, thinkingFormat: "hunyuan", contextWindow: 262144, maxOutput: 262144 } },
 diff --git a/open-sse/providers/pricing.js b/open-sse/providers/pricing.js
-index e267eda8..82b459e2 100644
+index d392e320..ff31bfa9 100644
 --- a/open-sse/providers/pricing.js
 +++ b/open-sse/providers/pricing.js
-@@ -183,6 +183,11 @@ export const MODEL_PRICING = {
+@@ -190,6 +190,11 @@ export const MODEL_PRICING = {
    "muse-spark-1.1":                { input: 1.25, output: 4.25, cached: 0.15,  reasoning: 4.25,   cache_creation: 0 },
    "muse-spark-1.3-contributor":    { input: 0.10, output: 0.20, cached: 0.002, reasoning: 0.20,   cache_creation: 0 },
    "muse-spark-1.2-contributor":    { input: 0.10, output: 0.20, cached: 0.002, reasoning: 0.20,   cache_creation: 0 },
@@ -2448,6 +2448,3 @@ index 00000000..69c37cbf
 +    expect(cost).toBeCloseTo(0.04 + 0.198 + 0.20, 6);
 +  });
 +});
--- 
-2.55.0
-

@@ -1,7 +1,7 @@
-From 0d7eb97d86414610df34fe04c8a0dcde2d30ec47 Mon Sep 17 00:00:00 2001
+From a1c11b243de3aefbf949ba589170304fee2522a5 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 08/10] Normalize FormData at the proxy transport boundary
+Subject: [PATCH 08/20] Normalize FormData at the proxy transport boundary
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -15,7 +15,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  create mode 100644 tests/unit/proxy-fetch-formdata-compat.test.js
 
 diff --git a/open-sse/utils/proxyFetch.js b/open-sse/utils/proxyFetch.js
-index 86a69907..36804174 100644
+index 75d335e9..781d592f 100644
 --- a/open-sse/utils/proxyFetch.js
 +++ b/open-sse/utils/proxyFetch.js
 @@ -38,10 +38,48 @@ export function isStaleSocketError(error) {
@@ -176,6 +176,3 @@ index 00000000..3ca1768a
 +    expect(fetchMock.mock.calls[0][1].body).toBe(body);
 +  });
 +});
--- 
-2.55.0
-

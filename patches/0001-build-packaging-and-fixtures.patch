@@ -1,7 +1,7 @@
-From bd9aab47f8df09d1e219c813d0c14e843c1bd833 Mon Sep 17 00:00:00 2001
+From abe99d0c774f0e716af6a42955e0ff1659e03c0b Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 01/10] Build inputs, packaging, and shared fixtures
+Subject: [PATCH 01/20] Build inputs, packaging, and shared fixtures
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -9730,6 +9730,3 @@ index 00000000..bae2f872
 +    }
 +  });
 +});
--- 
-2.55.0
-

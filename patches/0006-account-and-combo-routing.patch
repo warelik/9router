@@ -1,7 +1,7 @@
-From 69ebae1a8aa4e2206b5275aa8473378812b0e11b Mon Sep 17 00:00:00 2001
+From ddb5e09266705ea34472c9d4e62a9176742b64a5 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 06/10] Manage account availability and native Gemini combos
+Subject: [PATCH 06/20] Manage account availability and native Gemini combos
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -64,10 +64,10 @@ index 10356373..539bc8a2 100644
  
  // Backward compat: COOLDOWN_MS object (used by index.js re-export)
 diff --git a/open-sse/config/runtimeConfig.js b/open-sse/config/runtimeConfig.js
-index 2488824e..b08d78fc 100644
+index 25bd419c..9de3b419 100644
 --- a/open-sse/config/runtimeConfig.js
 +++ b/open-sse/config/runtimeConfig.js
-@@ -160,13 +160,41 @@ export const RETRY_CONFIG = {
+@@ -166,13 +166,41 @@ export const RETRY_CONFIG = {
  
  // Default retry config by status code: { attempts, delayMs }
  // Backward compat: if value is a number, treated as attempts with RETRY_CONFIG.delayMs
@@ -171,18 +171,18 @@ index 2e3987f7..d9a0c3b1 100644
  
  /**
 diff --git a/open-sse/services/combo.js b/open-sse/services/combo.js
-index c1ec6906..65207b65 100644
+index 6e5f8099..d87f5231 100644
 --- a/open-sse/services/combo.js
 +++ b/open-sse/services/combo.js
-@@ -3,6 +3,7 @@
-  */
+@@ -4,6 +4,7 @@
  
  import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
+ import { classifyClaudeError } from "../utils/claudeCloaking.js";
 +import { COMBO_MODEL_WAIT_MS } from "../config/runtimeConfig.js";
  import { unavailableResponse } from "../utils/error.js";
  import { getCapabilitiesForModel } from "../providers/capabilities.js";
  import { parseModel } from "./model.js";
-@@ -330,6 +331,30 @@ export function isZeroContentResponse(data) {
+@@ -331,6 +332,30 @@ export function isZeroContentResponse(data) {
      }
    }
  
@@ -213,7 +213,7 @@ index c1ec6906..65207b65 100644
    return false;
  }
  
-@@ -351,6 +376,16 @@ export function isZeroContentResponse(data) {
+@@ -352,6 +377,16 @@ export function isZeroContentResponse(data) {
   * @param {Function|null} [options.resolveSmartChoice=null] - Smart router resolver callback: (body, models) => Promise<{ choice, probabilities, confidence } | null>
   * @returns {Promise<Response>}
   */
@@ -230,7 +230,7 @@ index c1ec6906..65207b65 100644
  export async function handleComboChat({
    body,
    models,
-@@ -365,7 +400,12 @@ export async function handleComboChat({
+@@ -366,7 +401,12 @@ export async function handleComboChat({
    sessionSticky = true,
    confidenceThreshold = 0.8,
    resolveSmartChoice = null,
@@ -243,7 +243,7 @@ index c1ec6906..65207b65 100644
    let rotatedModels = models;
    let activeStickyModel = null;
  
-@@ -473,7 +513,13 @@ export async function handleComboChat({
+@@ -474,7 +514,13 @@ export async function handleComboChat({
      log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
  
      try {
@@ -258,7 +258,7 @@ index c1ec6906..65207b65 100644
        
        // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
        // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
-@@ -593,22 +639,19 @@ export async function handleComboChat({
+@@ -603,22 +649,19 @@ export async function handleComboChat({
        // request-scoped fault must not evict a healthy account from rotation).
        if (requestScoped) {
          log.warn("COMBO", `Model ${modelStr} rejected the request (${result.status}), trying next`, { status: result.status });
@@ -287,7 +287,7 @@ index c1ec6906..65207b65 100644
        lastError = errorText || String(result.status);
        if (!lastStatus) lastStatus = result.status;
        log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
-@@ -617,10 +660,26 @@ export async function handleComboChat({
+@@ -627,10 +670,26 @@ export async function handleComboChat({
        if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
          clearStickyComboSession(comboName, sessionId);
        }
@@ -314,7 +314,7 @@ index c1ec6906..65207b65 100644
    }
  
    // At least one member rejected the request itself. Hand back that member's own
-@@ -638,7 +697,10 @@ export async function handleComboChat({
+@@ -648,7 +707,10 @@ export async function handleComboChat({
    // the request itself is invalid, but here the providers are simply unavailable
    // or have no active credentials. 503 is more accurate and retryable by clients.
    const allDisabled = lastError && lastError.toLowerCase().includes("no credentials");
@@ -529,10 +529,10 @@ index 203cac04..c893640d 100644
      // Keep the native request intact. The shared handler selects translation
      // only when the chosen provider speaks a different wire format.
 diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
-index 145f6a87..9bec6ace 100644
+index 7833f007..c82db061 100644
 --- a/src/sse/handlers/chat.js
 +++ b/src/sse/handlers/chat.js
-@@ -21,7 +21,7 @@ import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
+@@ -22,7 +22,7 @@ import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
  import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
  import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
  import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
@@ -541,7 +541,7 @@ index 145f6a87..9bec6ace 100644
  import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
  import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
  import * as log from "../utils/logger.js";
-@@ -78,6 +78,7 @@ async function responseErrorForClient(response, options, fallbackMessage = "Requ
+@@ -79,6 +79,7 @@ async function responseErrorForClient(response, options, fallbackMessage = "Requ
    let message = fallbackMessage;
    try {
      const body = await response.clone().json();
@@ -549,7 +549,7 @@ index 145f6a87..9bec6ace 100644
      if (typeof body?.error?.message === "string" && body.error.message) message = body.error.message;
    } catch { /* Keep the caller's bounded fallback message. */ }
    return nativeGeminiErrorResponse(response.status, message, response.headers);
-@@ -88,6 +89,38 @@ function chatCoreErrorResponse(result, options) {
+@@ -89,6 +90,38 @@ function chatCoreErrorResponse(result, options) {
    return nativeGeminiErrorResponse(result.status, result.error, result.response?.headers);
  }
  
@@ -588,7 +588,7 @@ index 145f6a87..9bec6ace 100644
  /**
   * Handle chat completion request
   * Supports: OpenAI, Claude, Gemini, OpenAI Responses API formats
-@@ -178,6 +211,13 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+@@ -179,6 +212,13 @@ export async function handleChat(request, clientRawRequest = null, options = {})
    }
    options = { ...options, serverPartsTenant };
  
@@ -602,7 +602,7 @@ index 145f6a87..9bec6ace 100644
    if (!modelStr) {
      log.warn("CHAT", "Missing model");
      return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Missing model", options);
-@@ -200,16 +240,21 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+@@ -201,16 +241,21 @@ export async function handleChat(request, clientRawRequest = null, options = {})
    // Check if model is a combo (has multiple models with fallback)
    const comboModels = await getComboModels(modelStr);
    if (comboModels) {
@@ -626,7 +626,7 @@ index 145f6a87..9bec6ace 100644
          body,
          models: comboModels,
          handleSingleModel: (b, m, isPanel) => {
-@@ -218,27 +263,35 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+@@ -219,27 +264,35 @@ export async function handleChat(request, clientRawRequest = null, options = {})
              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
              cleanRawReq = { ...clientRawRequest, body: cleanBody };
            }
@@ -671,7 +671,7 @@ index 145f6a87..9bec6ace 100644
        comboStrategy,
        comboStickyLimit,
        sessionId,
-@@ -253,7 +306,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+@@ -254,7 +307,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
              log,
            })
          : null,
@@ -680,7 +680,7 @@ index 145f6a87..9bec6ace 100644
    }
  
    // Single model request — may still switch to a capacity-adapter model if the
-@@ -288,10 +341,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -289,10 +342,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
    if (!modelInfo.provider) {
      const comboModels = await getComboModels(modelStr);
      if (comboModels) {
@@ -694,7 +694,7 @@ index 145f6a87..9bec6ace 100644
        const comboStrategy = comboSpecificStrategy || chatSettings.comboStrategy || "fallback";
        const requiredCapabilities = detectRequiredCapabilities(body);
        // Nested combo (a combo member that is itself a combo): the access decision
-@@ -302,7 +357,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -303,7 +358,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
  
        if (comboStrategy === "fusion") {
          log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: fusion)`);
@@ -703,7 +703,7 @@ index 145f6a87..9bec6ace 100644
            body,
            models: comboModels,
            handleSingleModel: (b, m, isPanel) => {
-@@ -311,29 +366,37 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -312,29 +367,37 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
                const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
                cleanRawReq = { ...clientRawRequest, body: cleanBody };
              }
@@ -750,7 +750,7 @@ index 145f6a87..9bec6ace 100644
          comboStrategy,
          comboStickyLimit,
          sessionId: nestedSessionId,
-@@ -348,7 +411,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -349,7 +412,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
                log,
              })
            : null,
@@ -760,18 +760,18 @@ index 145f6a87..9bec6ace 100644
      log.warn("CHAT", "Invalid model format", { model: modelStr });
      return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Invalid model format", options);
 diff --git a/src/sse/services/auth.js b/src/sse/services/auth.js
-index 035d969f..aea5340e 100644
+index 540c05d1..8fd52803 100644
 --- a/src/sse/services/auth.js
 +++ b/src/sse/services/auth.js
-@@ -2,6 +2,7 @@ import { getProviderConnections, validateApiKey, updateProviderConnection, getSe
- import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
+@@ -3,6 +3,7 @@ import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/con
  import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
  import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+ import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
 +import { ACCOUNT_START_LIMIT_PER_MIN } from "open-sse/config/runtimeConfig.js";
  import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
  import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
- import * as log from "../utils/logger.js";
-@@ -9,6 +10,35 @@ import * as log from "../utils/logger.js";
+ import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
+@@ -11,6 +12,35 @@ import * as log from "../utils/logger.js";
  // Mutex to prevent race conditions during account selection
  let selectionMutex = Promise.resolve();
  
@@ -807,9 +807,9 @@ index 035d969f..aea5340e 100644
  const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
  
  function githubMonthlyResetMs(status, errorText, provider) {
-@@ -83,10 +113,12 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
-     const isAntigravity = providerId === "antigravity";
-     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
+@@ -101,7 +131,8 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+     const azurePoolOwnsModel = isAzureDeployment && connections.some((conn) =>
+       getAzureDeploymentPool(conn.providerSpecificData).includes(model));
  
 -    // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
 +    // Filter out model-locked, excluded, start-saturated, and Antigravity quota-exhausted connections.
@@ -817,11 +817,15 @@ index 035d969f..aea5340e 100644
      const availableConnections = connections.filter(c => {
        if (excludeSet.has(c.id)) return false;
        if (isModelLockActive(c, model)) return false;
+@@ -110,6 +141,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+         if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
+         if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
+       }
 +      if (accountStartSaturatedUntil(c.id, selectionNow)) return false;
        const enabled = c.providerSpecificData?.enabledModels;
        if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
        // Antigravity: skip if live quota exhausted for this model
-@@ -116,6 +148,12 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
+@@ -139,6 +171,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
        // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
        const lockedConns = connections.filter(c => isModelLockActive(c, model));
        const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
@@ -834,7 +838,7 @@ index 035d969f..aea5340e 100644
        if (isAntigravity && model && antigravityQuotaCache) {
          connections.forEach((c) => {
            const connQuotas = antigravityQuotaCache.get(c.id);
-@@ -201,6 +239,10 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
+@@ -224,6 +262,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
  
      const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
  
@@ -1564,6 +1568,3 @@ index 00000000..680f2667
 +    expect(services.handleChatCore).toHaveBeenCalled();
 +  });
 +});
--- 
-2.55.0
-

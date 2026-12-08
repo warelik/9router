@@ -1,7 +1,7 @@
-From 419119c68b2dc547004006bfda496400442c397d Mon Sep 17 00:00:00 2001
+From ebeb963ec00713f7624f723714d0903b759f9697 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 03/10] Preserve Responses transport and Codex collaboration
+Subject: [PATCH 03/20] Preserve Responses transport and Codex collaboration
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -13,8 +13,8 @@ Previous carriers in overlay a97b678d:
 
 The historical migration source and cutoff are recorded in patches/source.json.
 ---
- open-sse/executors/codex.js                   | 105 +++-
- open-sse/executors/default.js                 |  27 +-
+ open-sse/executors/codex.js                   | 119 ++++-
+ open-sse/executors/default.js                 |  33 +-
  open-sse/handlers/chatCore.js                 |  31 +-
  .../handlers/chatCore/nonStreamingHandler.js  |  10 +-
  .../handlers/chatCore/sseToJsonHandler.js     |   7 +-
@@ -43,7 +43,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  ...onses-thinking-option-preservation.test.js |  71 +++
  tests/unit/target-format-transport.test.js    | 317 ++++++++++++
  tests/unit/undeclared-responses-sse.test.js   | 206 ++++++++
- 30 files changed, 3637 insertions(+), 105 deletions(-)
+ 30 files changed, 3651 insertions(+), 111 deletions(-)
  create mode 100644 open-sse/translator/concerns/portableCollaboration.js
  create mode 100644 tests/unit/codex-hosted-search-history.test.js
  create mode 100644 tests/unit/codex-legacy-item-ids.test.js
@@ -60,7 +60,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  create mode 100644 tests/unit/undeclared-responses-sse.test.js
 
 diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
-index f637307e..ee6f429c 100644
+index 5202b4bf..4013ecbb 100644
 --- a/open-sse/executors/codex.js
 +++ b/open-sse/executors/codex.js
 @@ -1,15 +1,16 @@
@@ -82,7 +82,7 @@ index f637307e..ee6f429c 100644
  import { dbg } from "../utils/debugLog.js";
  import { resolveSessionId } from "../utils/sessionManager.js";
  import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
-@@ -35,7 +36,7 @@ const SERVER_ID_PATTERN = /^(rs|fc|resp|msg)_/;
+@@ -41,7 +42,7 @@ const SERVER_ID_PATTERN = /^(rs|fc|resp|msg)_/;
  
  // Hosted tool types that Codex/OpenAI Responses executes server-side
  const CODEX_HOSTED_TOOL_TYPES = new Set([
@@ -91,7 +91,7 @@ index f637307e..ee6f429c 100644
    "computer", "computer_use_preview", "code_interpreter", "mcp", "local_shell",
    "tool_search"
  ]);
-@@ -60,14 +61,15 @@ function convertSystemToDeveloperRole(body) {
+@@ -66,14 +67,15 @@ function convertSystemToDeveloperRole(body) {
    }
  }
  
@@ -109,7 +109,18 @@ index f637307e..ee6f429c 100644
          && !(preserveLitePrefix && item.role === "developer" && item.id.startsWith("msg_"))) delete item.id;
      }
      return true;
-@@ -219,7 +221,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -249,7 +251,9 @@ function classifyCodexBootstrapFrame(frame) {
+   if (errorBody || eventType === "error" || eventType === "response.failed") {
+     const matched = codexOverloadPattern(errorBody);
+     if (matched) return { kind: "overload", matched, message: extractSseErrorMessage(frame, matched) };
+-    return { kind: "terminal" };
++    const errorType = String(errorBody?.type || errorBody?.code || "").toLowerCase();
++    const status = errorType === "invalid_request_error" ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.BAD_GATEWAY;
++    return { kind: "terminal", eventType: eventType || "error", status };
+   }
+   if (CODEX_SSE_HANDSHAKE_EVENT_TYPES.has(eventType)) return { kind: "handshake" };
+   return { kind: "output" };
+@@ -284,7 +288,7 @@ export class CodexExecutor extends BaseExecutor {
     */
    buildHeaders(credentials, stream = true, _url = null, model = null, body = null) {
      const headers = super.buildHeaders(credentials, stream);
@@ -118,7 +129,7 @@ index f637307e..ee6f429c 100644
        headers["x-openai-internal-codex-responses-lite"] = "true";
      }
      headers["session_id"] = this._currentSessionId || credentials?.connectionId || "default";
-@@ -312,6 +314,13 @@ export class CodexExecutor extends BaseExecutor {
+@@ -386,6 +390,13 @@ export class CodexExecutor extends BaseExecutor {
          result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || CODEX_MODEL_CAPACITY_MESSAGE);
          return result;
        }
@@ -132,28 +143,52 @@ index f637307e..ee6f429c 100644
        if (attempt >= attempts) {
          args.log?.warn?.("RETRY", `CODEX | SSE overloaded "${peek.matched}" — retries exhausted (${attempt}/${attempts})`);
          result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || peek.matched);
-@@ -325,16 +334,18 @@ export class CodexExecutor extends BaseExecutor {
+@@ -399,10 +410,10 @@ export class CodexExecutor extends BaseExecutor {
    }
  
    // Peek first N bytes of SSE body to detect upstream transient errors.
--  // Returns { matched: string|null, message: string|null, accountFallback: boolean, replacementBody: ReadableStream|null }.
-+  // Returns { matched: string|null, message: string|null, accountFallback: boolean, status: number|null, replacementBody: ReadableStream|null }.
+-  // Returns { matched, message, accountFallback, startupOverload, replacementBody }.
++  // Returns { matched, message, accountFallback, startupOverload, status, replacementBody }.
    // Caller must use replacementBody when no error matched (original body has been read).
-   async _peekSseTransientError(response) {
--    if (!response || !response.ok || !response.body) return { matched: null, message: null, accountFallback: false, replacementBody: null };
-+    if (!response || !response.ok || !response.body) return { matched: null, message: null, accountFallback: false, status: null, replacementBody: null };
+   async _peekSseTransientError(response, mode = "bootstrap") {
+-    if (!response || !response.ok || !response.body) return { matched: null, message: null, accountFallback: false, startupOverload: false, replacementBody: null };
++    if (!response || !response.ok || !response.body) return { matched: null, message: null, accountFallback: false, startupOverload: false, status: null, replacementBody: null };
      const reader = response.body.getReader();
      const decoder = new TextDecoder();
      const chunks = [];
-     let text = "";
-     let matched = null;
+@@ -417,6 +428,8 @@ export class CodexExecutor extends BaseExecutor {
+     let message = null;
      let accountFallback = false;
+     let startupOverload = false;
 +    let sseError = null;
 +    let lineScanOffset = 0;
      try {
        while (text.length < CODEX_SSE_PEEK_BYTES) {
          const { done, value } = await reader.read();
-@@ -346,16 +357,54 @@ export class CodexExecutor extends BaseExecutor {
+@@ -429,6 +442,8 @@ export class CodexExecutor extends BaseExecutor {
+               message = classified.message;
+               startupOverload = true;
+               accountFallback = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.includes(matched);
++            } else if (classified?.kind === "terminal" && bufferedHandshakes === 0) {
++              sseError = { type: classified.eventType, status: classified.status || HTTP_STATUS.BAD_GATEWAY };
+             }
+           }
+           break;
+@@ -449,6 +464,13 @@ export class CodexExecutor extends BaseExecutor {
+               release = true;
+               break;
+             }
++            if (classified.kind === "terminal") {
++              if (bufferedHandshakes === 0) {
++                sseError = { type: classified.eventType, status: classified.status || HTTP_STATUS.BAD_GATEWAY };
++              }
++              release = true;
++              break;
++            }
+             if (!bootstrap) {
+               // Eager: commit at the first data-bearing event. Comments carry no data and
+               // keep the peek open, matching a client reading the stream directly.
+@@ -475,16 +497,55 @@ export class CodexExecutor extends BaseExecutor {
          if (accountHit) { matched = accountHit; accountFallback = true; break; }
          const retryHit = CODEX_SSE_RETRY_PATTERNS.find(p => lowerText.includes(p));
          if (retryHit) { matched = retryHit; break; }
@@ -197,30 +232,31 @@ index f637307e..ee6f429c 100644
 +    if (matched || sseError) {
        try { await reader.cancel(); } catch { /* noop */ }
        try { reader.releaseLock(); } catch { /* noop */ }
--      return { matched, message: extractSseErrorMessage(text, matched), accountFallback, replacementBody: null };
+-      return { matched, message: message || extractSseErrorMessage(text, matched), accountFallback, startupOverload, replacementBody: null };
 +      if (matched) {
-+        return { matched, message: extractSseErrorMessage(text, matched), accountFallback, status: null, replacementBody: null };
++        return { matched, message: message || extractSseErrorMessage(text, matched), accountFallback, startupOverload, status: null, replacementBody: null };
 +      }
 +      return {
 +        matched: sseError.type,
 +        message: extractSseErrorMessage(text, sseError.type),
 +        accountFallback: false,
++        startupOverload: false,
 +        status: sseError.status,
 +        replacementBody: null,
 +      };
      }
  
      reader.releaseLock();
-@@ -379,7 +428,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -508,7 +569,7 @@ export class CodexExecutor extends BaseExecutor {
          try { upstreamReader?.cancel(reason); } catch { /* noop */ }
        },
      });
--    return { matched: null, message: null, accountFallback: false, replacementBody };
-+    return { matched: null, message: null, accountFallback: false, status: null, replacementBody };
+-    return { matched: null, message: null, accountFallback: false, startupOverload: false, replacementBody };
++    return { matched: null, message: null, accountFallback: false, startupOverload: false, status: null, replacementBody };
    }
  
    // Parse Codex usage_limit_reached to extract precise resetsAtMs; fallback to default otherwise
-@@ -419,34 +468,44 @@ export class CodexExecutor extends BaseExecutor {
+@@ -548,34 +609,44 @@ export class CodexExecutor extends BaseExecutor {
      // Convert string input to array format (Codex API requires input as array)
      const normalized = normalizeResponsesInput(body.input);
      if (normalized) body.input = normalized;
@@ -273,7 +309,7 @@ index f637307e..ee6f429c 100644
  
      // Ensure input is present and non-empty (Codex API rejects empty input)
      if (!body.input || (Array.isArray(body.input) && body.input.length === 0)) {
-@@ -482,13 +541,13 @@ export class CodexExecutor extends BaseExecutor {
+@@ -611,13 +682,13 @@ export class CodexExecutor extends BaseExecutor {
      if (responsesLite) {
        // Codex 0.155 carries tools and instructions as input prefix items.
        const input = Array.isArray(body.input) ? body.input : [body.input];
@@ -291,17 +327,17 @@ index f637307e..ee6f429c 100644
          input.unshift(...prefix);
        }
 diff --git a/open-sse/executors/default.js b/open-sse/executors/default.js
-index 4ca3a0dd..0eba1f40 100644
+index a2f3c42e..a141765d 100644
 --- a/open-sse/executors/default.js
 +++ b/open-sse/executors/default.js
-@@ -9,6 +9,7 @@ import { buildKiroIdentityHeaders } from "../shared/kiroIdentity.js";
- import { proxyAwareFetch } from "../utils/proxyFetch.js";
+@@ -10,6 +10,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
  import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
  import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
+ import { extractClaudeSessionIdFromUserId, finalizeClaudeRequest, applyClaudeRequestHeaders, isOfficialAnthropicBase, needsClaudeIdentity, ensureClaudeAccountIdentity } from "../utils/claudeCloaking.js";
 +import { FORMATS } from "../translator/formats.js";
- import { extractClaudeSessionIdFromUserId } from "../utils/claudeCloaking.js";
  import { wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
  
+ // Auth header descriptors — derived from registry transport.auth, fallback to hardcoded defaults.
 @@ -92,6 +93,27 @@ const REFRESH_GRANTS = Object.fromEntries(
      })
  );
@@ -330,24 +366,30 @@ index 4ca3a0dd..0eba1f40 100644
  export class DefaultExecutor extends BaseExecutor {
    constructor(provider) {
      super(provider, PROVIDERS[provider] || PROVIDERS.openai);
-@@ -125,7 +147,10 @@ export class DefaultExecutor extends BaseExecutor {
-       stripUnsupportedParams(this.provider, model, transformed);
-     }
+@@ -130,12 +152,11 @@ export class DefaultExecutor extends BaseExecutor {
  
--    return injectReasoningContent({ provider: this.provider, model, body: transformed });
+     // Fingerprint work must happen on the final business body: token savers,
+     // schema fallbacks and reasoning injection can all reshape it.
+-    return finalizeClaudeRequest(
+-      injectReasoningContent({ provider: this.provider, model, body: transformed }),
+-      this.provider,
+-      this.config.format,
+-      credentials
+-    );
 +    const injected = injectReasoningContent({ provider: this.provider, model, body: transformed });
-+    return isResponsesWire(this.provider, this.config, credentials)
++    const normalized = isResponsesWire(this.provider, this.config, credentials)
 +      ? normalizeResponsesReasoning(injected)
 +      : injected;
++    return finalizeClaudeRequest(normalized, this.provider, this.config.format, credentials);
    }
  
    applyNousAttribution(model, body, stream, credentials) {
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index ecadce8e..d1481e01 100644
+index cb939255..5e4f3d58 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
-@@ -2,6 +2,8 @@ import { detectFormat, getTargetFormat, resolveTransport } from "../services/pro
- import { translateRequest } from "../translator/index.js";
+@@ -3,6 +3,8 @@ import { translateRequest } from "../translator/index.js";
+ import { AntigravityInlineDataError } from "../translator/errors.js";
  import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
  import { FORMATS } from "../translator/formats.js";
 +import { toPortableResponsesInput } from "../translator/formats/responsesApi.js";
@@ -355,7 +397,7 @@ index ecadce8e..d1481e01 100644
  import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
  import { createStreamController } from "../utils/streamHandler.js";
  import { refreshWithRetry } from "../services/tokenRefresh.js";
-@@ -10,7 +12,7 @@ import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModel
+@@ -11,7 +13,7 @@ import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModel
  import { PROVIDERS } from "../config/providers.js";
  import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
  import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
@@ -364,7 +406,7 @@ index ecadce8e..d1481e01 100644
  import { handleBypassRequest } from "../utils/bypassHandler.js";
  import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
  import { getExecutor } from "../executors/index.js";
-@@ -110,7 +112,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -111,7 +113,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    // OpenAI clients should stay on /chat/completions; other clients can fall
    // back to its declared Claude target).
    const targetFormat = useTransport?.format || modelTargetFormat || getTargetFormat(provider, credentials);
@@ -376,7 +418,7 @@ index ecadce8e..d1481e01 100644
    const stripList = getModelStrip(alias, model);
  
    // Inject provider-level thinking config override (only if client hasn't set)
-@@ -171,6 +176,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -172,6 +177,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model);
    if (clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
    reqLogger.logRawRequest(body);
@@ -390,7 +432,7 @@ index ecadce8e..d1481e01 100644
    log?.debug?.("FORMAT", `${sourceFormat} → ${targetFormat} | stream=${stream}`);
  
    // Native passthrough: CLI tool and provider are the same ecosystem
-@@ -226,6 +238,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -232,6 +244,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
      delete translatedBody._customToolNames;
      translatedBody.model = stripThinkingSuffix(upstreamModel);
      stripContinuityFields(translatedBody);
@@ -4635,6 +4677,3 @@ index 00000000..8a0e19b6
 +    expect(handleNonStreamingResponseMock).not.toHaveBeenCalled();
 +  });
 +});
--- 
-2.55.0
-

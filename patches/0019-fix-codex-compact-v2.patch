@@ -1,23 +1,23 @@
-From baa20741262e69478fb1721b41bd1f14699869a2 Mon Sep 17 00:00:00 2001
+From 54f979260d63e1b90fc854b484653679b6ffe202 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 13:24:30 +0000
-Subject: [PATCH] Adapt Codex compaction to native Responses V2
+Subject: [PATCH 19/20] Adapt Codex compaction to native Responses V2
 
 ---
  open-sse/executors/codex.js                   | 19 +++--
  open-sse/handlers/chatCore.js                 |  8 +-
  .../handlers/chatCore/sseToJsonHandler.js     | 10 ++-
  open-sse/translator/schema/blocks.js          |  1 +
- tests/unit/codex-compact-routing.test.js      | 53 ++++++++++---
+ tests/unit/codex-compact-routing.test.js      | 69 +++++++++++++----
  .../unit/codex-hosted-search-history.test.js  |  6 +-
  .../responses-continuity-compaction.test.js   | 77 ++++++++++++++++++-
- 7 files changed, 146 insertions(+), 28 deletions(-)
+ 7 files changed, 160 insertions(+), 30 deletions(-)
 
 diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
-index 7e4304e..eaba0ac 100644
+index 0c39c42d..13402d68 100644
 --- a/open-sse/executors/codex.js
 +++ b/open-sse/executors/codex.js
-@@ -243,11 +243,6 @@ export class CodexExecutor extends BaseExecutor {
+@@ -310,11 +310,6 @@ export class CodexExecutor extends BaseExecutor {
      return headers;
    }
  
@@ -29,7 +29,7 @@ index 7e4304e..eaba0ac 100644
    async refreshCredentials(credentials, log) {
      if (!credentials?.refreshToken) return null;
      return refreshProviderCredentials("codex", credentials, log);
-@@ -463,7 +458,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -604,7 +599,7 @@ export class CodexExecutor extends BaseExecutor {
     */
    transformRequest(model, body, stream, credentials) {
      // A retry receives the same body after the internal marker has been removed.
@@ -38,7 +38,7 @@ index 7e4304e..eaba0ac 100644
      delete body._compact;
      // Resolve conversation-stable session_id (priority: body → assistant-text → workspace → machine)
      this._currentSessionId = resolveCacheSessionId(body, credentials);
-@@ -478,10 +473,8 @@ export class CodexExecutor extends BaseExecutor {
+@@ -619,10 +614,8 @@ export class CodexExecutor extends BaseExecutor {
      // Register hosted search before choosing transport; Lite cannot execute it.
      const autoWebSearch = body._autoCodexWebSearch === true;
      delete body._autoCodexWebSearch;
@@ -51,7 +51,7 @@ index 7e4304e..eaba0ac 100644
        && body.input.some(item => item?.type === RESPONSES_ITEM.WEB_SEARCH_CALL);
      if ((autoWebSearch || hasHostedSearchHistory)
        && !body.tools?.some?.(tool => tool?.type === RESPONSES_TOOL.WEB_SEARCH)) {
-@@ -618,6 +611,12 @@ export class CodexExecutor extends BaseExecutor {
+@@ -759,6 +752,12 @@ export class CodexExecutor extends BaseExecutor {
        if (!RESPONSES_API_ALLOWLIST.has(k)) delete body[k];
      }
  
@@ -65,10 +65,10 @@ index 7e4304e..eaba0ac 100644
    }
  }
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 61eeb31..a3c34b2 100644
+index 4fe198de..f6cbe415 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
-@@ -196,6 +196,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -197,6 +197,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model);
    if (clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
    reqLogger.logRawRequest(body);
@@ -81,7 +81,7 @@ index 61eeb31..a3c34b2 100644
    if (sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat !== FORMATS.OPENAI_RESPONSES
      && Array.isArray(body.input) && body.input.some(item => item?.type === RESPONSES_ITEM.COMPACTION)) {
      return createErrorResult(HTTP_STATUS.BAD_REQUEST,
-@@ -611,7 +617,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -617,7 +623,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    // non-stream OpenAI/native client behind a Responses upstream must also take
    // this path — handleForcedSSEToJson returns null when the body is not SSE.
    if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
@@ -91,7 +91,7 @@ index 61eeb31..a3c34b2 100644
    }
  
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index f243ddc..56f5bae 100644
+index f243ddca..56f5bae8 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -188,7 +188,7 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
@@ -119,7 +119,7 @@ index f243ddc..56f5bae 100644
  
        const usage = jsonResponse.usage || {};
 diff --git a/open-sse/translator/schema/blocks.js b/open-sse/translator/schema/blocks.js
-index 786d60c..cd392bf 100644
+index 786d60c8..cd392bf0 100644
 --- a/open-sse/translator/schema/blocks.js
 +++ b/open-sse/translator/schema/blocks.js
 @@ -43,6 +43,7 @@ export const RESPONSES_ITEM = {
@@ -131,7 +131,7 @@ index 786d60c..cd392bf 100644
    OUTPUT_TEXT: "output_text",
    INPUT_TEXT: "input_text",
 diff --git a/tests/unit/codex-compact-routing.test.js b/tests/unit/codex-compact-routing.test.js
-index ffa60ee..f29e4da 100644
+index ffa60ee5..fdf42f84 100644
 --- a/tests/unit/codex-compact-routing.test.js
 +++ b/tests/unit/codex-compact-routing.test.js
 @@ -4,24 +4,36 @@ import * as proxy from "../../open-sse/utils/proxyFetch.js";
@@ -191,22 +191,38 @@ index ffa60ee..f29e4da 100644
    const initial = layer === "http"
      ? new Response(null, { status: 502 })
      : new Response('event: error\ndata: {"type":"error","error":{"type":"server_is_overloaded","message":"overloaded"}}\n\n', {
-@@ -54,13 +68,30 @@ it.each(["http", "sse"])("keeps compact URL and tool policy on a %s retry", asyn
+@@ -52,15 +66,44 @@ it.each(["http", "sse"])("keeps compact URL and tool policy on a %s retry", asyn
+     .mockImplementation(async () => new Response(null));
+   const executor = new CodexExecutor();
    executor.config = { ...executor.config, retry: { 502: { attempts: 1, delayMs: 0 }, 503: { attempts: 1, delayMs: 0 } } };
-   const result = await send(executor, `retry-${layer}`, {
+-  const result = await send(executor, `retry-${layer}`, {
++  const body = {
++    model,
      _compact: true,
 -    input: [{ role: "user", content: [{ type: "input_text", text: "compact now" }] }, { type: "web_search_call", status: "completed" }],
 +    input: [userMessage, { type: "web_search_call", status: "completed" }],
++  };
++  let result = await executor.execute({
++    model, body, stream: true,
++    credentials: { connectionId: `retry-${layer}`, accessToken: "fixture-token" },
    });
++  if (layer === "sse") {
++    expect(result.response.status).toBe(503);
++    result = await executor.execute({
++      model, body, stream: true,
++      credentials: { connectionId: `retry-${layer}-failover`, accessToken: "fixture-token" },
++    });
++  }
    expect(result.response.status).toBe(200);
 -  expect(routes(fetch)).toEqual([compact, compact]);
 +  expect(routes(fetch)).toEqual([normal, normal]);
    for (const [, init] of fetch.mock.calls) {
-     const body = JSON.parse(init.body);
+-    const body = JSON.parse(init.body);
 -    expect(body).not.toHaveProperty("_compact");
 -    expect(body.tools ?? []).not.toContainEqual({ type: "web_search" });
-+    expectCompactWire(body);
-+    expect(body.tools.filter((tool) => tool.type === "web_search")).toHaveLength(1);
++    const wireBody = JSON.parse(init.body);
++    expectCompactWire(wireBody);
++    expect(wireBody.tools.filter((tool) => tool.type === "web_search")).toHaveLength(1);
 +    expect(init.headers["x-openai-internal-codex-responses-lite"]).toBeUndefined();
    }
  });
@@ -227,7 +243,7 @@ index ffa60ee..f29e4da 100644
 +  expect(wire(fetch, 0).input.slice(-2)).toEqual([trigger, userMessage]);
 +});
 diff --git a/tests/unit/codex-hosted-search-history.test.js b/tests/unit/codex-hosted-search-history.test.js
-index 2b486fa..c5b7b77 100644
+index 2b486faa..c5b7b777 100644
 --- a/tests/unit/codex-hosted-search-history.test.js
 +++ b/tests/unit/codex-hosted-search-history.test.js
 @@ -71,7 +71,7 @@ describe("Codex hosted search history forces regular transport", () => {
@@ -252,7 +268,7 @@ index 2b486fa..c5b7b77 100644
  
    it("declares web_search for non-Lite cx models too", () => {
 diff --git a/tests/unit/responses-continuity-compaction.test.js b/tests/unit/responses-continuity-compaction.test.js
-index 0a742ab..4a749a4 100644
+index 0a742abe..4a749a44 100644
 --- a/tests/unit/responses-continuity-compaction.test.js
 +++ b/tests/unit/responses-continuity-compaction.test.js
 @@ -25,7 +25,7 @@ vi.mock("../../open-sse/handlers/chatCore/streamingHandler.js", () => ({
@@ -357,6 +373,3 @@ index 0a742ab..4a749a4 100644
 +  expect(events.find((event) => event.type === "response.output_item.done")?.item).toEqual(compact);
 +  expect(events.some((event) => event.type === "response.completed")).toBe(true);
 +});
--- 
-2.55.0
-

@@ -1,7 +1,7 @@
-From 5a8c84cdc3629eb4b9cabe79718fc99fc1db62cc Mon Sep 17 00:00:00 2001
+From a5a95aa96f570cf30feeb814e69bc09b1bd4d1a2 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 04/10] Preserve Claude and Kiro transport and signatures
+Subject: [PATCH 04/20] Preserve Claude and Kiro transport and signatures
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -32,7 +32,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  create mode 100644 tests/unit/kiro-namespace-descriptors.test.js
 
 diff --git a/open-sse/translator/formats/claude.js b/open-sse/translator/formats/claude.js
-index 1ca50c81..da82ae38 100644
+index fa7ce12e..5c7fa07d 100644
 --- a/open-sse/translator/formats/claude.js
 +++ b/open-sse/translator/formats/claude.js
 @@ -4,7 +4,7 @@ import { ROLE, CLAUDE_BLOCK } from "../schema/index.js";
@@ -44,7 +44,7 @@ index 1ca50c81..da82ae38 100644
  import { PROVIDERS } from "../../providers/index.js";
  import { getCapabilitiesForModel } from "../../providers/capabilities.js";
  import { isDeepSeekModel } from "../../providers/models/helpers.js";
-@@ -288,9 +288,10 @@ export function normalizeClaudePassthrough(body, model = "") {
+@@ -311,9 +311,10 @@ export function normalizeClaudePassthrough(body, model = "", provider = null) {
        const kept = [];
        for (const block of msg.content) {
          if (block.type === CLAUDE_BLOCK.THINKING || block.type === CLAUDE_BLOCK.REDACTED_THINKING) {
@@ -57,7 +57,7 @@ index 1ca50c81..da82ae38 100644
            }
            continue;
          }
-@@ -643,9 +644,10 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
+@@ -666,9 +667,10 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
              if (isThinking) {
                if (!String(block.thinking ?? "").trim()) continue;
                if (isClaudeNative) {
@@ -71,7 +71,7 @@ index 1ca50c81..da82ae38 100644
                } else if (deepSeekServed) {
                  hasKeptThinking = true;
 diff --git a/open-sse/translator/response/claude-to-openai.js b/open-sse/translator/response/claude-to-openai.js
-index 42a82a66..3e0906e1 100644
+index 43b68046..9dbe0d5f 100644
 --- a/open-sse/translator/response/claude-to-openai.js
 +++ b/open-sse/translator/response/claude-to-openai.js
 @@ -5,6 +5,7 @@ import { buildChunk } from "../concerns/chunk.js";
@@ -442,17 +442,18 @@ index 4d96fb92..7efb1cf9 100644
      // Mark finish for later usage injection in stream.js
      state.finishReason = choice.finish_reason;
 diff --git a/open-sse/utils/claudeCloaking.js b/open-sse/utils/claudeCloaking.js
-index 0f535bd3..106118fd 100644
+index c014b5ab..1a8cd863 100644
 --- a/open-sse/utils/claudeCloaking.js
 +++ b/open-sse/utils/claudeCloaking.js
-@@ -1,5 +1,6 @@
- import { createHash, randomBytes, randomUUID } from "crypto";
- import { CLAUDE_TOOL_SUFFIX, CC_DEFAULT_TOOLS } from "../config/appConstants.js";
+@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "crypto";
+ import { CLAUDE_TOOL_SUFFIX, CC_DEFAULT_TOOLS, CLAUDE_SYSTEM_PROMPT } from "../config/appConstants.js";
+ import { TRANSIENT_COOLDOWN_MS } from "../config/errorConfig.js";
+ import { mapStainlessArch, mapStainlessOs, CLAUDE_CODE_ENTRYPOINT } from "../providers/shared.js";
 +import { resolveToolName } from "./opencodeFingerprint.js";
- import "../providers/shared.js";
  import { getClaudeCliVersion } from "./claudeCliVersion.js";
- import { CLAUDE_BLOCK } from "../translator/schema/blocks.js";
-@@ -137,7 +138,7 @@ export function decloakToolNames(body, toolNameMap) {
+ import { proxyAwareFetch } from "./proxyFetch.js";
+ import { PROVIDERS } from "../providers/index.js";
+@@ -968,7 +969,7 @@ export function decloakToolNames(body, toolNameMap) {
    const content = body.content.map(block => {
      if (block?.type !== "tool_use") return block;
      if (toolNameMap?.has(block.name)) {
@@ -461,7 +462,7 @@ index 0f535bd3..106118fd 100644
      }
      // toolNameMap missing/stale for this name — fall back to suffix stripping
      // rather than forwarding an unresolvable "<tool>_ide" name to the client.
-@@ -171,7 +172,8 @@ export function decloakStreamChunk(chunk, toolNameMap) {
+@@ -1002,7 +1003,8 @@ export function decloakStreamChunk(chunk, toolNameMap) {
    if (chunk.type !== "content_block_start") return chunk;
    const block = chunk.content_block;
    if (block?.type !== "tool_use" || typeof block.name !== "string") return chunk;
@@ -1316,6 +1317,3 @@ index 00000000..a7104c88
 +    expect(out.choices[0].delta.tool_calls[0].function.name).toBe("original_tool");
 +  });
 +});
--- 
-2.55.0
-

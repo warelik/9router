@@ -1,18 +1,18 @@
-From 680a70fdd3436a263f2baf684f257945f9fa78d9 Mon Sep 17 00:00:00 2001
+From ea00421355f344e13df1253da6f52d8380c0cf94 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 27 Nov 2026 20:03:43 +0000
-Subject: [PATCH] fix(antigravity): preserve translated execute lifecycle
+Subject: [PATCH 11/20] fix(antigravity): preserve translated execute lifecycle
 
 ---
- open-sse/executors/antigravity.js     | 23 ++++++++++-------------
+ open-sse/executors/antigravity.js     | 22 +++++++++-------------
  tests/unit/gemini-long-decode.test.js | 17 +++++++++++++++++
- 2 files changed, 27 insertions(+), 13 deletions(-)
+ 2 files changed, 26 insertions(+), 13 deletions(-)
 
 diff --git a/open-sse/executors/antigravity.js b/open-sse/executors/antigravity.js
-index 7e2c20c4..057cc688 100644
+index 450aaeb7..6e209e2a 100644
 --- a/open-sse/executors/antigravity.js
 +++ b/open-sse/executors/antigravity.js
-@@ -224,6 +224,16 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -357,6 +357,15 @@ export class AntigravityExecutor extends BaseExecutor {
    }
  
    async execute(args) {
@@ -25,11 +25,10 @@ index 7e2c20c4..057cc688 100644
 +      result.response = await unwrapAntigravityResponse(result.response, args.stream, nativeRequest, { jsonOutput });
 +      return result;
 +    }
-+
-     let result = await super.execute(args);
-     // A prompt rejection means systemInstruction carries text Google fingerprints that
-     // ANTIGRAVITY_PROMPT_REWRITES does not cover yet. Retry once with that text moved into the first
-@@ -529,19 +539,6 @@ export class AntigravityExecutor extends BaseExecutor {
+     const contents = args.body?.request?.contents;
+     if (Array.isArray(contents) && !isImageModel(args.model)) {
+       const sessionId = args.credentials?._clientSessionId || args.body.request.sessionId;
+@@ -795,19 +804,6 @@ export class AntigravityExecutor extends BaseExecutor {
      };
    }
  
@@ -77,6 +76,3 @@ index da0e09d7..2d7c95c3 100644
    it("still caps models without long decode at 64000", async () => {
      fetchMock.mockResolvedValueOnce(jsonResponse({ response: { candidates: [cand([{ text: "x" }], { finishReason: "STOP" })] } }));
      await run("gemini-4-argon-high", 300000);
--- 
-2.55.0
-

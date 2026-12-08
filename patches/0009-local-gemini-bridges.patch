@@ -1,7 +1,7 @@
-From 87017a76893286f9c9dbef1c86644c77e31a34d1 Mon Sep 17 00:00:00 2001
+From 94550acce25bea81dfeeb84713f53244268b5b1f Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 09/10] Register local Gemini and Antigravity bridges
+Subject: [PATCH 09/20] Register local Gemini and Antigravity bridges
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -32,10 +32,10 @@ The historical migration source and cutoff are recorded in patches/source.json.
  create mode 100644 tests/unit/gemini-web2api-provider.test.js
 
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 80730230..ceecf88a 100644
+index 10f50341..22421476 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
-@@ -226,8 +226,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -227,8 +227,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
        query: clientRawRequest?.queryParams,
        headers: clientRawRequest?.headers || {},
        // Client and provider versions are separate routing decisions. The
@@ -265,10 +265,10 @@ index 789f93a1..f9899f3b 100644
          case "groq":
          case "xai":
 diff --git a/src/app/api/v1/models/route.js b/src/app/api/v1/models/route.js
-index c4bdf5cb..14dc0e97 100644
+index 9fd0c753..279388e4 100644
 --- a/src/app/api/v1/models/route.js
 +++ b/src/app/api/v1/models/route.js
-@@ -108,6 +108,20 @@ const LIVE_MODEL_RESOLVERS = {
+@@ -109,6 +109,20 @@ const LIVE_MODEL_RESOLVERS = {
      });
      return result?.models?.length ? { models: result.models } : null;
    },
@@ -897,6 +897,3 @@ index 00000000..dbb143c7
 +    expect(translated.toolConfig?.includeServerSideToolInvocations).toBeUndefined();
 +  });
 +});
--- 
-2.55.0
-

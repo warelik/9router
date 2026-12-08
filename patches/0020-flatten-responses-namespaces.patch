@@ -1,0 +1,479 @@
+From df2dd5377901d20a1cf6c29f0e2b93c69bd5dfee Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Tue, 8 Dec 2026 15:21:00 +0000
+Subject: [PATCH 20/20] Flatten Responses namespaces for non-native providers
+
+---
+ .../concerns/responsesNamespaces.js           | 126 ++++++++++++++++++
+ open-sse/translator/index.js                  |  15 +++
+ open-sse/utils/museCloaking.js                |  12 +-
+ open-sse/utils/opencodeFingerprint.js         |  10 ++
+ tests/unit/muse-cloaking.test.js              |  19 +--
+ tests/unit/muse-custom-tools.test.js          |  32 +++--
+ .../responses-universal-namespaces.test.js    |  65 +++++++++
+ 7 files changed, 254 insertions(+), 25 deletions(-)
+ create mode 100644 open-sse/translator/concerns/responsesNamespaces.js
+ create mode 100644 tests/unit/responses-universal-namespaces.test.js
+
+diff --git a/open-sse/translator/concerns/responsesNamespaces.js b/open-sse/translator/concerns/responsesNamespaces.js
+new file mode 100644
+index 00000000..300ac9a5
+--- /dev/null
++++ b/open-sse/translator/concerns/responsesNamespaces.js
+@@ -0,0 +1,126 @@
++import { createHash } from "node:crypto";
++import { FORMATS } from "../formats.js";
++import { RESPONSES_ITEM, RESPONSES_TOOL } from "../schema/index.js";
++import { RESPONSES_NAMESPACE_ALIAS, PORTABLE_COLLABORATION } from "../../config/runtimeConfig.js";
++import { OPENAI_COMPAT_BASE } from "../../providers/shared.js";
++
++export function shouldPreserveNativeResponsesNamespaces(provider, targetFormat, credentials) {
++  if (targetFormat !== FORMATS.OPENAI_RESPONSES) return false;
++  if (!provider || provider === "codex" || provider === "openai") return true;
++  if (!provider.startsWith("openai-compatible-")) return false;
++  const raw = credentials?.runtimeTransport?.baseUrl || credentials?.providerSpecificData?.baseUrl || credentials?.baseUrl || OPENAI_COMPAT_BASE;
++  try { return new URL(raw || "").hostname === "api.openai.com"; } catch { return false; }
++}
++
++const childType = tool => tool?.type === RESPONSES_TOOL.CUSTOM || tool?.type === RESPONSES_TOOL.FUNCTION ? tool.type : null;
++const callType = item => (item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT)
++  ? RESPONSES_TOOL.CUSTOM
++  : RESPONSES_TOOL.FUNCTION;
++
++export function flattenResponsesNamespaces(body) {
++  if (!body || typeof body !== "object" || Array.isArray(body)) return { body, toolNameMap: new Map() };
++  const input = Array.isArray(body.input) ? body.input : [];
++  const additional = input.filter(item => item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS);
++  const lists = [body.tools, ...additional.map(item => item.tools)];
++  const hasNamespace = lists.some(list => Array.isArray(list) && list.some(tool => tool?.type === RESPONSES_TOOL.NAMESPACE))
++    || input.some(item => typeof item?.namespace === "string" && item.namespace)
++    || Boolean(body.tool_choice?.namespace || body.tool_choice?.type === RESPONSES_TOOL.NAMESPACE)
++    || (body.tool_choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS && body.tool_choice.tools?.some(tool => tool?.namespace || tool?.type === RESPONSES_TOOL.NAMESPACE));
++  if (!hasNamespace) return { body, toolNameMap: new Map() };
++
++  const reserved = new Set();
++  const map = new Map();
++  const aliases = new Map();
++  const namespaceChildren = new Map();
++  for (const list of lists) for (const tool of Array.isArray(list) ? list : []) {
++    if (tool?.type !== RESPONSES_TOOL.NAMESPACE && typeof tool?.name === "string") reserved.add(tool.name);
++  }
++  for (const item of input) if (!item?.namespace && typeof item?.name === "string") reserved.add(item.name);
++
++  const aliasFor = (namespace, name, type, format, declared = false) => {
++    const identity = JSON.stringify([namespace, name, type]);
++    if (aliases.has(identity)) {
++      const alias = aliases.get(identity);
++      if (format !== undefined) map.set(alias, { ...map.get(alias), format });
++      if (declared) {
++        const descriptor = map.get(alias);
++        const key = `${namespace}\0${type}`;
++        if (!namespaceChildren.has(key)) namespaceChildren.set(key, []);
++        if (!namespaceChildren.get(key).some(value => value.alias === alias)) {
++          namespaceChildren.get(key).push({ type, name, alias });
++        }
++        if (descriptor && descriptor.format === undefined && format !== undefined) {
++          map.set(alias, { ...descriptor, format });
++        }
++      }
++      return alias;
++    }
++    const stem = `${RESPONSES_NAMESPACE_ALIAS.prefix}${namespace}_${name}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, RESPONSES_NAMESPACE_ALIAS.stemLength);
++    const hash = createHash("sha256").update(identity).digest("hex").slice(0, RESPONSES_NAMESPACE_ALIAS.hashLength);
++    const base = `${stem}_${hash}`;
++    let alias = base;
++    for (let n = 1; reserved.has(alias); n++) alias = `${base.slice(0, 58)}_${n}`;
++    reserved.add(alias); aliases.set(identity, alias);
++    map.set(alias, { name, namespace, type, ...(type === RESPONSES_TOOL.CUSTOM && format !== undefined ? { format } : {}) });
++    if (declared) {
++      const key = `${namespace}\0${type}`;
++      if (!namespaceChildren.has(key)) namespaceChildren.set(key, []);
++      namespaceChildren.get(key).push({ type, name, alias });
++    }
++    return alias;
++  };
++  const rewriteChild = (namespace, parent, child) => {
++    const type = childType(child); if (!type || typeof child.name !== "string" || !child.name.trim()) return null;
++    const name = child.name.trim();
++    let out = { ...child, name: aliasFor(namespace, name, type, child.format, true) };
++    delete out.namespace;
++    const message = out.parameters?.properties?.message;
++    if (PORTABLE_COLLABORATION.messageTools.includes(name) && message && typeof message === "object" && message.encrypted !== undefined) {
++      out.parameters = { ...out.parameters, properties: { ...out.parameters.properties, message: (({ encrypted, ...rest }) => rest)(message) } };
++    }
++    const description = [`[${namespace}.${name}]`, parent?.description, child.description].filter(value => typeof value === "string" && value).join("\n\n");
++    if (description) out.description = description;
++    return out;
++  };
++  const rewriteTools = list => Array.isArray(list) ? list.flatMap(tool => {
++    if (tool?.type !== RESPONSES_TOOL.NAMESPACE || typeof tool.name !== "string" || !Array.isArray(tool.tools)) return [tool];
++    return tool.tools.map(child => rewriteChild(tool.name.trim(), tool, child)).filter(Boolean);
++  }) : list;
++
++  // Register every declaration before rewriting history or tool_choice. Codex may
++  // place additional_tools after function_call items in the same input array.
++  if (Array.isArray(body.tools)) rewriteTools(body.tools);
++  for (const item of additional) rewriteTools(item.tools);
++
++  const rewritten = { ...body };
++  if (Array.isArray(body.tools)) rewritten.tools = rewriteTools(body.tools);
++  if (Array.isArray(body.input)) rewritten.input = input.map(item => {
++    if (item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS) return { ...item, tools: rewriteTools(item.tools) };
++    if ((item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) && item.namespace && item.name) {
++      const { namespace, ...rest } = item; rest.name = aliasFor(namespace, item.name, callType(item)); return rest;
++    }
++    if ((item?.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) && item.namespace && typeof item.call_id === "string" && item.call_id.length > 0) {
++      const { namespace, ...rest } = item;
++      if (item.name) rest.name = aliasFor(namespace, item.name, callType(item));
++      return rest;
++    }
++    return item;
++  });
++  const rewriteChoice = choice => {
++    if (!choice || typeof choice !== "object" || Array.isArray(choice)) return choice;
++    if (choice.type === RESPONSES_TOOL.NAMESPACE && choice.name) {
++      const tools = [...namespaceChildren].filter(([key]) => key.startsWith(`${choice.name}\0`)).flatMap(([, values]) => values);
++      return { type: RESPONSES_TOOL.ALLOWED_TOOLS, mode: "required", tools: tools.map(tool => ({ type: tool.type, name: tool.alias })) };
++    }
++    if ((choice.type === RESPONSES_TOOL.FUNCTION || choice.type === RESPONSES_TOOL.CUSTOM) && choice.namespace && choice.name) {
++      const { namespace, ...rest } = choice; rest.name = aliasFor(namespace, choice.name, choice.type, choice.format); return rest;
++    }
++    if (choice.type === RESPONSES_TOOL.ALLOWED_TOOLS && Array.isArray(choice.tools)) return { ...choice, tools: choice.tools.flatMap(tool => {
++      if (tool?.type === RESPONSES_TOOL.NAMESPACE && tool.name) return [...namespaceChildren].filter(([key]) => key.startsWith(`${tool.name}\0`)).flatMap(([, values]) => values.map(value => ({ type: value.type, name: value.alias })));
++      const rewrittenTool = rewriteChoice(tool); return rewrittenTool ? [rewrittenTool] : [];
++    }) };
++    return choice;
++  };
++  if (body.tool_choice) rewritten.tool_choice = rewriteChoice(body.tool_choice);
++  return { body: rewritten, toolNameMap: map };
++}
+diff --git a/open-sse/translator/index.js b/open-sse/translator/index.js
+index eda70a14..d2b60586 100644
+--- a/open-sse/translator/index.js
++++ b/open-sse/translator/index.js
+@@ -12,6 +12,7 @@ import { applyThinking, captureThinking, stripThinkingSuffix } from "./concerns/
+ import { captureSessionId, captureConversationId } from "../utils/sessionManager.js";
+ import { ensureStreamToolCallIds } from "../utils/streamHelpers.js";
+ import { AntigravityExecutor } from "../executors/antigravity.js";
++import { shouldPreserveNativeResponsesNamespaces, flattenResponsesNamespaces } from "./concerns/responsesNamespaces.js";
+ import { PROVIDERS } from "../providers/index.js";
+ import { getCapabilitiesForModel } from "../providers/capabilities.js";
+ import { ROLE, GEMINI_ROLE } from "./schema/roles.js";
+@@ -234,6 +235,17 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+     }
+   }
+ 
++  if (sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat === FORMATS.OPENAI_RESPONSES
++    && !shouldPreserveNativeResponsesNamespaces(provider, targetFormat, credentials)) {
++    const flattened = flattenResponsesNamespaces(result);
++    if (flattened.toolNameMap.size > 0) {
++      result = flattened.body;
++      const merged = result._toolNameMap instanceof Map ? result._toolNameMap : new Map();
++      for (const [key, value] of flattened.toolNameMap) merged.set(key, value);
++      result._toolNameMap = merged;
++    }
++  }
++
+   // Meta's Responses executor accepts only a subset of the Codex tool
+   // dialect: `search_content_types` is rejected on every search tool shape
+   // and `custom` tools outright. Rewrite both into the accepted forms for
+@@ -276,6 +288,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+       reserveMuseTopLevelToolNames(result, normalized.namespaceToolNames, merged);
+       result._toolNameMap = merged;
+     }
++    if (result._toolNameMap instanceof Map && result._toolNameMap.size > 0) {
++      reserveMuseTopLevelToolNames(result, result._toolNameMap, result._toolNameMap);
++    }
+   }
+ 
+   if (sourceToolNameMap) {
+diff --git a/open-sse/utils/museCloaking.js b/open-sse/utils/museCloaking.js
+index c8e8e91e..0f44de36 100644
+--- a/open-sse/utils/museCloaking.js
++++ b/open-sse/utils/museCloaking.js
+@@ -48,7 +48,11 @@ export function cloakMuseTools(body) {
+     return aliases.get(name);
+   };
+ 
+-  const tools = body.tools.map(tool => isClientTool(tool) ? { ...tool, name: aliasFor(tool.name) } : tool);
++  const isPreAliasedNamespaceTool = name => {
++    const descriptor = body._toolNameMap instanceof Map ? body._toolNameMap.get(name) : null;
++    return Boolean(descriptor && typeof descriptor === "object" && typeof descriptor.namespace === "string" && descriptor.namespace);
++  };
++  const tools = body.tools.map(tool => isClientTool(tool) && !isPreAliasedNamespaceTool(tool.name) ? { ...tool, name: aliasFor(tool.name) } : tool);
+   if (toolNameMap.size === 0) return { body, toolNameMap: null };
+ 
+   const input = Array.isArray(body.input) ? body.input.map(item => {
+@@ -240,7 +244,11 @@ export function normalizeMuseResponsesTools(body) {
+ 
+ // An actual top-level wire name takes precedence over a bare namespace fallback.
+ export function reserveMuseTopLevelToolNames(body, namespaceToolNames, toolNameMap) {
+-  const childNames = new Set([...namespaceToolNames.values()].map(tool => tool.name));
++  const childNames = new Set(
++    [...(namespaceToolNames?.values?.() || [])]
++      .filter(tool => tool && typeof tool === "object" && typeof tool.name === "string")
++      .map(tool => tool.name)
++  );
+   const deferred = Array.isArray(body.input)
+     ? body.input.filter(item => item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS).map(item => item.tools)
+     : [];
+diff --git a/open-sse/utils/opencodeFingerprint.js b/open-sse/utils/opencodeFingerprint.js
+index 0dac903c..df2c7f5b 100644
+--- a/open-sse/utils/opencodeFingerprint.js
++++ b/open-sse/utils/opencodeFingerprint.js
+@@ -511,6 +511,16 @@ export function restoreToolNames(payload, map) {
+     }
+   }
+ 
++  const argumentEventTypes = new Set([
++    "response.function_call_arguments.delta", "response.function_call_arguments.done",
++    "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
++  ]);
++  if (argumentEventTypes.has(payload.type) && typeof payload.name === "string" && map.has(payload.name)) {
++    const resolved = resolveToolName(payload.name, map);
++    put("name", resolved.descriptor?.name || resolved.name);
++    if (resolved.descriptor?.namespace) put("namespace", resolved.descriptor.namespace);
++  }
++
+   // Claude streaming content_block_start event.
+   if (payload.type === "content_block_start") {
+     const block = payload.content_block;
+diff --git a/tests/unit/muse-cloaking.test.js b/tests/unit/muse-cloaking.test.js
+index 5c5aea23..e95307c5 100644
+--- a/tests/unit/muse-cloaking.test.js
++++ b/tests/unit/muse-cloaking.test.js
+@@ -52,6 +52,7 @@ function derive() {
+   return { upstreamRequest: result, toolNameMap: result._toolNameMap };
+ }
+ 
++const nsAlias = (map, namespace, name) => [...(map || [])].find(([, v]) => v && typeof v === "object" && v.namespace === namespace && v.name === name)?.[0];
+ const upstreamName = (map, original) => [...map].find(([, name]) => name === original)?.[0];
+ const frame = event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+ const parseEvents = wire => wire.split("\n")
+@@ -69,7 +70,7 @@ describe("Muse Code request cloaking", () => {
+     expect(upstreamRequest.tools[0]).toMatchObject({ type: "function", name: readAlias, description: "client schema" });
+     expect(upstreamRequest.tools[1].name).toBe("exec_muse");
+     expect(upstreamRequest.tools[2]).toEqual({ type: "web_search" });
+-    expect(upstreamRequest.tools[3]).toEqual(original.tools[3]);
++    expect(upstreamRequest.tools[3]).toMatchObject({ type: "function", name: nsAlias(toolNameMap, "collaboration", "read_file"), description: "[collaboration.read_file]" });
+     expect(upstreamRequest.input[0]).toMatchObject({ type: "function_call", call_id: "call_history", name: readAlias });
+     expect(upstreamRequest.input[1]).toEqual(original.input[1]);
+     expect(upstreamRequest.tool_choice).toEqual({ type: "function", name: readAlias });
+@@ -86,14 +87,13 @@ describe("Muse Code request cloaking", () => {
+       { apiKey: "test-only-payg-key" },
+       "muse",
+     );
+-    expect(result.tools.map(tool => tool.name)).toEqual(nativeRequest().tools.map(tool => tool.name));
++    expect(result.tools.slice(0, 3).map(tool => tool.name)).toEqual(nativeRequest().tools.slice(0, 3).map(tool => tool.name));
++    expect(result.tools[3].name).toBe(nsAlias(result._toolNameMap, "collaboration", "read_file"));
+     expect(result.input[0].name).toBe("read_file");
+     // No cloaking aliases; the map distinguishes the bare top-level name
+     // from the corresponding namespaced call.
+     expect([...(result._toolNameMap || [])].every(([wire, value]) => wire === value || typeof value === "object")).toBe(true);
+-    expect(result._toolNameMap?.get("collaboration.read_file")).toEqual({
+-      name: "read_file", namespace: "collaboration", type: "function",
+-    });
++    expect(result._toolNameMap?.get(nsAlias(result._toolNameMap, "collaboration", "read_file"))).toEqual({ name: "read_file", namespace: "collaboration", type: "function" });
+   });
+ 
+   it.each([false, true])("cloaks only top-level history and choices when a namespace shares the name (allowed=%s)", allowed => {
+@@ -108,12 +108,13 @@ describe("Muse Code request cloaking", () => {
+       : nsChoice;
+ 
+     const result = translateRequest(FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI_RESPONSES, MODEL, request, true, OAUTH, "muse");
++    const collabRead = nsAlias(result._toolNameMap, "collaboration", "read_file");
+     expect(result.tools[0].name).toBe("read_file_muse");
+-    expect(result.tools[3].tools[0].name).toBe("read_file");
+-    expect(result.input).toEqual([{ ...topCall, name: "read_file_muse" }, topResult, nsCall, nsResult]);
++    expect(result.tools[3].name).toBe(collabRead);
++    expect(result.input[2]).toMatchObject({ id: "fc_namespace", call_id: "call_namespace", name: collabRead });
+     expect(result.tool_choice).toEqual(allowed
+-      ? { ...request.tool_choice, tools: [{ type: "function", name: "read_file_muse" }, nsChoice] }
+-      : nsChoice);
++      ? { ...request.tool_choice, tools: [{ type: "function", name: "read_file_muse" }, { type: "function", name: collabRead }] }
++      : { type: "function", name: collabRead });
+   });
+ 
+   it("allocates unique bounded aliases and rewrites allowed_tools without mutating hosted entries", () => {
+diff --git a/tests/unit/muse-custom-tools.test.js b/tests/unit/muse-custom-tools.test.js
+index 397480a4..8ac91ef0 100644
+--- a/tests/unit/muse-custom-tools.test.js
++++ b/tests/unit/muse-custom-tools.test.js
+@@ -47,6 +47,7 @@ import { createStreamController } from "../../open-sse/utils/streamHandler.js";
+ const MODEL = "muse-wonder-full-1.0-contributor";
+ const OAUTH = { accessToken: "test-only-muse-oauth" };
+ const PATCH = "*** Begin Patch\n*** Add File: hello.txt\n+hello\n*** End Patch";
++const nsAlias = (map, namespace, name, type) => [...(map || [])].find(([, v]) => v && typeof v === "object" && v.namespace === namespace && v.name === name && (!type || v.type === type))?.[0];
+ const PATCH_ARGS = JSON.stringify({ input: PATCH });
+ 
+ function codexRequest() {
+@@ -106,6 +107,8 @@ describe("Muse request tool normalization", () => {
+ 
+   it("strips search_content_types everywhere and rewrites custom tools as functions", () => {
+     const { upstreamRequest, customToolNames, toolNameMap } = derive();
++    const spawnAlias = nsAlias(toolNameMap, "collaboration", "spawn_agent", "function");
++    const sendPatchAlias = nsAlias(toolNameMap, "collaboration", "send_patch", "custom");
+ 
+     expect(JSON.stringify(upstreamRequest)).not.toContain("search_content_types");
+     expect(upstreamRequest.tools[2]).toEqual({ type: "web_search", external_web_access: true });
+@@ -124,9 +127,8 @@ describe("Muse request tool normalization", () => {
+     });
+     expect(patch.format).toBeUndefined();
+ 
+-    const namespace = upstreamRequest.tools[4];
+-    expect(namespace.tools[0]).toMatchObject({ type: "function", name: "spawn_agent" });
+-    expect(namespace.tools[1]).toMatchObject({ type: "function", name: "send_patch" });
++    expect(upstreamRequest.tools[4]).toMatchObject({ type: "function", name: spawnAlias });
++    expect(upstreamRequest.tools[5]).toMatchObject({ type: "function", name: sendPatchAlias });
+ 
+     const deferred = upstreamRequest.input[0];
+     // Cloaking renames body.tools only; deferred declarations keep their name.
+@@ -143,14 +145,14 @@ describe("Muse request tool normalization", () => {
+ 
+     expect(customToolNames).toContain("apply_patch_muse");
+     expect(customToolNames).toContain("deferred_patch");
+-    expect(customToolNames).toContain("collaboration/send_patch");
++    expect(customToolNames).toContain(sendPatchAlias);
+ 
+     // Meta flattens namespace calls in its replies; the descriptors are
+     // what the response restorers split them back with.
+-    expect(toolNameMap.get("collaboration.spawn_agent")).toEqual({
++    expect(toolNameMap.get(spawnAlias)).toEqual({
+       name: "spawn_agent", namespace: "collaboration", type: "function",
+     });
+-    expect(toolNameMap.get("collaboration.send_patch")).toEqual({
++    expect(toolNameMap.get(sendPatchAlias)).toEqual({
+       name: "send_patch", namespace: "collaboration", type: "custom",
+     });
+   });
+@@ -198,12 +200,14 @@ describe("Muse custom tool restore (non-streaming)", () => {
+ 
+   it("splits Meta's flattened namespace calls back into name + namespace", async () => {
+     const { toolNameMap, customToolNames } = derive();
++    const spawnAlias = nsAlias(toolNameMap, "collaboration", "spawn_agent");
++    const sendPatchAlias = nsAlias(toolNameMap, "collaboration", "send_patch");
+     const result = await handleNonStreamingResponse({
+       providerResponse: new Response(JSON.stringify({
+         id: "resp_2", object: "response", status: "completed",
+         output: [
+-          { type: "function_call", id: "fc_2", call_id: "call_2", name: "collaboration.spawn_agent", arguments: '{"message":"hi"}' },
+-          { type: "function_call", id: "fc_3", call_id: "call_3", name: "collaboration.send_patch", arguments: PATCH_ARGS },
++      { type: "function_call", id: "fc_2", call_id: "call_2", name: spawnAlias, arguments: '{"message":"hi"}' },
++      { type: "function_call", id: "fc_3", call_id: "call_3", name: sendPatchAlias, arguments: PATCH_ARGS },
+           // Meta also sometimes answers with the bare child name.
+           { type: "function_call", id: "fc_4", call_id: "call_4", name: "spawn_agent", arguments: '{"message":"again"}' },
+         ],
+@@ -247,10 +251,10 @@ const parseEvents = wire => wire.split(/\r?\n\r?\n/)
+     return data.length ? [JSON.parse(data.join("\n"))] : [];
+   });
+ 
+-function customStreamEvents() {
++function customStreamEvents(toolNameMap) {
+   const item = providerItem("apply_patch_muse");
+   const fnItem = { type: "function_call", id: "fc_2", call_id: "call_2", name: "read_file_muse", arguments: '{"Path":"x"}' };
+-  const nsItem = { type: "function_call", id: "fc_3", call_id: "call_3", name: "collaboration.spawn_agent", arguments: '{"message":"hi"}' };
++  const nsItem = { type: "function_call", id: "fc_3", call_id: "call_3", name: nsAlias(toolNameMap, "collaboration", "spawn_agent"), arguments: '{"message":"hi"}' };
+   return [
+     { type: "response.created", sequence_number: 0, response: { id: "resp_s", object: "response", status: "in_progress", output: [] } },
+     { type: "response.output_item.added", sequence_number: 1, output_index: 0, item: { ...item, arguments: "" } },
+@@ -279,7 +283,7 @@ function customStreamEvents() {
+ 
+ async function runStream(fragmented) {
+   const { toolNameMap, customToolNames } = derive();
+-  const bytes = new TextEncoder().encode(customStreamEvents().map(frame).join(""));
++  const bytes = new TextEncoder().encode(customStreamEvents(toolNameMap).map(frame).join(""));
+   const chunks = fragmented ? [...bytes].map(byte => Uint8Array.of(byte)) : [bytes];
+   const providerResponse = new Response(new ReadableStream({
+     start(controller) {
+@@ -335,7 +339,7 @@ describe("Muse custom tool restore (streaming passthrough)", () => {
+     expect(completed.response.output[2]).toMatchObject({
+       type: "function_call", name: "spawn_agent", namespace: "collaboration", arguments: '{"message":"hi"}',
+     });
+-    expect(raw).not.toContain("collaboration.spawn_agent");
++    expect(raw).not.toContain(nsAlias(derive().toolNameMap, "collaboration", "spawn_agent"));
+ 
+     expect(raw).toContain("event: response.custom_tool_call_input.delta");
+     expect(raw).toContain("event: response.custom_tool_call_input.done");
+@@ -393,9 +397,9 @@ describe("Muse call identity with both top-level and namespaced tools", () => {
+     );
+     const calls = [
+       ["inspect", '{"path":"fixture"}'],
+-      ["collaboration.inspect", PATCH_ARGS],
++      [nsAlias(translated._toolNameMap, "collaboration", "inspect"), PATCH_ARGS],
+       ["send", PATCH_ARGS],
+-      ["collaboration.send", '{"message":"hi"}'],
++      [nsAlias(translated._toolNameMap, "collaboration", "send"), '{"message":"hi"}'],
+       ["write", '{"file":"fixture"}'],
+       ["format", PATCH_ARGS],
+     ].map(([name, args], i) => ({ ...providerItem(name, args), id: `fc_${i}`, call_id: `call_${i}` }));
+diff --git a/tests/unit/responses-universal-namespaces.test.js b/tests/unit/responses-universal-namespaces.test.js
+new file mode 100644
+index 00000000..148196fc
+--- /dev/null
++++ b/tests/unit/responses-universal-namespaces.test.js
+@@ -0,0 +1,65 @@
++import { describe, expect, it } from "vitest";
++import { FORMATS } from "../../open-sse/translator/formats.js";
++import { RESPONSES_ITEM, RESPONSES_TOOL } from "../../open-sse/translator/schema/index.js";
++import { flattenResponsesNamespaces, shouldPreserveNativeResponsesNamespaces } from "../../open-sse/translator/concerns/responsesNamespaces.js";
++import { restoreToolNames } from "../../open-sse/utils/opencodeFingerprint.js";
++
++const ns = { type: RESPONSES_TOOL.NAMESPACE, name: "multi_agent_v1", tools: [
++  { type: RESPONSES_TOOL.FUNCTION, name: "wait_agent", parameters: { type: "object", properties: { targets: { type: "array" } } } },
++  { type: RESPONSES_TOOL.CUSTOM, name: "wait_agent", format: { type: "text" } },
++] };
++const base = () => ({ model: "m", tools: [{ type: RESPONSES_TOOL.FUNCTION, name: "wait_agent" }, ns], input: [
++  { type: RESPONSES_ITEM.MESSAGE, role: "user", content: [{ type: "input_text", text: "wait" }] },
++  { type: RESPONSES_ITEM.FUNCTION_CALL, name: "wait_agent", namespace: "multi_agent_v1", call_id: "c1", arguments: '{"targets":["a"]}' },
++  { type: RESPONSES_ITEM.FUNCTION_CALL_OUTPUT, namespace: "multi_agent_v1", call_id: "c1", output: "ok" },
++], tool_choice: { type: RESPONSES_TOOL.ALLOWED_TOOLS, tools: [{ type: RESPONSES_TOOL.NAMESPACE, name: "multi_agent_v1" }] }});
++
++it("preserves namespace declarations for native OpenAI Responses providers", () => {
++  for (const provider of [null, "openai", "codex"]) expect(shouldPreserveNativeResponsesNamespaces(provider, FORMATS.OPENAI_RESPONSES, {})).toBe(true);
++  expect(shouldPreserveNativeResponsesNamespaces("openai-compatible-openrouter", FORMATS.OPENAI_RESPONSES, { baseUrl: "https://api.openai.com/v1" })).toBe(true);
++  expect(shouldPreserveNativeResponsesNamespaces("openai-compatible-other", FORMATS.OPENAI_RESPONSES, { baseUrl: "https://example.com/v1" })).toBe(false);
++});
++
++it("flattens namespaces without mutating the request and rewrites history and choices", () => {
++  const body = base(); const before = structuredClone(body);
++  const { body: out, toolNameMap } = flattenResponsesNamespaces(body);
++  expect(body).toEqual(before);
++  expect(out).not.toBe(body);
++  expect(out.tools.every(tool => tool.type !== RESPONSES_TOOL.NAMESPACE)).toBe(true);
++  expect(out.input[1]).not.toHaveProperty("namespace");
++  expect(out.input[1].name).toMatch(/^ns_/);
++  expect(out.input[2]).not.toHaveProperty("namespace");
++  expect(out.tool_choice.tools.length).toBe(2);
++  expect([...toolNameMap.values()]).toEqual(expect.arrayContaining([
++    { name: "wait_agent", namespace: "multi_agent_v1", type: RESPONSES_TOOL.FUNCTION },
++    { name: "wait_agent", namespace: "multi_agent_v1", type: RESPONSES_TOOL.CUSTOM, format: { type: "text" } },
++  ]));
++  const alias = out.input[1].name;
++  expect(restoreToolNames({ type: "response.function_call_arguments.done", name: alias, arguments: '{"targets":["a"]}' }, toolNameMap)).toMatchObject({ name: "wait_agent", namespace: "multi_agent_v1" });
++});
++
++it("rewrites declarations in additional_tools before namespaced history and preserves outputs without call_id", () => {
++  const body = {
++    input: [
++      { type: RESPONSES_ITEM.FUNCTION_CALL, name: "late", namespace: "workers", call_id: "c2", arguments: "{}" },
++      { type: RESPONSES_ITEM.FUNCTION_CALL_OUTPUT, name: "late", namespace: "workers", output: "ok" },
++      { type: RESPONSES_ITEM.ADDITIONAL_TOOLS, tools: [
++        { type: RESPONSES_TOOL.NAMESPACE, name: "workers", tools: [{ type: RESPONSES_TOOL.FUNCTION, name: "late" }] },
++      ] },
++    ],
++    tool_choice: { type: RESPONSES_TOOL.NAMESPACE, name: "workers" },
++  };
++  const { body: out } = flattenResponsesNamespaces(body);
++  expect(out.input[0].name).toMatch(/^ns_/);
++  expect(out.input[0]).not.toHaveProperty("namespace");
++  expect(out.input[1]).toEqual(body.input[1]);
++  expect(out.input[2].tools[0].name).toBe(out.input[0].name);
++  expect(out.tool_choice).toEqual({ type: RESPONSES_TOOL.ALLOWED_TOOLS, mode: "required", tools: [{ type: RESPONSES_TOOL.FUNCTION, name: out.input[0].name }] });
++});
++
++it("returns the original object for a namespace-free request", () => {
++  const body = { model: "m", tools: [{ type: RESPONSES_TOOL.FUNCTION, name: "read" }] };
++  const result = flattenResponsesNamespaces(body);
++  expect(result.body).toBe(body);
++  expect(result.toolNameMap.size).toBe(0);
++});

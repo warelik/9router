@@ -1,7 +1,7 @@
-From 57ce64efbfbfd6d393e58beb8da5471eda6217d1 Mon Sep 17 00:00:00 2001
+From 638ffb1981aa43549e9dd6020ba87cdf4e58026f Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 05/10] Preserve native Gemini, Antigravity, and AIStudio
+Subject: [PATCH 05/20] Preserve native Gemini, Antigravity, and AIStudio
  routes
 
 Regroup existing application changes without changing the final tree.
@@ -17,7 +17,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
 ---
  next.config.mjs                               |    8 +
  open-sse/config/defaultThinkingSignature.js   |    7 +
- open-sse/executors/antigravity.js             |  127 ++-
+ open-sse/executors/antigravity.js             |  136 ++-
  open-sse/executors/base.js                    |    4 +
  open-sse/executors/default.js                 |   33 +-
  open-sse/executors/zed.js                     |   38 +-
@@ -30,7 +30,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  open-sse/services/provider.js                 |   10 +
  open-sse/services/thoughtSignatureStore.js    |  119 ++
  .../translator/concerns/thinkingUnified.js    |   45 +-
- open-sse/translator/formats/gemini.js         |  267 +++--
+ open-sse/translator/formats/gemini.js         |  145 ++-
  open-sse/translator/index.js                  |   69 +-
  .../translator/request/openai-to-gemini.js    |  369 +++---
  .../translator/request/openai-to-vertex.js    |    4 +-
@@ -81,7 +81,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  .../unit/native-public-gemini-rewrite.test.js |  133 +++
  .../unit/translated-chat-stream-done.test.js  |   57 +
  tests/unit/zed-completions-wire.test.js       |  227 ++++
- 66 files changed, 9314 insertions(+), 515 deletions(-)
+ 66 files changed, 9244 insertions(+), 472 deletions(-)
  create mode 100644 open-sse/providers/registry/aistudio.js
  create mode 100644 open-sse/services/aistudioModels.js
  create mode 100644 open-sse/utils/antigravityNative.js
@@ -143,25 +143,26 @@ index 50975a43..0460b522 100644
 +
 +export const SERVER_PARTS_PREFIX = "serverparts:";
 diff --git a/open-sse/executors/antigravity.js b/open-sse/executors/antigravity.js
-index 6cec9aa4..7e2c20c4 100644
+index d6e04682..450aaeb7 100644
 --- a/open-sse/executors/antigravity.js
 +++ b/open-sse/executors/antigravity.js
-@@ -4,12 +4,14 @@ import { PROVIDERS } from "../config/providers.js";
+@@ -4,6 +4,7 @@ import { PROVIDERS } from "../config/providers.js";
  import { OAUTH_ENDPOINTS, ANTIGRAVITY_HEADERS, AG_DEFAULT_TOOLS, AG_TOOL_SUFFIX, ANTIGRAVITY_PROMPT_REWRITES, ANTIGRAVITY_DEFAULT_SYSTEM } from "../config/appConstants.js";
  import { GEMINI_ROLE } from "../translator/schema/roles.js";
- import { HTTP_STATUS } from "../config/runtimeConfig.js";
+ import { HTTP_STATUS, STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../config/runtimeConfig.js";
 +import { GEMINI_FUNCTION_CALLING_MODE_NONE, GEMINI_FUNCTION_CALLING_MODE_VALIDATED } from "../translator/schema/index.js";
  import { resolveSessionId, toNumericSessionId } from "../utils/sessionManager.js";
  import { proxyAwareFetch } from "../utils/proxyFetch.js";
  import { cleanJSONSchemaForAntigravity, normalizeGeminiContents } from "../translator/formats/gemini.js";
- import { DEFAULT_THINKING_AG_SIGNATURE } from "../config/defaultThinkingSignature.js";
- import { getGeminiThoughtSignatureSync } from "../services/thoughtSignatureStore.js";
- import { GEMINI_LONG_DECODE_MAX_OUTPUT, supportsGeminiLongDecode, wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
+@@ -20,6 +21,7 @@ import {
+   isAntigravityRefusalReplay,
+   rememberAntigravity429Refusal,
+ } from "../services/antigravity429Guard.js";
 +import { unwrapAntigravityResponse, validateAntigravityFieldMask } from "../utils/antigravityNative.js";
  
  // Sanitize function name: Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}
  function sanitizeFunctionName(name) {
-@@ -107,6 +109,60 @@ const stripBlacklisted = obj => {
+@@ -147,6 +149,63 @@ const stripBlacklisted = obj => {
    for (const key of ANTIGRAVITY_REQUEST_BLACKLIST) delete obj[key];
  };
  
@@ -171,6 +172,9 @@ index 6cec9aa4..7e2c20c4 100644
 +    if (typeof part.text !== "string") continue;
 +    for (const { from, to } of ANTIGRAVITY_PROMPT_REWRITES) part.text = part.text.replaceAll(from, to);
 +  }
++  request.systemInstruction.parts = request.systemInstruction.parts
++    .filter(part => part && Object.keys(part).length > 0 && (typeof part.text !== "string" || part.text.trim()));
++  if (request.systemInstruction.parts.length === 0) delete request.systemInstruction;
 +}
 +
 +function nativeGeminiRequestsJsonOutput(body) {
@@ -222,9 +226,9 @@ index 6cec9aa4..7e2c20c4 100644
  // Image generation model name patterns
  const IMAGE_MODEL_PATTERNS = [
    /image/i,
-@@ -255,6 +311,30 @@ export class AntigravityExecutor extends BaseExecutor {
-   transformRequest(model, body, stream, credentials) {
-     const projectId = credentials?.projectId || this.generateProjectId();
+@@ -497,6 +556,30 @@ export class AntigravityExecutor extends BaseExecutor {
+     const bodyProjectId = typeof body?.project === "string" ? body.project.trim() : "";
+     const projectId = credentialsProjectId || bodyProjectId;
  
 +    if (credentials?.nativeGeminiPassthrough) {
 +      const request = structuredClone(body);
@@ -245,7 +249,7 @@ index 6cec9aa4..7e2c20c4 100644
 +      // must omit requestType, and the client payload must not replace it.
 +      return {
 +        project: projectId, model, userAgent: "antigravity",
-+        requestId: buildIdeRequestId({ body: {}, request, credentials, model, requestType: "agent" }),
++        requestId: buildIdeIdentity({ body: {}, request, credentials, model, requestType: "agent" }).requestId,
 +        request,
 +      };
 +    }
@@ -253,7 +257,7 @@ index 6cec9aa4..7e2c20c4 100644
      // OpenAI clients may include stream_options even for non-streaming calls.
      // Google generateContent rejects that combination before processing the request.
      if (stream !== true) delete body.stream_options;
-@@ -315,6 +395,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -559,6 +642,7 @@ export class AntigravityExecutor extends BaseExecutor {
  
      // ─── Standard (non-image) request ───
      // Fix contents for Claude models via Antigravity
@@ -261,16 +265,16 @@ index 6cec9aa4..7e2c20c4 100644
      const rawContents = (body.request?.contents || []).map(c => {
        let role = c.role;
        // functionResponse must be role "user" for Claude models
-@@ -354,7 +435,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -598,7 +682,7 @@ export class AntigravityExecutor extends BaseExecutor {
          parts: modifiedParts || parts || [],
        };
      });
 -    const contents = normalizeGeminiContents(rawContents, model);
 +    const contents = normalizeGeminiContents(rawContents, model, { synthesizeTerminalToolResponse: !geminiBacked });
- 
-     // Sanitize tool schemas and function names before sending to Antigravity.
-     let tools = body.request?.tools;
-@@ -368,13 +449,19 @@ export class AntigravityExecutor extends BaseExecutor {
+     // Claude on Vertex enforces Anthropic's tool protocol: a tool_result must follow its
+     // tool_use immediately, so tool-result turns lead with the responses.
+     const finalContents = /claude/i.test(body.model || model)
+@@ -617,13 +701,19 @@ export class AntigravityExecutor extends BaseExecutor {
            const name = sanitizeFunctionName(fn.name);
            if (seenToolNames.has(name)) continue;
            seenToolNames.add(name);
@@ -297,7 +301,7 @@ index 6cec9aa4..7e2c20c4 100644
          }
        }
        tools = allDeclarations.length > 0 ? [{ functionDeclarations: allDeclarations }] : [];
-@@ -386,14 +473,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -635,20 +725,7 @@ export class AntigravityExecutor extends BaseExecutor {
      
      // Rewrite competing-client branding in system prompts (e.g. Zed's Claude prompt,
      // OpenCode naming) so Antigravity doesn't flag the request with a 429 Quota Exhausted.
@@ -308,12 +312,18 @@ index 6cec9aa4..7e2c20c4 100644
 -          part.text = part.text.replaceAll(from, to);
 -        }
 -      }
+-      // A rewrite can leave a part empty; Antigravity rejects empty system parts.
+-      requestWithoutTools.systemInstruction.parts = requestWithoutTools.systemInstruction.parts
+-        .filter(part => part && Object.keys(part).length > 0 && (typeof part.text !== "string" || part.text.trim()));
+-      if (requestWithoutTools.systemInstruction.parts.length === 0) {
+-        delete requestWithoutTools.systemInstruction;
+-      }
 -    }
 +    rewriteSystemPrompt(requestWithoutTools);
  
      // The real client always opens the system prompt with the Antigravity identity.
      const systemParts = requestWithoutTools.systemInstruction?.parts;
-@@ -423,7 +503,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -679,7 +756,7 @@ export class AntigravityExecutor extends BaseExecutor {
        ...(tools && { tools }),
        sessionId,
        safetySettings: undefined,
@@ -322,7 +332,7 @@ index 6cec9aa4..7e2c20c4 100644
      };
  
      // Strip blacklisted thinking fields from top-level body (set by thinkingUnified.js at root, not body.request)
-@@ -449,6 +529,19 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -718,6 +795,19 @@ export class AntigravityExecutor extends BaseExecutor {
      };
    }
  
@@ -343,40 +353,41 @@ index 6cec9aa4..7e2c20c4 100644
      if (!credentials.refreshToken) return null;
  
 diff --git a/open-sse/executors/base.js b/open-sse/executors/base.js
-index 239c97ad..109e0eb0 100644
+index 638321be..cdc60931 100644
 --- a/open-sse/executors/base.js
 +++ b/open-sse/executors/base.js
-@@ -177,6 +177,10 @@ export class BaseExecutor {
-         return { response, url, headers, transformedBody };
-       } catch (error) {
+@@ -194,6 +194,10 @@ export class BaseExecutor {
          clearTimeout(connectTimer);
+         const isConnectTimeout = connectCtrl.signal.aborted && mergedSignal.reason === connectCtrl.signal.reason;
+         if (isConnectTimeout) error = connectCtrl.signal.reason;
 +        if (signal?.aborted) {
 +          if (error?.name === "AbortError") throw error;
 +          throw new DOMException("Request aborted", "AbortError");
 +        }
          lastError = error;
-         const isConnectTimeout = connectCtrl.signal.aborted && error.name === "AbortError";
          dbg("FETCH", `${this.provider.toUpperCase()} ✖ ${error.name}: ${error.message}${isConnectTimeout ? " (connect timeout)" : ""}`);
+         // Connect timeout is internal — convert to retryable network error, don't propagate AbortError
 diff --git a/open-sse/executors/default.js b/open-sse/executors/default.js
-index 0eba1f40..b8d68843 100644
+index a141765d..8f324119 100644
 --- a/open-sse/executors/default.js
 +++ b/open-sse/executors/default.js
-@@ -4,12 +4,14 @@ import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
- import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE, selectAnthropicBeta, mergeAnthropicBeta } from "../providers/shared.js";
+@@ -4,6 +4,7 @@ import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
+ import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE, mergeAnthropicBeta } from "../providers/shared.js";
  import { resolveOpenAICompatibleApiType } from "../services/provider.js";
  import { OAUTH_ENDPOINTS, buildKimiHeaders, NOUS_ATTRIBUTION } from "../config/appConstants.js";
 +import { NATIVE_GEMINI_PRIVATE_HEADERS, NATIVE_GEMINI_API_VERSIONS } from "../config/runtimeConfig.js";
  import { buildClineHeaders } from "../shared/clineAuth.js";
  import { buildKiroIdentityHeaders } from "../shared/kiroIdentity.js";
  import { proxyAwareFetch } from "../utils/proxyFetch.js";
- import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
+@@ -11,6 +12,7 @@ import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
  import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
+ import { extractClaudeSessionIdFromUserId, finalizeClaudeRequest, applyClaudeRequestHeaders, isOfficialAnthropicBase, needsClaudeIdentity, ensureClaudeAccountIdentity } from "../utils/claudeCloaking.js";
  import { FORMATS } from "../translator/formats.js";
 +import { adaptAIStudioStructuredOutput } from "../translator/formats/gemini.js";
- import { extractClaudeSessionIdFromUserId } from "../utils/claudeCloaking.js";
  import { wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
  
-@@ -132,6 +134,9 @@ export class DefaultExecutor extends BaseExecutor {
+ // Auth header descriptors — derived from registry transport.auth, fallback to hardcoded defaults.
+@@ -135,6 +137,9 @@ export class DefaultExecutor extends BaseExecutor {
  
    transformRequest(model, body, stream, credentials) {
      let transformed = this.applyJsonSchemaFallback(this.applyNousAttribution(model, body, stream, credentials));
@@ -386,7 +397,7 @@ index 0eba1f40..b8d68843 100644
  
      if (transformed && typeof transformed === "object") {
        // OpenAI-compatible upstreams (NVIDIA NIM, DeepSeek) reject `stream_options` on
-@@ -215,7 +220,23 @@ export class DefaultExecutor extends BaseExecutor {
+@@ -221,7 +226,23 @@ export class DefaultExecutor extends BaseExecutor {
      }
      // gemini-format: build :streamGenerateContent / :generateContent path
      if (this.config.format === "gemini") {
@@ -411,7 +422,7 @@ index 0eba1f40..b8d68843 100644
      }
      // urlSuffix (e.g. ?beta=true) declared per-provider in registry
      if (this.config.urlSuffix) {
-@@ -248,6 +269,16 @@ export class DefaultExecutor extends BaseExecutor {
+@@ -254,6 +275,16 @@ export class DefaultExecutor extends BaseExecutor {
      // Hooks run BEFORE auth so dynamic overlays can't clobber the token.
      for (const hook of desc.hooks || []) HEADER_HOOKS[hook]?.(headers, credentials);
      applyAuth(headers, desc, credentials);
@@ -529,19 +540,20 @@ index b88d2762..bfe3a2cc 100644
        response: wrapped,
        url: `${this.config?.llmBaseUrl || "https://cloud.zed.dev"}/completions`,
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index d1481e01..ab2dc75e 100644
+index 5e4f3d58..428995de 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
-@@ -1,6 +1,6 @@
+@@ -1,7 +1,7 @@
 -import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 +import { detectFormat, getTargetFormat, resolveTransport, supportsNativeGemini } from "../services/provider.js";
  import { translateRequest } from "../translator/index.js";
+ import { AntigravityInlineDataError } from "../translator/errors.js";
 -import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 +import { applyThinking, applyNativeGeminiThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
  import { FORMATS } from "../translator/formats.js";
  import { toPortableResponsesInput } from "../translator/formats/responsesApi.js";
  import { hasUndeliverableAgentMessage, preparePortableCollaboration } from "../translator/concerns/portableCollaboration.js";
-@@ -12,7 +12,7 @@ import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModel
+@@ -13,7 +13,7 @@ import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModel
  import { PROVIDERS } from "../config/providers.js";
  import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
  import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
@@ -550,7 +562,7 @@ index d1481e01..ab2dc75e 100644
  import { handleBypassRequest } from "../utils/bypassHandler.js";
  import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
  import { getExecutor } from "../executors/index.js";
-@@ -64,8 +64,10 @@ export function stripContinuityFields(body) {
+@@ -65,8 +65,10 @@ export function stripContinuityFields(body) {
    return body;
  }
  
@@ -562,7 +574,7 @@ index d1481e01..ab2dc75e 100644
    const requestStartTime = Date.now();
    // Stable per-session color so all lines of one CLI conversation share a tag
    const sessionSeed = (() => {
-@@ -111,7 +113,25 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -112,7 +114,25 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    // whose wire format has no supported transport (for example MiniMax-M3:
    // OpenAI clients should stay on /chat/completions; other clients can fall
    // back to its declared Claude target).
@@ -589,7 +601,7 @@ index d1481e01..ab2dc75e 100644
    // When the model guard rejects the source-matched transport, translation
    // must dispatch to the transport matching its target wire format.
    const effectiveTransport = useTransport || resolveTransport(provider, targetFormat);
-@@ -120,11 +140,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -121,11 +141,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
  
    // Inject provider-level thinking config override (only if client hasn't set)
    // on/off → extended type (body.thinking), none/low/medium/high → effort type (body.reasoning_effort)
@@ -603,7 +615,7 @@ index d1481e01..ab2dc75e 100644
      } else if (mode === "off" && !body.thinking) {
        body = { ...body, thinking: { type: "disabled" } };
      } else if (!body.reasoning_effort) {
-@@ -147,7 +167,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -148,7 +168,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    const preTranslateRtkLine = formatRtkLog(preTranslateRtk);
    if (preTranslateRtkLine) console.log(preTranslateRtkLine);
  
@@ -612,7 +624,7 @@ index d1481e01..ab2dc75e 100644
    const providerRequiresStreaming = PROVIDERS[provider]?.forceStream === true;
    let stream = providerRequiresStreaming ? true : (body.stream !== false);
  
-@@ -188,10 +208,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -189,10 +209,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    // Native passthrough: CLI tool and provider are the same ecosystem
    // Skip all translation/normalization — only model and Bearer are swapped
    const clientTool = detectClientTool(clientRawRequest?.headers || {}, body);
@@ -635,7 +647,7 @@ index d1481e01..ab2dc75e 100644
  
    // Auto-strip media blocks the model can't read (vision/audio/pdf) before translation.
    if (!passthrough) {
-@@ -212,6 +243,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -213,6 +244,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    if (passthrough) {
      log?.debug?.("PASSTHROUGH", `${clientTool} → ${provider} | native lossless`);
      translatedBody = { ...body, model: stripThinkingSuffix(upstreamModel) };
@@ -648,16 +660,16 @@ index d1481e01..ab2dc75e 100644
      if (provider === "codex") {
        const suffixThinking = {};
        applyThinking(sourceFormat, upstreamModel, suffixThinking, provider);
-@@ -227,7 +264,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
-     // Normalize newer Cowork/CC beta shapes (adaptive thinking, mid-conversation system) the API rejects
-     if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model);
+@@ -229,7 +266,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+     if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model, provider);
    } else {
--    translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool);
-+    translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, serverPartsTenant);
-     if (!translatedBody) {
-       trackPendingRequest(model, provider, connectionId, false, true);
-       return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Failed to translate request for ${sourceFormat} → ${targetFormat}`);
-@@ -375,6 +412,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+     try {
+-      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool);
++      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, serverPartsTenant);
+     } catch (error) {
+       if (error instanceof AntigravityInlineDataError) return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message);
+       throw error;
+@@ -381,6 +418,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
  
    const streamController = createStreamController({
@@ -665,7 +677,7 @@ index d1481e01..ab2dc75e 100644
      onDisconnect: (reason) => {
        trackPendingRequest(model, provider, connectionId, false);
        if (onDisconnect) onDisconnect(reason);
-@@ -387,6 +425,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -393,6 +431,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
      connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
      connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
      connectionNoProxy: credentials?.providerSpecificData?.connectionNoProxy || "",
@@ -673,7 +685,7 @@ index d1481e01..ab2dc75e 100644
      vercelRelayUrl: credentials?.providerSpecificData?.vercelRelayUrl || "",
      // Strict pools must never silently fall back to a direct connection —
      // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
-@@ -427,7 +466,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -433,7 +472,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    let providerResponseFormat = targetFormat;
    try {
      const result = await executor.execute({
@@ -682,7 +694,7 @@ index d1481e01..ab2dc75e 100644
        body: translatedBody,
        stream,
        credentials,
-@@ -496,7 +535,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -502,7 +541,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
          }
          try {
            const retryResult = await executor.execute({
@@ -691,7 +703,7 @@ index d1481e01..ab2dc75e 100644
              body: translatedBody,
              stream,
              credentials,
-@@ -523,6 +562,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -529,6 +568,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
  
    // Provider returned error
    if (!providerResponse.ok) {
@@ -709,7 +721,7 @@ index d1481e01..ab2dc75e 100644
      trackPendingRequest(model, provider, connectionId, false, true);
      const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
      appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
-@@ -543,10 +593,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -549,10 +599,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
        log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
      }
      reqLogger.logError(new Error(message), finalBody || translatedBody);
@@ -723,7 +735,7 @@ index d1481e01..ab2dc75e 100644
    const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
    const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
  
-@@ -561,7 +612,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -567,7 +618,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
  
    // True non-streaming response
    if (!stream) {
@@ -984,7 +996,7 @@ index 20c2dc9a..c3dbc3b0 100644
        if (choice?.message?.reasoning_content && choice.message.content) {
          delete choice.message.reasoning_content;
 diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
-index be713957..094ae16f 100644
+index ad79f48a..d827b12b 100644
 --- a/open-sse/handlers/chatCore/streamingHandler.js
 +++ b/open-sse/handlers/chatCore/streamingHandler.js
 @@ -3,7 +3,7 @@ import { needsTranslation } from "../../translator/index.js";
@@ -1040,7 +1052,7 @@ index be713957..094ae16f 100644
    // When upstream returns HTML/text instead of SSE (e.g. Cloudflare 5xx error
    // page), piping it through the SSE transform stream causes Next.js
    // "failed to pipe response" and crashes the chat router. Read the body,
-@@ -71,33 +67,44 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+@@ -77,33 +73,44 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
      const sanitizedTitle = (titleMatch?.[1] || '').replace(/<[^>]*>/g, '').replace(/[\r\n]+/g, ' ').trim().slice(0, 160);
      const shortMsg = sanitizedTitle
        || (bodyText.length < 200 ? bodyText.replace(/<[^>]*>/g, '').trim().slice(0, 160) : `Upstream returned non-SSE response (${upstreamContentType})`);
@@ -1101,7 +1113,7 @@ index be713957..094ae16f 100644
      provider, model, connectionId,
      latency: { ttft: 0, total: Date.now() - requestStartTime },
      tokens: { prompt_tokens: 0, completion_tokens: 0 },
-@@ -106,24 +113,64 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+@@ -112,24 +119,64 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
      providerResponse: "[Streaming - raw response not captured]",
      response: { content: "[Streaming in progress...]", thinking: null, type: "streaming" },
      pxpipe,
@@ -1170,7 +1182,7 @@ index be713957..094ae16f 100644
      const latency = {
        ttft: ttftAt ? ttftAt - requestStartTime : Date.now() - requestStartTime,
        total: Date.now() - requestStartTime
-@@ -131,7 +178,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+@@ -137,7 +184,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
      const safeContent = contentObj?.content || "[Empty streaming response]";
      const safeThinking = contentObj?.thinking || null;
  
@@ -1179,7 +1191,7 @@ index be713957..094ae16f 100644
        provider, model, connectionId,
        latency,
        tokens: usage || { prompt_tokens: 0, completion_tokens: 0 },
-@@ -140,14 +187,15 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+@@ -146,14 +193,15 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
        providerResponse: safeContent,
        response: { content: safeContent, thinking: safeThinking, type: "streaming" },
        pxpipe,
@@ -1531,7 +1543,7 @@ index c31fab4d..fd0d00b3 100644
 +  return { ...body, [generationKey]: { ...generation, [thinkingKey]: thinking } };
 +}
 diff --git a/open-sse/translator/formats/gemini.js b/open-sse/translator/formats/gemini.js
-index 74dd5a33..4eed372c 100644
+index 3e8a7066..be5bb907 100644
 --- a/open-sse/translator/formats/gemini.js
 +++ b/open-sse/translator/formats/gemini.js
 @@ -1,8 +1,10 @@
@@ -1546,7 +1558,7 @@ index 74dd5a33..4eed372c 100644
  
  // Unsupported JSON Schema constraints that should be removed for Antigravity
  export const UNSUPPORTED_SCHEMA_CONSTRAINTS = [
-@@ -63,6 +65,36 @@ function remoteImageMimeType(url) {
+@@ -63,6 +65,28 @@ function remoteImageMimeType(url) {
    return DEFAULT_IMAGE_MIME;
  }
  
@@ -1556,34 +1568,26 @@ index 74dd5a33..4eed372c 100644
 +  const mime = FILE_EXTENSION_MIME[ext];
 +  return typeof mime === "string" ? mime : undefined;
 +}
-+
 +function dataUrlToInlinePart(url) {
 +  const commaIndex = url.indexOf(",");
 +  if (commaIndex === -1) return null;
 +  const mimeType = url.substring(5, commaIndex).split(";")[0];
 +  return { inlineData: { mime_type: mimeType, data: url.substring(commaIndex + 1) } };
 +}
-+
 +function appendFilePart(parts, file) {
 +  if (!file || typeof file !== "object") return;
 +  const mime = fileMimeType(file.filename, file.mime_type || file.mimeType);
 +  const data = file.file_data;
-+  if (typeof data === "string" && data.startsWith("data:")) {
-+    const part = dataUrlToInlinePart(data);
-+    if (part) parts.push(part);
-+  } else if (typeof data === "string" && /^https?:\/\//.test(data)) {
-+    parts.push({ fileData: { fileUri: data, ...(mime ? { mimeType: mime } : {}) } });
-+  } else if (typeof data === "string" && data) {
-+    parts.push({ inlineData: { mime_type: mime || GEMINI_DEFAULT_FILE_MIME_TYPE, data } });
-+  } else if (typeof file.file_url === "string" && /^https?:\/\//.test(file.file_url)) {
-+    parts.push({ fileData: { fileUri: file.file_url, ...(mime ? { mimeType: mime } : {}) } });
-+  }
++  if (typeof data === "string" && data.startsWith("data:")) { const part = dataUrlToInlinePart(data); if (part) parts.push(part); }
++  else if (typeof data === "string" && /^https?:\/\//.test(data)) parts.push({ fileData: { fileUri: data, ...(mime ? { mimeType: mime } : {}) } });
++  else if (typeof data === "string" && data) parts.push({ inlineData: { mime_type: mime || GEMINI_DEFAULT_FILE_MIME_TYPE, data } });
++  else if (typeof file.file_url === "string" && /^https?:\/\//.test(file.file_url)) parts.push({ fileData: { fileUri: file.file_url, ...(mime ? { mimeType: mime } : {}) } });
 +}
 +
  // Convert OpenAI content to Gemini parts
  export function convertOpenAIContentToParts(content) {
    const parts = [];
-@@ -106,14 +138,10 @@ export function convertOpenAIContentToParts(content) {
+@@ -106,14 +130,10 @@ export function convertOpenAIContentToParts(content) {
              inlineData: { mime_type: mimeType, data: data }
            });
          }
@@ -1602,10 +1606,71 @@ index 74dd5a33..4eed372c 100644
        }
      }
    }
-@@ -154,50 +182,57 @@ export function generateProjectId() {
+@@ -154,7 +174,7 @@ export function generateProjectId() {
    return `${adj}-${noun}-${crypto.randomUUID().slice(0, 5)}`;
  }
  
+-const GEMINI_SCHEMA_TYPES = new Set(["string", "number", "integer", "boolean", "object", "array"]);
++const GEMINI_SCHEMA_TYPES = new Set(["string", "number", "integer", "boolean", "object", "array", "null"]);
+ const GEMINI_SCHEMA_FIELDS = new Set([
+   "type", "description", "enum", "items", "properties", "required",
+   "nullable", "minimum", "maximum", "pattern", "propertyOrdering",
+@@ -305,31 +325,32 @@ function finalizeGeminiSchema(schema) {
+   const enumValues = Array.isArray(schema.enum) ? schema.enum : schema.const !== undefined ? [schema.const] : null;
+   const type = typeof schema.type === "string" ? schema.type.toLowerCase() : "";
+   const empty = Object.keys(schema).every((key) => !GEMINI_SCHEMA_FIELDS.has(key));
+-  schema.type = GEMINI_SCHEMA_TYPES.has(type) ? type
++  const resolvedType = GEMINI_SCHEMA_TYPES.has(type) ? type
+     : isSchemaObject(schema.properties) ? "object"
+     : isSchemaObject(schema.items) ? "array"
+     : enumValues ? "string"
+     : empty ? "object" : "string";
++  if (!GEMINI_SCHEMA_TYPES.has(type)) schema.type = resolvedType;
+ 
+   for (const key of Object.keys(schema)) {
+     if (!GEMINI_SCHEMA_FIELDS.has(key)) delete schema[key];
+   }
+   if (typeof schema.description !== "string") delete schema.description;
+   if (typeof schema.nullable !== "boolean") delete schema.nullable;
+-  if (schema.type === "string" && enumValues?.length) schema.enum = enumValues.map(String);
++  if (resolvedType === "string" && enumValues?.length) schema.enum = enumValues.map(String);
+   else delete schema.enum;
+-  if (schema.type !== "string" || typeof schema.pattern !== "string") delete schema.pattern;
+-  if (!["number", "integer"].includes(schema.type) || !Number.isFinite(schema.minimum)) delete schema.minimum;
+-  if (!["number", "integer"].includes(schema.type) || !Number.isFinite(schema.maximum)) delete schema.maximum;
++  if (resolvedType !== "string" || typeof schema.pattern !== "string") delete schema.pattern;
++  if (!["number", "integer"].includes(resolvedType) || !Number.isFinite(schema.minimum)) delete schema.minimum;
++  if (!["number", "integer"].includes(resolvedType) || !Number.isFinite(schema.maximum)) delete schema.maximum;
+ 
+-  if (schema.type === "array") {
++  if (resolvedType === "array") {
+     if (!isSchemaObject(schema.items) || !Object.keys(schema.items).length) schema.items = { type: "string" };
+     finalizeGeminiSchema(schema.items);
+   } else {
+     delete schema.items;
+   }
+ 
+-  if (schema.type !== "object") {
++  if (resolvedType !== "object") {
+     delete schema.properties;
+     delete schema.required;
+     delete schema.propertyOrdering;
+@@ -352,8 +373,8 @@ function finalizeGeminiSchema(schema) {
+   }
+ 
+   for (const field of ["required", "propertyOrdering"]) {
+-    const names = Array.isArray(schema[field]) ? schema[field] : [];
+-    const valid = [...new Set(names.filter((name) => typeof name === "string" && Object.hasOwn(properties, name)))];
++      const names = Array.isArray(schema[field]) ? schema[field] : [];
++      const valid = [...new Set(names.filter((name) => typeof name === "string" && Object.hasOwn(properties, name)))];
+     if (valid.length) schema[field] = valid;
+     else delete schema[field];
+   }
+@@ -374,6 +395,51 @@ export function cleanJSONSchemaForAntigravity(schema) {
+ // "The referenced name `#/$defs/...` in function_response.response does not match
+ // to a display_name in the function_response.parts". Tool results that carry a
+ // JSON Schema / OpenAPI document (webfetch, read, MCP) hit this, so rename the key.
++
 +function eachChildSchema(node, fn) {
 +  for (const key of Object.keys(node)) {
 +    if (SCHEMA_MAP_KEYS.has(key)) {
@@ -1628,333 +1693,54 @@ index 74dd5a33..4eed372c 100644
 +  }
 +}
 +
- // Helper: Remove unsupported keywords recursively from object/array
- // Also strips all vendor extension fields (x- prefixed) not supported by Gemini
- function removeUnsupportedKeywords(obj, keywords) {
--  if (!obj || typeof obj !== "object") return;
--
--  if (Array.isArray(obj)) {
--    for (const item of obj) {
--      removeUnsupportedKeywords(item, keywords);
--    }
--    return;
--  }
-+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
- 
-   for (const key of Object.keys(obj)) {
-     if (keywords.includes(key) || key.startsWith("x-")) {
-       delete obj[key];
--      continue;
--    }
--
--    const value = obj[key];
--    if (value && typeof value === "object") {
--      removeUnsupportedKeywords(value, keywords);
-     }
-   }
-+
-+  eachChildSchema(obj, (child) => removeUnsupportedKeywords(child, keywords));
- }
- 
- // Convert const to enum
- function convertConstToEnum(obj) {
--  if (!obj || typeof obj !== "object") return;
-+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
- 
-   if (obj.const !== undefined && !obj.enum) {
-     obj.enum = [obj.const];
-     delete obj.const;
-   }
- 
--  for (const value of Object.values(obj)) {
--    if (value && typeof value === "object") {
--      convertConstToEnum(value);
--    }
--  }
-+  eachChildSchema(obj, convertConstToEnum);
- }
- 
- // Convert enum values to strings (Gemini requires string enum values + explicit type:"string")
- function convertEnumValuesToStrings(obj) {
--  if (!obj || typeof obj !== "object") return;
-+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
- 
-   if (obj.enum && Array.isArray(obj.enum)) {
-     obj.enum = obj.enum.map(v => String(v));
-@@ -207,16 +242,12 @@ function convertEnumValuesToStrings(obj) {
-     }
-   }
- 
--  for (const value of Object.values(obj)) {
--    if (value && typeof value === "object") {
--      convertEnumValuesToStrings(value);
--    }
--  }
-+  eachChildSchema(obj, convertEnumValuesToStrings);
- }
- 
- // Merge allOf schemas
- function mergeAllOf(obj) {
--  if (!obj || typeof obj !== "object") return;
-+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
- 
-   if (obj.allOf && Array.isArray(obj.allOf)) {
-     const merged = {};
-@@ -241,11 +272,7 @@ function mergeAllOf(obj) {
-     if (merged.required) obj.required = [...(obj.required || []), ...merged.required];
-   }
- 
--  for (const value of Object.values(obj)) {
--    if (value && typeof value === "object") {
--      mergeAllOf(value);
--    }
--  }
-+  eachChildSchema(obj, mergeAllOf);
- }
- 
- // Select best schema from anyOf/oneOf
-@@ -277,7 +304,7 @@ function selectBest(items) {
- 
- // Flatten anyOf/oneOf
- function flattenAnyOfOneOf(obj) {
--  if (!obj || typeof obj !== "object") return;
-+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
- 
-   if (obj.anyOf && Array.isArray(obj.anyOf) && obj.anyOf.length > 0) {
-     const nonNullSchemas = obj.anyOf.filter(s => s && s.type !== "null");
-@@ -299,16 +326,12 @@ function flattenAnyOfOneOf(obj) {
-     }
-   }
- 
--  for (const value of Object.values(obj)) {
--    if (value && typeof value === "object") {
--      flattenAnyOfOneOf(value);
--    }
--  }
-+  eachChildSchema(obj, flattenAnyOfOneOf);
- }
- 
- // Flatten type arrays
- function flattenTypeArrays(obj) {
--  if (!obj || typeof obj !== "object") return;
-+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
- 
-   if (obj.type && Array.isArray(obj.type)) {
-     const nonNullTypes = obj.type.filter(t => t !== "null");
-@@ -336,31 +359,20 @@ function flattenTypeArrays(obj) {
-     }
-   }
- 
--  for (const value of Object.values(obj)) {
--    if (value && typeof value === "object") {
--      flattenTypeArrays(value);
--    }
--  }
-+  eachChildSchema(obj, flattenTypeArrays);
- }
- 
- // Infer missing type=object when properties exist (Gemini requires explicit type)
- function ensureObjectType(obj) {
--  if (!obj || typeof obj !== "object") return;
-+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
-   if (obj.properties && !obj.type) obj.type = "object";
--  for (const [key, v] of Object.entries(obj)) {
--    if (!v || typeof v !== "object") continue;
--    if (key === "properties" && !Array.isArray(v)) {
--      for (const sub of Object.values(v)) ensureObjectType(sub);
--    } else {
--      ensureObjectType(v);
--    }
--  }
-+  eachChildSchema(obj, ensureObjectType);
- }
- 
- // Convert prefixItems (tuple validation) to items — Gemini cannot express tuples,
- // and a type:"array" schema without items is rejected with "missing field"
- function convertPrefixItems(obj) {
--  if (!obj || typeof obj !== "object") return;
-+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
- 
-   if (Array.isArray(obj.prefixItems) && obj.prefixItems.length > 0) {
-     const variants = obj.prefixItems.filter(s => s && s.type !== "null");
-@@ -372,16 +384,12 @@ function convertPrefixItems(obj) {
-     delete obj.prefixItems;
-   }
- 
--  for (const value of Object.values(obj)) {
--    if (value && typeof value === "object") {
--      convertPrefixItems(value);
--    }
--  }
-+  eachChildSchema(obj, convertPrefixItems);
- }
- 
- // Gemini requires items on every type:"array" schema — fill a permissive placeholder
- function ensureArrayItems(obj) {
--  if (!obj || typeof obj !== "object") return;
-+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
-   if (obj.type === "array") {
-     if (!obj.items || typeof obj.items !== "object" || Object.keys(obj.items).length === 0) {
-       obj.items = { type: "string" };
-@@ -395,22 +403,23 @@ function ensureArrayItems(obj) {
-       }
-     }
-   }
--  for (const v of Object.values(obj)) if (v && typeof v === "object") ensureArrayItems(v);
-+  eachChildSchema(obj, ensureArrayItems);
- }
- 
- // Gemini Schema proto validation rules:
- // 1. Schema.items predicate: $type == Type.ARRAY. If type is not "array", items field MUST NOT exist.
- // 2. Schema.properties / required predicate: $type == Type.OBJECT. If type is not "object", properties and required MUST NOT exist.
- function enforceTypeConstraints(obj) {
--  if (!obj || typeof obj !== "object") return;
-+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
- 
--  for (const value of Object.values(obj)) {
--    if (value && typeof value === "object") {
--      enforceTypeConstraints(value);
--    }
--  }
-+  // Only schema children are constraint targets: a properties map is data
-+  // whose keys may themselves be named like keywords.
-+  eachChildSchema(obj, enforceTypeConstraints);
- 
--  if (obj.type === "array") {
-+  // Proto-style schemas carry uppercase type names; recognize their kind
-+  // without rewriting the caller's casing.
-+  const type = typeof obj.type === "string" ? obj.type.toLowerCase() : obj.type;
-+  if (type === "array") {
-     delete obj.properties;
-     delete obj.required;
-     if (!obj.items || typeof obj.items !== "object" || Object.keys(obj.items).length === 0) {
-@@ -429,7 +438,7 @@ function enforceTypeConstraints(obj) {
-     delete obj.items;
-   }
- 
--  if (obj.type !== "object") {
-+  if (type !== "object") {
-     delete obj.properties;
-     delete obj.required;
-   }
-@@ -461,7 +470,7 @@ export function cleanJSONSchemaForAntigravity(schema) {
- 
-   // Phase 4: Cleanup required fields recursively
-   function cleanupRequired(obj) {
--    if (!obj || typeof obj !== "object") return;
-+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
- 
-     if (obj.required && Array.isArray(obj.required) && obj.properties) {
-       const validRequired = obj.required.filter(field =>
-@@ -474,12 +483,8 @@ export function cleanJSONSchemaForAntigravity(schema) {
-       }
-     }
- 
--    // Recurse into nested objects
--    for (const value of Object.values(obj)) {
--      if (value && typeof value === "object") {
--        cleanupRequired(value);
--      }
--    }
-+    // Recurse into nested schemas
-+    eachChildSchema(obj, cleanupRequired);
-   }
- 
-   cleanupRequired(cleaned);
-@@ -513,12 +518,8 @@ export function cleanJSONSchemaForAntigravity(schema) {
-       }
-     }
- 
--    // Recurse into nested objects
--    for (const value of Object.values(obj)) {
--      if (value && typeof value === "object") {
--        addPlaceholders(value);
--      }
--    }
-+    // Recurse into nested schemas
-+    eachChildSchema(obj, addPlaceholders);
-   }
- 
-   addPlaceholders(cleaned);
-@@ -529,6 +530,60 @@ export function cleanJSONSchemaForAntigravity(schema) {
-   return cleaned;
- }
- 
 +export function lowerProtoSchemaTypes(schema) {
 +  if (!schema || typeof schema !== "object") return schema;
-+  if (Array.isArray(schema)) {
-+    for (const item of schema) lowerProtoSchemaTypes(item);
-+    return schema;
-+  }
-+  if (typeof schema.type === "string" && PROTO_SCHEMA_TYPES.has(schema.type)) {
-+    schema.type = schema.type.toLowerCase();
-+  }
++  if (Array.isArray(schema)) { for (const item of schema) lowerProtoSchemaTypes(item); return schema; }
++  if (typeof schema.type === "string" && PROTO_SCHEMA_TYPES.has(schema.type)) schema.type = schema.type.toLowerCase();
 +  eachChildSchema(schema, lowerProtoSchemaTypes);
 +  return schema;
 +}
-+
 +export function isLegacyGeminiSchema(schema) {
 +  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return false;
-+  for (const key of Object.keys(schema)) {
-+    if (!LEGACY_PROTO_SCHEMA_KEYS.has(key)) return false;
-+  }
-+  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.every((v) => typeof v === "string"))) return false;
-+  if (schema.properties !== undefined) {
-+    if (typeof schema.properties !== "object" || schema.properties === null || Array.isArray(schema.properties)) return false;
-+    for (const child of Object.values(schema.properties)) {
-+      if (!isLegacyGeminiSchema(child)) return false;
-+    }
-+  }
-+  if (schema.items !== undefined && !isLegacyGeminiSchema(schema.items)) return false;
-+  return true;
++  for (const key of Object.keys(schema)) if (!LEGACY_PROTO_SCHEMA_KEYS.has(key)) return false;
++  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.every(v => typeof v === "string"))) return false;
++  if (schema.properties !== undefined) { if (typeof schema.properties !== "object" || schema.properties === null || Array.isArray(schema.properties)) return false; for (const child of Object.values(schema.properties)) if (!isLegacyGeminiSchema(child)) return false; }
++  if (schema.items !== undefined && !isLegacyGeminiSchema(schema.items)) return false; return true;
 +}
-+
 +export function adaptAIStudioStructuredOutput(body) {
 +  if (!body || typeof body !== "object") return body;
-+  const key = body.generation_config ? "generation_config" : "generationConfig";
-+  const generation = body[key];
-+  const schema = generation?.responseJsonSchema ?? generation?.response_json_schema;
-+  const mime = generation?.responseMimeType ?? generation?.response_mime_type;
-+  const conflictingAliases = generation && (
-+    (Object.hasOwn(generation, "responseJsonSchema") && Object.hasOwn(generation, "response_json_schema")) ||
-+    (Object.hasOwn(generation, "responseMimeType") && Object.hasOwn(generation, "response_mime_type"))
-+  );
-+  // The browser-authenticated API accepts the current responseFormat wire;
-+  // its deprecated responseJsonSchema alias fails. Move the opaque schema
-+  // to the documented replacement without compiling or relaxing it.
-+  if (!conflictingAliases && schema !== undefined && mime === "application/json"
-+    && !generation.responseFormat && !generation.response_format && !generation.responseSchema && !generation.response_schema) {
-+    const mapped = { ...generation, responseFormat: { text: { mimeType: "APPLICATION_JSON", schema } } };
-+    delete mapped.responseJsonSchema;
-+    delete mapped.response_json_schema;
-+    delete mapped.responseMimeType;
-+    delete mapped.response_mime_type;
-+    return { ...body, [key]: mapped };
-+  }
++  const key = body.generation_config ? "generation_config" : "generationConfig"; const generation = body[key]; const schema = generation?.responseJsonSchema ?? generation?.response_json_schema; const mime = generation?.responseMimeType ?? generation?.response_mime_type;
++  const conflictingAliases = generation && ((Object.hasOwn(generation, "responseJsonSchema") && Object.hasOwn(generation, "response_json_schema")) || (Object.hasOwn(generation, "responseMimeType") && Object.hasOwn(generation, "response_mime_type")));
++  if (!conflictingAliases && schema !== undefined && mime === "application/json" && !generation.responseFormat && !generation.response_format && !generation.responseSchema && !generation.response_schema) { const mapped = { ...generation, responseFormat: { text: { mimeType: "APPLICATION_JSON", schema } } }; delete mapped.responseJsonSchema; delete mapped.response_json_schema; delete mapped.responseMimeType; delete mapped.response_mime_type; return { ...body, [key]: mapped }; }
 +  return body;
 +}
 +
- // Gemini / Cloud Code treat a `$ref` key inside functionResponse.response as a
- // pointer to functionResponse.parts and reject the request with
- // "The referenced name `#/$defs/...` in function_response.response does not match
-@@ -562,7 +617,12 @@ function moveFunctionResponsesLast(parts) {
+ export const GEMINI_RESERVED_RESPONSE_KEYS = { "$ref": "_ref" };
+ 
+ // Recursively rename reserved keys in a tool-result payload (arrays/objects only)
+@@ -402,40 +468,11 @@ function moveFunctionResponsesLast(parts) {
  }
  
  // Merge adjacent same-role messages, strip empty parts, ensure initial and terminal user turns
 -export function normalizeGeminiContents(contents, model = null) {
-+export function normalizeGeminiContents(contents, modelOrOptions = null, extraOptions = {}) {
-+  const optionsObject = modelOrOptions && typeof modelOrOptions === "object"
-+    && Object.hasOwn(modelOrOptions, "synthesizeTerminalToolResponse");
-+  const model = optionsObject ? null : modelOrOptions;
-+  const options = optionsObject ? modelOrOptions : extraOptions;
-+  const synthesizeTerminalToolResponse = options?.synthesizeTerminalToolResponse ?? true;
-   const frLast = isGemini4Model(model);
-   const out = [];
-   for (const c of contents || []) {
-@@ -581,16 +641,18 @@ export function normalizeGeminiContents(contents, model = null) {
-   if (out.length > 0 && out.at(-1).role === "model") {
-     const fnCalls = (out.at(-1).parts || []).filter(p => p && p.functionCall);
-     if (fnCalls.length > 0) {
+-  const frLast = isGemini4Model(model);
+-  const out = [];
+-  for (const c of contents || []) {
+-    if (!c?.role || !Array.isArray(c.parts)) continue;
+-    const parts = c.parts.filter(p => p && Object.keys(p).length > 0).map(sanitizeFunctionResponsePart);
+-    if (parts.length === 0) continue;
+-    const last = out.at(-1);
+-    if (last?.role === c.role) {
+-      last.parts.push(...parts);
+-      if (frLast) last.parts = moveFunctionResponsesLast(last.parts);
+-    } else out.push({ ...c, parts: [...parts] });
+-  }
+-  if (out.length > 0 && out[0].role !== "user") {
+-    out.unshift({ role: "user", parts: [{ text: "..." }] });
+-  }
+-  if (out.length > 0 && out.at(-1).role === "model") {
+-    const fnCalls = (out.at(-1).parts || []).filter(p => p && p.functionCall);
+-    if (fnCalls.length > 0) {
 -      const responses = fnCalls.map(p => {
 -        const call = p.functionCall || {};
 -        const fr = {
@@ -1965,25 +1751,19 @@ index 74dd5a33..4eed372c 100644
 -        return { functionResponse: fr };
 -      });
 -      out.push({ role: "user", parts: responses });
-+      if (synthesizeTerminalToolResponse) {
-+        const responses = fnCalls.map(p => {
-+          const call = p.functionCall || {};
-+          const fr = {
-+            name: call.name || "tool",
-+            response: { result: "Continue." }
-+          };
-+          if (call.id) fr.id = call.id;
-+          return { functionResponse: fr };
-+        });
-+        out.push({ role: GEMINI_ROLE.USER, parts: responses });
-+      }
-     } else {
-       out.push({ role: "user", parts: [{ text: "Continue." }] });
-     }
-@@ -598,4 +660,3 @@ export function normalizeGeminiContents(contents, model = null) {
+-    } else {
+-      out.push({ role: "user", parts: [{ text: "Continue." }] });
+-    }
+-  }
++export function normalizeGeminiContents(contents, modelOrOptions = null, extraOptions = {}) {
++  const optionsObject = modelOrOptions && typeof modelOrOptions === "object" && Object.hasOwn(modelOrOptions, "synthesizeTerminalToolResponse");
++  const model = optionsObject ? null : modelOrOptions; const options = optionsObject ? modelOrOptions : extraOptions; const synthesizeTerminalToolResponse = options?.synthesizeTerminalToolResponse ?? true; const frLast = isGemini4Model(model); const out = [];
++  for (const c of contents || []) { if (!c?.role || !Array.isArray(c.parts)) continue; const parts = c.parts.filter(p => p && Object.keys(p).length > 0).map(sanitizeFunctionResponsePart); if (!parts.length) continue; const last = out.at(-1); if (last?.role === c.role) { last.parts.push(...parts); if (frLast) last.parts = moveFunctionResponsesLast(last.parts); } else out.push({ ...c, parts: [...parts] }); }
++  if (out.length && out[0].role !== "user") out.unshift({ role: "user", parts: [{ text: "..." }] });
++  if (out.length && out.at(-1).role === "model") { const fnCalls = (out.at(-1).parts || []).filter(p => p && p.functionCall); if (fnCalls.length) { if (synthesizeTerminalToolResponse) out.push({ role: GEMINI_ROLE.USER, parts: fnCalls.map(p => { const call = p.functionCall || {}; const fr = { name: call.name || "tool", response: { result: "Continue." } }; if (call.id) fr.id = call.id; return { functionResponse: fr }; }) }); } else out.push({ role: "user", parts: [{ text: "Continue." }] }); }
    return out;
  }
- 
+-
 -
 diff --git a/open-sse/translator/index.js b/open-sse/translator/index.js
 index a1fd808e..243cade3 100644
@@ -2108,7 +1888,7 @@ index a1fd808e..243cade3 100644
    // This handles hybrid requests (e.g., OpenAI messages + Claude tools)
    if (targetFormat === FORMATS.OPENAI) {
 diff --git a/open-sse/translator/request/openai-to-gemini.js b/open-sse/translator/request/openai-to-gemini.js
-index 182abf93..b42a48f8 100644
+index 6f6cd5b0..8ef8460a 100644
 --- a/open-sse/translator/request/openai-to-gemini.js
 +++ b/open-sse/translator/request/openai-to-gemini.js
 @@ -2,7 +2,8 @@ import { register } from "../index.js";
@@ -2592,7 +2372,7 @@ index 182abf93..b42a48f8 100644
  
    return gemini;
  }
-@@ -367,11 +422,14 @@ function wrapInCloudCodeEnvelope(model, geminiCLI, credentials = null, isAntigra
+@@ -369,11 +424,14 @@ function wrapInCloudCodeEnvelope(model, geminiCLI, credentials = null, isAntigra
    }
  
    if (geminiCLI.tools?.length > 0) {
@@ -2609,7 +2389,7 @@ index 182abf93..b42a48f8 100644
    return envelope;
  }
  
-@@ -483,7 +541,7 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
+@@ -486,7 +544,7 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
      if (functionDeclarations.length > 0) {
        envelope.request.tools = [{ functionDeclarations }];
        envelope.request.toolConfig = {
@@ -2618,7 +2398,7 @@ index 182abf93..b42a48f8 100644
        };
      }
    }
-@@ -504,6 +562,9 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
+@@ -507,6 +565,9 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
      envelope.request.systemInstruction = { role: GEMINI_ROLE.USER, parts: systemParts };
    }
  
@@ -2628,7 +2408,7 @@ index 182abf93..b42a48f8 100644
    envelope.request.contents = normalizeGeminiContents(envelope.request.contents, model);
    return envelope;
  }
-@@ -521,11 +582,11 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
+@@ -524,11 +585,11 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
      return wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials);
    }
  
@@ -3317,10 +3097,10 @@ index 00000000..5761ed80
 +  });
 +}
 diff --git a/open-sse/utils/proxyFetch.js b/open-sse/utils/proxyFetch.js
-index 199423c5..86a69907 100644
+index a21e51c4..75d335e9 100644
 --- a/open-sse/utils/proxyFetch.js
 +++ b/open-sse/utils/proxyFetch.js
-@@ -530,6 +530,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
+@@ -529,6 +529,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
        try {
          return await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket);
        } catch (proxyError) {
@@ -3328,7 +3108,7 @@ index 199423c5..86a69907 100644
          if (proxyOptions?.strictProxy === true) {
            throw new Error(`[ProxyFetch] Proxy required but failed (strictProxy=true): ${proxyError.message}`);
          }
-@@ -550,6 +551,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
+@@ -549,6 +550,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
      try {
        return await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket);
      } catch (proxyError) {
@@ -4199,7 +3979,7 @@ index fd4d0847..571d03df 100644
      ? formatSSE({ type: "error", error }, FORMATS.CLAUDE)
      : formatSSE({ error }, clientFormat) + SSE_DONE;
 diff --git a/open-sse/utils/usageTracking.js b/open-sse/utils/usageTracking.js
-index 7fa75de0..1d549d8b 100644
+index c3441222..64ea092f 100644
 --- a/open-sse/utils/usageTracking.js
 +++ b/open-sse/utils/usageTracking.js
 @@ -83,7 +83,7 @@ export function filterUsageForFormat(usage, targetFormat) {
@@ -4293,7 +4073,7 @@ index 77df20f3..8ffcecc0 100644
    return Response.json(data, {
      ...options,
 diff --git a/src/app/api/v1/models/route.js b/src/app/api/v1/models/route.js
-index 96d2eb44..c4bdf5cb 100644
+index 1e2cfeb5..9fd0c753 100644
 --- a/src/app/api/v1/models/route.js
 +++ b/src/app/api/v1/models/route.js
 @@ -17,6 +17,7 @@ import { resolveCopilotModels } from "open-sse/services/copilotModels.js";
@@ -4304,7 +4084,7 @@ index 96d2eb44..c4bdf5cb 100644
  import { resolveZedModels } from "open-sse/shared/zedAuth.js";
  import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
  import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
-@@ -101,6 +102,12 @@ const LIVE_MODEL_RESOLVERS = {
+@@ -102,6 +103,12 @@ const LIVE_MODEL_RESOLVERS = {
        return null;
      }
    },
@@ -4651,7 +4431,7 @@ index 5b817750..2c65331a 100644
  
  async function hasValidApiKey(request) {
 diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
-index 9f064420..145f6a87 100644
+index 5b11a1c8..7833f007 100644
 --- a/src/sse/handlers/chat.js
 +++ b/src/sse/handlers/chat.js
 @@ -1,4 +1,6 @@
@@ -4661,7 +4441,7 @@ index 9f064420..145f6a87 100644
  
  import {
    getProviderCredentials,
-@@ -26,21 +28,78 @@ import * as log from "../utils/logger.js";
+@@ -27,21 +29,78 @@ import * as log from "../utils/logger.js";
  import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
  import { getProjectIdForConnection } from "open-sse/services/projectId.js";
  import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
@@ -4743,7 +4523,7 @@ index 9f064420..145f6a87 100644
    }
  
    // Build clientRawRequest for logging (if not provided)
-@@ -75,21 +134,53 @@ export async function handleChat(request, clientRawRequest = null) {
+@@ -76,21 +135,53 @@ export async function handleChat(request, clientRawRequest = null) {
  
    // Enforce API key if enabled in settings
    const settings = await getSettings();
@@ -4800,7 +4580,7 @@ index 9f064420..145f6a87 100644
    }
  
    // Per-key access control: a restricted key may call only its listed combos and
-@@ -97,12 +188,12 @@ export async function handleChat(request, clientRawRequest = null) {
+@@ -98,12 +189,12 @@ export async function handleChat(request, clientRawRequest = null) {
    // and any credential lookup; an allowed combo grants the members it routes to.
    const keyAccess = await getKeyAccessContext(request);
    const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
@@ -4815,7 +4595,7 @@ index 9f064420..145f6a87 100644
  
    const requiredCapabilities = detectRequiredCapabilities(body);
  
-@@ -127,7 +218,7 @@ export async function handleChat(request, clientRawRequest = null) {
+@@ -128,7 +219,7 @@ export async function handleChat(request, clientRawRequest = null) {
              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
              cleanRawReq = { ...clientRawRequest, body: cleanBody };
            }
@@ -4824,7 +4604,7 @@ index 9f064420..145f6a87 100644
          },
          log,
          comboName: modelStr,
-@@ -175,7 +266,7 @@ export async function handleChat(request, clientRawRequest = null) {
+@@ -176,7 +267,7 @@ export async function handleChat(request, clientRawRequest = null) {
        body,
        models: soloAugmented,
        handleSingleModel: withCapacityAdapterStripping(
@@ -4833,7 +4613,7 @@ index 9f064420..145f6a87 100644
          adapterAdded
        ),
        log,
-@@ -184,13 +275,13 @@ export async function handleChat(request, clientRawRequest = null) {
+@@ -185,13 +276,13 @@ export async function handleChat(request, clientRawRequest = null) {
      });
    }
  
@@ -4849,7 +4629,7 @@ index 9f064420..145f6a87 100644
    const modelInfo = await getModelInfo(modelStr);
  
    // If provider is null, this might be a combo name - check and handle
-@@ -220,7 +311,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -221,7 +312,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
                const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
                cleanRawReq = { ...clientRawRequest, body: cleanBody };
              }
@@ -4858,7 +4638,7 @@ index 9f064420..145f6a87 100644
            },
            log,
            comboName: modelStr,
-@@ -260,7 +351,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -261,7 +352,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
        });
      }
      log.warn("CHAT", "Invalid model format", { model: modelStr });
@@ -4867,7 +4647,7 @@ index 9f064420..145f6a87 100644
    }
  
    const { provider, model } = modelInfo;
-@@ -275,24 +366,27 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -276,24 +367,27 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
    let lastError = null;
    let lastStatus = null;
    let lastHeaders = null;
@@ -4898,7 +4678,7 @@ index 9f064420..145f6a87 100644
      }
  
      // Account selection shown in the unified "▶" line (acc:...)
-@@ -342,8 +436,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -343,8 +437,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
        providerThinking,
        // Per-provider user overrides (custom headers / connect timeout) from settings
        providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
@@ -4910,7 +4690,7 @@ index 9f064420..145f6a87 100644
        onCredentialsRefreshed: async (newCreds) => {
          await updateProviderCredentials(credentials.connectionId, {
            ...newCreds,
-@@ -355,10 +451,23 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -356,10 +452,23 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
          await clearAccountError(credentials.connectionId, credentials, model);
          // "Consecutive" strikes: a success clears the breaker for this pair.
          clearAntigravityStrikes(credentials.connectionId, model);
@@ -4932,9 +4712,9 @@ index 9f064420..145f6a87 100644
      if (result.success) return result.response;
 +    if (result.status === 499 || request?.signal?.aborted) return chatCoreErrorResponse(result, options);
  
-     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
-     let quotaResetMs = null;
-@@ -383,9 +492,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+     // A request-scoped Claude failure (model-level 429, entitlement refusal,
+     // transport error) belongs to this request. Rotating accounts or cooling
+@@ -392,9 +501,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
        lastError = result.error;
        lastStatus = result.status;
        lastHeaders = upstreamResponseHeaders(result.response?.headers);
@@ -12072,6 +11852,3 @@ index 38f04d81..640105d9 100644
 +    }
 +  });
  });
--- 
-2.55.0
-
