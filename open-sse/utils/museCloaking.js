@@ -48,7 +48,11 @@ export function cloakMuseTools(body) {
     return aliases.get(name);
   };
 
-  const tools = body.tools.map(tool => isClientTool(tool) ? { ...tool, name: aliasFor(tool.name) } : tool);
+  const isPreAliasedNamespaceTool = name => {
+    const descriptor = body._toolNameMap instanceof Map ? body._toolNameMap.get(name) : null;
+    return Boolean(descriptor && typeof descriptor === "object" && typeof descriptor.namespace === "string" && descriptor.namespace);
+  };
+  const tools = body.tools.map(tool => isClientTool(tool) && !isPreAliasedNamespaceTool(tool.name) ? { ...tool, name: aliasFor(tool.name) } : tool);
   if (toolNameMap.size === 0) return { body, toolNameMap: null };
 
   const input = Array.isArray(body.input) ? body.input.map(item => {
@@ -240,7 +244,11 @@ export function normalizeMuseResponsesTools(body) {
 
 // An actual top-level wire name takes precedence over a bare namespace fallback.
 export function reserveMuseTopLevelToolNames(body, namespaceToolNames, toolNameMap) {
-  const childNames = new Set([...namespaceToolNames.values()].map(tool => tool.name));
+  const childNames = new Set(
+    [...(namespaceToolNames?.values?.() || [])]
+      .filter(tool => tool && typeof tool === "object" && typeof tool.name === "string")
+      .map(tool => tool.name)
+  );
   const deferred = Array.isArray(body.input)
     ? body.input.filter(item => item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS).map(item => item.tools)
     : [];
