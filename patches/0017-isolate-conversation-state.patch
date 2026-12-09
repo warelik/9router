@@ -1,4 +1,4 @@
-From 91200538e03bbaef24a9365a402c71609bd7c1cc Mon Sep 17 00:00:00 2001
+From d31a6283e6987d3b86430400b0551a0d17f89cc6 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:29:39 +0000
 Subject: [PATCH 17/20] Isolate conversation and combo request state

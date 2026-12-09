@@ -1,4 +1,4 @@
-From ebeb963ec00713f7624f723714d0903b759f9697 Mon Sep 17 00:00:00 2001
+From 85946f99fdc431b3364504ad76b7c3b76090ce30 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH 03/20] Preserve Responses transport and Codex collaboration
@@ -327,7 +327,7 @@ index 5202b4bf..4013ecbb 100644
          input.unshift(...prefix);
        }
 diff --git a/open-sse/executors/default.js b/open-sse/executors/default.js
-index a2f3c42e..a141765d 100644
+index 88ffd1d9..e2ad464a 100644
 --- a/open-sse/executors/default.js
 +++ b/open-sse/executors/default.js
 @@ -10,6 +10,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
@@ -336,9 +336,9 @@ index a2f3c42e..a141765d 100644
  import { extractClaudeSessionIdFromUserId, finalizeClaudeRequest, applyClaudeRequestHeaders, isOfficialAnthropicBase, needsClaudeIdentity, ensureClaudeAccountIdentity } from "../utils/claudeCloaking.js";
 +import { FORMATS } from "../translator/formats.js";
  import { wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
+ import { claudeTlsFetch, isClaudeTlsReady, isClaudeTlsCertError, disableClaudeTls } from "../services/claudeTlsClient.js";
  
- // Auth header descriptors — derived from registry transport.auth, fallback to hardcoded defaults.
-@@ -92,6 +93,27 @@ const REFRESH_GRANTS = Object.fromEntries(
+@@ -109,6 +110,27 @@ const REFRESH_GRANTS = Object.fromEntries(
      })
  );
  
@@ -366,7 +366,7 @@ index a2f3c42e..a141765d 100644
  export class DefaultExecutor extends BaseExecutor {
    constructor(provider) {
      super(provider, PROVIDERS[provider] || PROVIDERS.openai);
-@@ -130,12 +152,11 @@ export class DefaultExecutor extends BaseExecutor {
+@@ -157,12 +179,11 @@ export class DefaultExecutor extends BaseExecutor {
  
      // Fingerprint work must happen on the final business body: token savers,
      // schema fallbacks and reasoning injection can all reshape it.

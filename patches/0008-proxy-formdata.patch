@@ -1,4 +1,4 @@
-From a1c11b243de3aefbf949ba589170304fee2522a5 Mon Sep 17 00:00:00 2001
+From 64a887307d0da8e935777246e21939bb2f9f58af Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH 08/20] Normalize FormData at the proxy transport boundary
@@ -15,7 +15,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  create mode 100644 tests/unit/proxy-fetch-formdata-compat.test.js
 
 diff --git a/open-sse/utils/proxyFetch.js b/open-sse/utils/proxyFetch.js
-index 75d335e9..781d592f 100644
+index 069de432..7cab60de 100644
 --- a/open-sse/utils/proxyFetch.js
 +++ b/open-sse/utils/proxyFetch.js
 @@ -38,10 +38,48 @@ export function isStaleSocketError(error) {

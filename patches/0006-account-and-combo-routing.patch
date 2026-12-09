@@ -1,4 +1,4 @@
-From ddb5e09266705ea34472c9d4e62a9176742b64a5 Mon Sep 17 00:00:00 2001
+From 34a147a00cf927dde8761b5914eecb2a0f09bd29 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH 06/20] Manage account availability and native Gemini combos
@@ -32,7 +32,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  create mode 100644 tests/unit/gemini-native-combo-effort.test.js
 
 diff --git a/open-sse/config/errorConfig.js b/open-sse/config/errorConfig.js
-index 10356373..539bc8a2 100644
+index 032be6ce..88ac5ead 100644
 --- a/open-sse/config/errorConfig.js
 +++ b/open-sse/config/errorConfig.js
 @@ -36,6 +36,14 @@ export const BACKOFF_CONFIG = {
@@ -50,7 +50,7 @@ index 10356373..539bc8a2 100644
  export const TRANSIENT_COOLDOWN_MS = 30 * 1000;
  
  // Hard cap for provider-reported rate limit cooldown (e.g. codex resets_at can be 5-6h)
-@@ -82,6 +90,12 @@ export const ERROR_RULES = [
+@@ -95,6 +103,12 @@ export const ERROR_RULES = [
    { status: 403, cooldownMs: COOLDOWN.long },
    { status: 404, cooldownMs: COOLDOWN.long },
    { status: 429, backoff: true },
@@ -64,10 +64,10 @@ index 10356373..539bc8a2 100644
  
  // Backward compat: COOLDOWN_MS object (used by index.js re-export)
 diff --git a/open-sse/config/runtimeConfig.js b/open-sse/config/runtimeConfig.js
-index 25bd419c..9de3b419 100644
+index b3e8394c..0998097f 100644
 --- a/open-sse/config/runtimeConfig.js
 +++ b/open-sse/config/runtimeConfig.js
-@@ -166,13 +166,41 @@ export const RETRY_CONFIG = {
+@@ -169,13 +169,41 @@ export const RETRY_CONFIG = {
  
  // Default retry config by status code: { attempts, delayMs }
  // Backward compat: if value is a number, treated as attempts with RETRY_CONFIG.delayMs
@@ -760,7 +760,7 @@ index 7833f007..c82db061 100644
      log.warn("CHAT", "Invalid model format", { model: modelStr });
      return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Invalid model format", options);
 diff --git a/src/sse/services/auth.js b/src/sse/services/auth.js
-index 540c05d1..8fd52803 100644
+index d868a465..b1af9202 100644
 --- a/src/sse/services/auth.js
 +++ b/src/sse/services/auth.js
 @@ -3,6 +3,7 @@ import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/con
@@ -807,7 +807,7 @@ index 540c05d1..8fd52803 100644
  const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
  
  function githubMonthlyResetMs(status, errorText, provider) {
-@@ -101,7 +131,8 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+@@ -107,7 +137,8 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
      const azurePoolOwnsModel = isAzureDeployment && connections.some((conn) =>
        getAzureDeploymentPool(conn.providerSpecificData).includes(model));
  
@@ -817,7 +817,7 @@ index 540c05d1..8fd52803 100644
      const availableConnections = connections.filter(c => {
        if (excludeSet.has(c.id)) return false;
        if (isModelLockActive(c, model)) return false;
-@@ -110,6 +141,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+@@ -116,6 +147,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
          if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
          if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
        }
@@ -825,7 +825,7 @@ index 540c05d1..8fd52803 100644
        const enabled = c.providerSpecificData?.enabledModels;
        if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
        // Antigravity: skip if live quota exhausted for this model
-@@ -139,6 +171,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+@@ -145,6 +177,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
        // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
        const lockedConns = connections.filter(c => isModelLockActive(c, model));
        const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
@@ -838,7 +838,7 @@ index 540c05d1..8fd52803 100644
        if (isAntigravity && model && antigravityQuotaCache) {
          connections.forEach((c) => {
            const connQuotas = antigravityQuotaCache.get(c.id);
-@@ -224,6 +262,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+@@ -230,6 +268,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
  
      const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
  

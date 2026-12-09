@@ -1,4 +1,4 @@
-From 2c872448c19db55b6bb767399a070e5c3873c38c Mon Sep 17 00:00:00 2001
+From a23ed299669ea3cc4d4f831fdd7123fb25d7aa1c Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 27 Nov 2026 20:21:39 +0000
 Subject: [PATCH 14/20] Preserve native Gemini combo responses and nested model

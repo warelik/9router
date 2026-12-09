@@ -1,4 +1,4 @@
-From 54f979260d63e1b90fc854b484653679b6ffe202 Mon Sep 17 00:00:00 2001
+From 046a8cefd388c3c25f4f5c25e259296e9145f2e3 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 13:24:30 +0000
 Subject: [PATCH 19/20] Adapt Codex compaction to native Responses V2

@@ -1,4 +1,4 @@
-From 0000d7dac06dca0e21a3d7e4074717b0f05123e0 Mon Sep 17 00:00:00 2001
+From 4cb1df1d14b80da4534742154077fe2745526395 Mon Sep 17 00:00:00 2001
 From: 9Router downstream <9router@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 20:07:25 +0000
 Subject: [PATCH 13/20] Preserve Muse top-level and namespace tool identity

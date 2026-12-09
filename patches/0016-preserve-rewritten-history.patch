@@ -1,4 +1,4 @@
-From 165c31c174107b090e2826cc68df13587a2b8114 Mon Sep 17 00:00:00 2001
+From ce1c7126bdfb6a21ddbc91ad47f4ae1d69f57fb7 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:10:49 +0000
 Subject: [PATCH 16/20] Preserve rewritten history and request-local compaction

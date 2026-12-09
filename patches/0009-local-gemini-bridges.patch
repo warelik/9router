@@ -1,4 +1,4 @@
-From 94550acce25bea81dfeeb84713f53244268b5b1f Mon Sep 17 00:00:00 2001
+From 4f0cf7a8ed8e9fb5a54db210978b6168d6a09196 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH 09/20] Register local Gemini and Antigravity bridges
@@ -162,7 +162,7 @@ index 00000000..b2e9de61
 +  passthroughModels: true,
 +};
 diff --git a/open-sse/providers/registry/index.js b/open-sse/providers/registry/index.js
-index 6f70eaa7..9cb60ca0 100644
+index d092b20a..bd5fd38d 100644
 --- a/open-sse/providers/registry/index.js
 +++ b/open-sse/providers/registry/index.js
 @@ -140,6 +140,8 @@ import p136 from "./bedrock.js";
@@ -174,7 +174,7 @@ index 6f70eaa7..9cb60ca0 100644
  import p140 from "./deepseek-web.js";
  import p143 from "./gemini-web.js";
  import p144 from "./muse-web.js";
-@@ -293,6 +295,8 @@ export default [
+@@ -294,6 +296,8 @@ export default [
    p137,
    p138,
    pAistudio,
@@ -239,10 +239,10 @@ index 39183bfa..fb947bac 100644
      url: "https://api.meta.ai/v1/models",
      method: "GET",
 diff --git a/src/app/api/providers/[id]/test/testUtils.js b/src/app/api/providers/[id]/test/testUtils.js
-index cc8953a0..cf2dfe74 100644
+index 05602000..88418034 100644
 --- a/src/app/api/providers/[id]/test/testUtils.js
 +++ b/src/app/api/providers/[id]/test/testUtils.js
-@@ -804,6 +804,8 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
+@@ -811,6 +811,8 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
        case "agnes":
        case "bai":
        case "aistudio":
@@ -252,10 +252,10 @@ index cc8953a0..cf2dfe74 100644
        case "runcrate":
        case "synthetic": {
 diff --git a/src/app/api/providers/validate/route.js b/src/app/api/providers/validate/route.js
-index 789f93a1..f9899f3b 100644
+index 8983af6c..ed37ec0f 100644
 --- a/src/app/api/providers/validate/route.js
 +++ b/src/app/api/providers/validate/route.js
-@@ -399,6 +399,8 @@ export async function POST(request) {
+@@ -404,6 +404,8 @@ export async function POST(request) {
          }
  
          case "aistudio":

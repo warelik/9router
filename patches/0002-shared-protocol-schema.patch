@@ -1,4 +1,4 @@
-From cf64a27de7560b599e7e6d6c2aaf5252b23f0fad Mon Sep 17 00:00:00 2001
+From af9dcd30117f31f163393a4ce7d46b9d795329e2 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH 02/20] Share protocol schema and runtime configuration
@@ -19,7 +19,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  6 files changed, 136 insertions(+), 20 deletions(-)
 
 diff --git a/open-sse/config/runtimeConfig.js b/open-sse/config/runtimeConfig.js
-index fb25cf26..25bd419c 100644
+index d87e7084..b3e8394c 100644
 --- a/open-sse/config/runtimeConfig.js
 +++ b/open-sse/config/runtimeConfig.js
 @@ -1,3 +1,5 @@
@@ -36,7 +36,7 @@ index fb25cf26..25bd419c 100644
    SERVER_ERROR: 500,
    BAD_GATEWAY: 502,
    SERVICE_UNAVAILABLE: 503,
-@@ -120,9 +123,41 @@ export const GEMINI_NATIVE_TTS_FETCH_TIMEOUT_MS = envMs("GEMINI_NATIVE_TTS_FETCH
+@@ -123,9 +126,41 @@ export const GEMINI_NATIVE_TTS_FETCH_TIMEOUT_MS = envMs("GEMINI_NATIVE_TTS_FETCH
  // Default token limits
  export const DEFAULT_MAX_TOKENS = 64000;
  export const DEFAULT_MIN_TOKENS = 32000;
@@ -78,7 +78,7 @@ index fb25cf26..25bd419c 100644
  // Retry config for 429 responses (legacy - kept for backward compatibility)
  export const RETRY_CONFIG = {
    maxAttempts: 2,
-@@ -152,3 +187,39 @@ export function resolveRetryEntry(entry) {
+@@ -155,3 +190,39 @@ export function resolveRetryEntry(entry) {
  export const SKIP_PATTERNS = [
    "Please write a 5-10 word title for the following conversation:"
  ];
