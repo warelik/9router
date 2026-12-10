@@ -50,6 +50,24 @@ export async function writeStreamError(writer, statusCode, message) {
   await writer.write(encoder.encode(`data: ${JSON.stringify(errorBody)}\n\n`));
 }
 
+function parseGoogleRetryResetMs(bodyText, now = Date.now()) {
+  try {
+    const details = JSON.parse(bodyText)?.error?.details;
+    if (!Array.isArray(details)) return null;
+    for (const detail of details) {
+      const quotaReset = detail?.metadata?.quotaResetTimeStamp;
+      if (quotaReset) {
+        const ms = new Date(quotaReset).getTime();
+        if (Number.isFinite(ms) && ms > now) return ms;
+      }
+      if (detail?.["@type"] !== "type.googleapis.com/google.rpc.RetryInfo") continue;
+      const seconds = Number.parseFloat(detail?.retryDelay);
+      if (Number.isFinite(seconds) && seconds > 0) return now + Math.round(seconds * 1000);
+    }
+  } catch { /* not a Google RPC error body */ }
+  return null;
+}
+
 /**
  * Parse upstream provider error response
  * @param {Response} response - Fetch response from provider
@@ -64,13 +82,17 @@ export async function parseUpstreamError(response, executor = null) {
     bodyText = "";
   }
 
+  const googleResetsAtMs = response.status === 429 ? parseGoogleRetryResetMs(bodyText) : null;
+
   // Let executor-specific parser extract provider-specific fields (e.g. codex resetsAtMs)
   if (executor && typeof executor.parseError === "function") {
     try {
       const parsed = executor.parseError(response, bodyText);
       if (parsed && typeof parsed === "object") {
+        const statusCode = parsed.status || response.status;
         const msg = parsed.message || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
-        return { statusCode: parsed.status || response.status, message: msg, resetsAtMs: parsed.resetsAtMs };
+        const resetsAtMs = parsed.resetsAtMs ?? (statusCode === 429 ? googleResetsAtMs : null) ?? undefined;
+        return { statusCode, message: msg, resetsAtMs };
       }
     } catch { /* fall through to default parsing */ }
   }
@@ -86,7 +108,7 @@ export async function parseUpstreamError(response, executor = null) {
   const messageStr = typeof message === "string" ? message : JSON.stringify(message);
   const finalMessage = messageStr || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
 
-  return { statusCode: response.status, message: finalMessage };
+  return { statusCode: response.status, message: finalMessage, resetsAtMs: googleResetsAtMs ?? undefined };
 }
 
 /**
