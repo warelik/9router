@@ -24,7 +24,7 @@ import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/non
 import { handleForcedSSEToJson } from "../../open-sse/handlers/chatCore/sseToJsonHandler.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
-import { cloakMuseTools } from "../../open-sse/utils/museCloaking.js";
+import { canonicalizeMuseZeroFractionJsonNumbers, cloakMuseTools, normalizeMuseFunctionCallArguments } from "../../open-sse/utils/museCloaking.js";
 import { createStreamController } from "../../open-sse/utils/streamHandler.js";
 
 const MODEL = "muse-wonder-1.0-contributor";
@@ -58,6 +58,23 @@ const frame = event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n
 const parseEvents = wire => wire.split("\n")
   .filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
   .map(line => JSON.parse(line.slice(6)));
+
+describe("Muse function argument number canonicalization", () => {
+  it("rewrites only complete zero fractions outside strings in valid JSON", () => {
+    expect(canonicalizeMuseZeroFractionJsonNumbers(
+      '{"a":1.0,"b":1.50,"c":"1.0","d":[0.00,-2.0],"large":9007199254740993.0,"exponent":1.0e0}'
+    )).toBe('{"a":1,"b":1.50,"c":"1.0","d":[0,-2],"large":9007199254740993,"exponent":1.0e0}');
+    expect(canonicalizeMuseZeroFractionJsonNumbers('{"a":1.0')).toBe('{"a":1.0');
+  });
+
+  it("does not rewrite freeform input carried inside a converted custom tool wrapper", () => {
+    const argumentsText = JSON.stringify({ input: '{"x":1.0}\nshell 30000.0' });
+    const call = { type: "function_call", name: "exec_muse", arguments: argumentsText };
+
+    expect(normalizeMuseFunctionCallArguments(call)).toBe(call);
+    expect(call.arguments).toBe(argumentsText);
+  });
+});
 
 describe("Muse Code request cloaking", () => {
   it("renames Responses declarations, history and forced choice without changing hosted tools or call identity", () => {
@@ -187,6 +204,29 @@ describe("Muse Code non-streaming decloaking", () => {
     expect(call.arguments).toBe('{"Path":"now.txt"}');
   });
 
+  it("canonicalizes zero-fraction numbers in a native Responses call without touching real fractions or strings", async () => {
+    const { toolNameMap } = derive();
+    const upstream = providerBody(toolNameMap);
+    upstream.output[0].arguments = '{"cmd":"echo 1.0","yield_time_ms":30000.0,"ratio":1.5}';
+    const result = await handleNonStreamingResponse({
+      providerResponse: new Response(JSON.stringify(upstream), { status: 200, headers: { "content-type": "application/json" } }),
+      provider: "muse",
+      model: MODEL,
+      sourceFormat: FORMATS.OPENAI_RESPONSES,
+      targetFormat: FORMATS.OPENAI_RESPONSES,
+      body: nativeRequest(),
+      stream: false,
+      requestStartTime: Date.now(),
+      toolNameMap,
+      reqLogger: { logProviderResponse() {}, logConvertedResponse() {} },
+      trackDone() {},
+      appendLog() {},
+    });
+    const body = await result.response.json();
+
+    expect(body.output[0].arguments).toBe('{"cmd":"echo 1.0","yield_time_ms":30000,"ratio":1.5}');
+  });
+
   it("restores a Chat call when the client requested JSON but upstream used SSE", async () => {
     const { toolNameMap } = derive();
     const item = providerBody(toolNameMap).output[0];
@@ -236,9 +276,9 @@ function streamEvents(toolNameMap) {
   ];
 }
 
-async function runStream(sourceFormat, fragmented) {
+async function runStream(sourceFormat, fragmented, overrideEvents = null) {
   const { toolNameMap } = derive();
-  const events = streamEvents(toolNameMap);
+  const events = overrideEvents || streamEvents(toolNameMap);
   const bytes = new TextEncoder().encode(events.map(frame).join(""));
   const chunks = fragmented ? [...bytes].map(byte => Uint8Array.of(byte)) : [bytes];
   const providerResponse = new Response(new ReadableStream({
@@ -278,6 +318,28 @@ describe("Muse Code streaming decloaking", () => {
     });
     expect(raw).not.toContain(upstreamName(toolNameMap, "read_file"));
     expect(events).toEqual(streamEvents(toolNameMap));
+  });
+
+  it.each([false, true])("canonicalizes zero-fraction numbers in streamed Responses arguments (fragmented=%s)", async fragmented => {
+    const { toolNameMap } = derive();
+    const base = streamEvents(toolNameMap);
+    const argumentsText = '{"cmd":"echo 1.0","yield_time_ms":30000.0,"ratio":1.5}';
+    const item = { ...base[2].item, arguments: argumentsText };
+    const numericEvents = [
+      base[0],
+      base[1],
+      { type: "response.function_call_arguments.done", output_index: 0, item_id: item.id, arguments: argumentsText },
+      { ...base[2], item },
+      { ...base[3], response: { ...base[3].response, output: [item] } },
+    ];
+
+    const { raw } = await runStream(FORMATS.OPENAI_RESPONSES, fragmented, numericEvents);
+    const output = parseEvents(raw);
+    const expected = '{"cmd":"echo 1.0","yield_time_ms":30000,"ratio":1.5}';
+
+    expect(output.find(event => event.type === "response.function_call_arguments.done")?.arguments).toBe(expected);
+    expect(output.find(event => event.type === "response.output_item.done")?.item.arguments).toBe(expected);
+    expect(output.find(event => event.type === "response.completed")?.response.output[0].arguments).toBe(expected);
   });
 
   it.each([false, true])("restores translated Chat tool calls (fragmented=%s)", async fragmented => {
