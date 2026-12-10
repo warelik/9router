@@ -20,13 +20,14 @@ import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { classifyClaudeError } from "open-sse/utils/claudeCloaking.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
-import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
+import { handleComboChat, handleFusionChat, detectRequiredCapabilities, sleepAbortable } from "open-sse/services/combo.js";
 import {
   augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy,
   createCapabilityRanker, CAPABILITY_TIER,
 } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS, ACCOUNT_WAIT_DEADLINE_MS } from "open-sse/config/runtimeConfig.js";
+import { ACCOUNT_WAITABLE_STATUSES } from "open-sse/config/errorConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
@@ -284,12 +285,14 @@ export async function handleChat(request, clientRawRequest = null, options = {})
       models: soloAugmented,
       nativeResponseProjection: isNativeGeminiRequest(options) ? getNativeGeminiResponseProjection(clientRawRequest) : null,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, context),
+        (b, m, defer, holdMs) => handleSingleModelChat(b, m, { ...context, deferUnsupported: defer, options: { ...options, holdForMs: holdMs } }),
         adapterAdded
       ),
       log,
       comboName: modelStr,
-      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
+      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings),
+      holdDeadlineAt: options.holdUntil,
+      clientSignal: request?.signal
     });
   }
 
@@ -393,6 +396,11 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
 
 async function handleSingleModelChat(body, modelStr, context, requestedModel = null, inheritedComboSuffix = null) {
   const { clientRawRequest, request, apiKey, comboLookup, path, options } = context;
+  let accountWaitDeadlineAt = Number.isFinite(options.holdUntil) ? options.holdUntil : null;
+  if (Number.isFinite(options.holdForMs)) {
+    const memberDeadline = Date.now() + Math.max(0, options.holdForMs);
+    accountWaitDeadlineAt = accountWaitDeadlineAt == null ? memberDeadline : Math.min(accountWaitDeadlineAt, memberDeadline);
+  }
   if (path?.has(modelStr)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Circular combo reference");
   if (comboLookup && Object.hasOwn(comboLookup, modelStr) && !modelStr.includes("/")) {
     return handleChatCombo(body, modelStr, comboLookup[modelStr], context);
@@ -419,16 +427,40 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   let lastStatus = null;
   let lastHeaders = null;
   let lastNativeResponse = null;
+  const retryableConnectionIds = new Set();
+  let waitedForAccount = false;
 
   while (true) {
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
+      const now = Date.now();
+      const retryAfterMs = credentials?.retryAfter ? new Date(credentials.retryAfter).getTime() : null;
+      const hasRetryableExcludedAccount = [...retryableConnectionIds].some((id) => excludeConnectionIds.has(id));
+      const lockedByWaitableError = credentials?.allRateLimited
+        && (!credentials.lastErrorCode || ACCOUNT_WAITABLE_STATUSES.has(Number(credentials.lastErrorCode)));
+      const canWait = accountWaitDeadlineAt && now < accountWaitDeadlineAt && !request?.signal?.aborted
+        && (lockedByWaitableError || hasRetryableExcludedAccount);
+      if (canWait) {
+        const targetMs = Number.isFinite(retryAfterMs) ? retryAfterMs : now + 1000;
+        const waitMs = Math.min(Math.max(targetMs - now, 250), 2000, accountWaitDeadlineAt - now);
+        if (waitMs > 0) {
+          waitedForAccount = true;
+          log.info("CHAT", `[${provider}/${model}] waiting ${Math.round(waitMs)}ms for a free account (${Math.round((accountWaitDeadlineAt - now) / 1000)}s left)`);
+          await sleepAbortable(waitMs, request?.signal);
+          if (!request?.signal?.aborted && Date.now() < accountWaitDeadlineAt) {
+            for (const id of retryableConnectionIds) excludeConnectionIds.delete(id);
+            continue;
+          }
+        }
+      }
+
       if (lastNativeResponse) return lastNativeResponse;
+      const waitExpired = waitedForAccount && accountWaitDeadlineAt && Date.now() >= accountWaitDeadlineAt;
       if (credentials?.allRateLimited) {
         const errorMsg = lastError || credentials.lastError || "Unavailable";
-        const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
+        const status = waitExpired ? HTTP_STATUS.BAD_GATEWAY : HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
         const response = unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
         return responseErrorForClient(response, options);
@@ -438,7 +470,10 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         return errorResponseForClient(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`, options);
       }
       log.warn("CHAT", "No more accounts available", { provider });
-      return errorResponseForClient(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", options, lastHeaders);
+      const expiredStatus = waitExpired && (lastStatus === 429 || lastStatus === HTTP_STATUS.SERVICE_UNAVAILABLE)
+        ? HTTP_STATUS.BAD_GATEWAY
+        : null;
+      return errorResponseForClient(expiredStatus || lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", options, lastHeaders);
     }
 
     // Account selection shown in the unified "▶" line (acc:...)
@@ -546,9 +581,15 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
 
     // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.
     // Do not persist a modelLock_* for this path.
-    const shouldFallback = provider === "antigravity" && quotaResetMs
-      ? true
-      : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
+    let shouldFallback;
+    if (provider === "antigravity" && quotaResetMs) {
+      shouldFallback = true;
+      retryableConnectionIds.add(credentials.connectionId);
+    } else {
+      const unavailable = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs);
+      shouldFallback = unavailable.shouldFallback;
+      if ((unavailable.cooldownMs || 0) > 0 && ACCOUNT_WAITABLE_STATUSES.has(result.status)) retryableConnectionIds.add(credentials.connectionId);
+    }
 
     if (shouldFallback) {
       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);

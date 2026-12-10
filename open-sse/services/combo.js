@@ -5,6 +5,7 @@
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { classifyClaudeError } from "../utils/claudeCloaking.js";
 import { COMBO_MODEL_WAIT_MS } from "../config/runtimeConfig.js";
+import { ACCOUNT_WAITABLE_STATUSES } from "../config/errorConfig.js";
 import { unavailableResponse } from "../utils/error.js";
 import { CAPABILITY_TIER, createCapabilityRanker } from "./capacityAdapter.js";
 import { parseModel } from "./model.js";
@@ -375,7 +376,7 @@ export function isZeroContentResponse(data, nativeResponseProjection = null) {
  */
 // Sleep that wakes early when the client disconnects, so a combo waiting for
 // a free account never lingers after its caller is gone.
-function sleepAbortable(ms, signal) {
+export function sleepAbortable(ms, signal) {
   if (!(ms > 0)) return Promise.resolve();
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
@@ -407,7 +408,7 @@ export async function handleComboChat({
 }) {
   // True when at least one member failed on its accounts (not on the request):
   // only then can waiting for an account to free up change the outcome.
-  let sawAccountFailure = false;
+  let sawWaitableAccountFailure = false;
   let rotatedModels = models;
   let activeStickyModel = null;
   const stickySessionId = sessionId && (tenant === undefined ? sessionId : tenant ? JSON.stringify([tenant, sessionId]) : null);
@@ -657,8 +658,7 @@ export async function handleComboChat({
       // request-scoped fault must not evict a healthy account from rotation).
       if (requestScoped) {
         log.warn("COMBO", `Model ${modelStr} rejected the request (${result.status}), trying next`, { status: result.status });
-        sawAccountFailure = true;
-      lastError = errorText || String(result.status);
+        lastError = errorText || String(result.status);
         if (!lastStatus) lastStatus = result.status;
         if (!requestScopedResult) requestScopedResult = result;
         continue;
@@ -668,8 +668,9 @@ export async function handleComboChat({
       // cooldown only marks the account unavailable (see checkFallbackError and
       // markAccountUnavailable); it never delays the current request.
 
-      // Fallback to next model
-      sawAccountFailure = true;
+      // Fallback to next model. Only transient exhaustion can become healthy
+      // inside the wait window; permanent credential/config failures must not spin.
+      sawWaitableAccountFailure = sawWaitableAccountFailure || ACCOUNT_WAITABLE_STATUSES.has(result.status);
       lastError = errorText || String(result.status);
       if (!lastStatus) lastStatus = result.status;
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
@@ -685,7 +686,7 @@ export async function handleComboChat({
     // Every member failed on account exhaustion (not on the request itself):
     // wait for the earliest account to free up and pass the member list again
     // instead of returning 429/503, until the wait deadline expires.
-    if (i === rotatedModels.length - 1 && holdDeadlineAt && sawAccountFailure && !clientSignal?.aborted) {
+    if (i === rotatedModels.length - 1 && holdDeadlineAt && sawWaitableAccountFailure && !clientSignal?.aborted) {
       const now = Date.now();
       if (now < holdDeadlineAt) {
         let waitMs = earliestRetryAfter ? new Date(earliestRetryAfter).getTime() - now : 1000;
@@ -693,6 +694,7 @@ export async function handleComboChat({
         log.info("COMBO", `All models busy — waiting ${Math.round(waitMs)}ms before another pass (${Math.round((holdDeadlineAt - now) / 1000)}s left)`);
         await sleepAbortable(waitMs, clientSignal);
         earliestRetryAfter = null;
+        sawWaitableAccountFailure = false;
         i = -1; // restart the member pass
       }
     }
