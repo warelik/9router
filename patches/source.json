@@ -94,6 +94,7 @@
     "tests/unit/gemini-thought-signature-scoping.test.js",
     "tests/unit/gemini-web-no-tools-execute.test.js",
     "tests/unit/gemini-web2api-provider.test.js",
+    "tests/unit/google-retry-info.test.js",
     "tests/unit/kiro-session-replay-compaction.test.js",
     "tests/unit/muse-cloaking.test.js",
     "tests/unit/muse-custom-tools.test.js",

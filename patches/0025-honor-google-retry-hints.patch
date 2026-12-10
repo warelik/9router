@@ -1,0 +1,201 @@
+From 030ecbf5b3c44ee2e9a6b07a40325a6572480385 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Thu, 10 Dec 2026 18:15:54 +0000
+Subject: [PATCH] Honor Google retry hints in upstream errors
+
+AIStudio and other Gemini-wire providers already return a machine-readable
+google.rpc.RetryInfo retryDelay in 429 bodies. Use it as the account reset
+time instead of replacing precise upstream quota guidance with the generic
+short exponential cooldown.
+---
+ open-sse/utils/error.js                  | 26 ++++++++++-
+ tests/unit/combo-hold-production.test.js | 58 ++++++++++++++++++++++++
+ tests/unit/google-retry-info.test.js     | 50 ++++++++++++++++++++
+ 3 files changed, 132 insertions(+), 2 deletions(-)
+ create mode 100644 tests/unit/google-retry-info.test.js
+
+diff --git a/open-sse/utils/error.js b/open-sse/utils/error.js
+index 6992d4a..629c2ca 100644
+--- a/open-sse/utils/error.js
++++ b/open-sse/utils/error.js
+@@ -50,6 +50,24 @@ export async function writeStreamError(writer, statusCode, message) {
+   await writer.write(encoder.encode(`data: ${JSON.stringify(errorBody)}\n\n`));
+ }
+ 
++function parseGoogleRetryResetMs(bodyText, now = Date.now()) {
++  try {
++    const details = JSON.parse(bodyText)?.error?.details;
++    if (!Array.isArray(details)) return null;
++    for (const detail of details) {
++      const quotaReset = detail?.metadata?.quotaResetTimeStamp;
++      if (quotaReset) {
++        const ms = new Date(quotaReset).getTime();
++        if (Number.isFinite(ms) && ms > now) return ms;
++      }
++      if (detail?.["@type"] !== "type.googleapis.com/google.rpc.RetryInfo") continue;
++      const seconds = Number.parseFloat(detail?.retryDelay);
++      if (Number.isFinite(seconds) && seconds > 0) return now + Math.round(seconds * 1000);
++    }
++  } catch { /* not a Google RPC error body */ }
++  return null;
++}
++
+ /**
+  * Parse upstream provider error response
+  * @param {Response} response - Fetch response from provider
+@@ -64,13 +82,17 @@ export async function parseUpstreamError(response, executor = null) {
+     bodyText = "";
+   }
+ 
++  const googleResetsAtMs = response.status === 429 ? parseGoogleRetryResetMs(bodyText) : null;
++
+   // Let executor-specific parser extract provider-specific fields (e.g. codex resetsAtMs)
+   if (executor && typeof executor.parseError === "function") {
+     try {
+       const parsed = executor.parseError(response, bodyText);
+       if (parsed && typeof parsed === "object") {
++        const statusCode = parsed.status || response.status;
+         const msg = parsed.message || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
+-        return { statusCode: parsed.status || response.status, message: msg, resetsAtMs: parsed.resetsAtMs };
++        const resetsAtMs = parsed.resetsAtMs ?? (statusCode === 429 ? googleResetsAtMs : null) ?? undefined;
++        return { statusCode, message: msg, resetsAtMs };
+       }
+     } catch { /* fall through to default parsing */ }
+   }
+@@ -86,7 +108,7 @@ export async function parseUpstreamError(response, executor = null) {
+   const messageStr = typeof message === "string" ? message : JSON.stringify(message);
+   const finalMessage = messageStr || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
+ 
+-  return { statusCode: response.status, message: finalMessage };
++  return { statusCode: response.status, message: finalMessage, resetsAtMs: googleResetsAtMs ?? undefined };
+ }
+ 
+ /**
+diff --git a/tests/unit/combo-hold-production.test.js b/tests/unit/combo-hold-production.test.js
+index 6a070ea..cae688f 100644
+--- a/tests/unit/combo-hold-production.test.js
++++ b/tests/unit/combo-hold-production.test.js
+@@ -176,6 +176,64 @@ describe("production combo account waiting", () => {
+     expect(mocks.handleChatCore).toHaveBeenCalledTimes(2);
+   });
+ 
++  it("does not poll an account whose upstream reset is beyond the member window", async () => {
++    const resetAt = Date.now() + 60_000;
++    const connection = { connectionId: "conn-a", connectionName: "account-a" };
++    let failed = false;
++    mocks.markAccountUnavailable.mockImplementation(async (_id, _status, _error, _provider, _model, resetsAtMs) => ({
++      shouldFallback: true,
++      cooldownMs: resetsAtMs - Date.now(),
++    }));
++    mocks.getProviderCredentials.mockImplementation(async (_provider, _exclude, model) => {
++      if (model === "model-a") {
++        if (failed) {
++          return {
++            allRateLimited: true,
++            retryAfter: new Date(resetAt).toISOString(),
++            retryAfterHuman: "reset after 1m",
++            lastError: "quota exhausted",
++            lastErrorCode: 429,
++          };
++        }
++        return connection;
++      }
++      return { connectionId: `conn-${model}`, connectionName: model };
++    });
++    mocks.handleChatCore
++      .mockImplementationOnce(async () => {
++        failed = true;
++        return {
++          success: false,
++          status: 429,
++          error: "quota exhausted",
++          resetsAtMs: resetAt,
++          response: new Response(JSON.stringify({ error: { message: "quota exhausted" } }), {
++            status: 429,
++            headers: { "Content-Type": "application/json" },
++          }),
++        };
++      })
++      .mockImplementation(async ({ modelInfo }) => ({
++        success: true,
++        response: sse([role, content(`from-${modelInfo.model}`), done]),
++      }));
++
++    const started = Date.now();
++    const result = await handleChat(
++      post({ model: "Main", stream: true, messages: [{ role: "user", content: "hi" }] }),
++      null,
++      { holdUntil: Date.now() + 900 },
++    );
++
++    expect(result.status).toBe(200);
++    await expect(result.text()).resolves.toContain("from-model-b");
++    expect(Date.now() - started).toBeLessThan(500);
++    expect(mocks.handleChatCore.mock.calls.map(([args]) => args.modelInfo.model)).toEqual(["model-a", "model-b"]);
++    expect(mocks.markAccountUnavailable).toHaveBeenCalledWith(
++      "conn-a", 429, "quota exhausted", "openai", "model-a", resetAt,
++    );
++  });
++
+   it("does not wait out permanent account locks", async () => {
+     mocks.getProviderCredentials.mockImplementation(async () => ({
+       allRateLimited: true,
+diff --git a/tests/unit/google-retry-info.test.js b/tests/unit/google-retry-info.test.js
+new file mode 100644
+index 0000000..05a9f2c
+--- /dev/null
++++ b/tests/unit/google-retry-info.test.js
+@@ -0,0 +1,50 @@
++import { describe, expect, it } from "vitest";
++
++import { DefaultExecutor } from "../../open-sse/executors/default.js";
++import { parseUpstreamError } from "../../open-sse/utils/error.js";
++
++const AISTUDIO_DAILY_LIMIT_429 = JSON.stringify({
++  error: {
++    code: 429,
++    message: "All available accounts for model gemini-4-neon are cooling down; Daily limit: You exceeded your current quota. Please retry in 16h7m51s.",
++    status: "RESOURCE_EXHAUSTED",
++    details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "546s" }],
++  },
++});
++
++const jsonResponse = (status, body) => new Response(body, {
++  status,
++  headers: { "content-type": "application/json" },
++});
++
++describe("Google RPC retry hints in upstream errors", () => {
++  it("turns AIStudio RetryInfo.retryDelay into the account reset time", async () => {
++    const startedAt = Date.now();
++    const parsed = await parseUpstreamError(
++      jsonResponse(429, AISTUDIO_DAILY_LIMIT_429),
++      new DefaultExecutor("aistudio"),
++    );
++    const finishedAt = Date.now();
++
++    expect(parsed.statusCode).toBe(429);
++    expect(parsed.resetsAtMs).toBeTypeOf("number");
++    expect(parsed.resetsAtMs - startedAt).toBeGreaterThanOrEqual(546_000);
++    expect(parsed.resetsAtMs - finishedAt).toBeLessThanOrEqual(546_000);
++  });
++
++  it("does not invent a reset time for a plain 429", async () => {
++    const parsed = await parseUpstreamError(jsonResponse(429, JSON.stringify({
++      error: { code: 429, message: "rate limited", status: "RESOURCE_EXHAUSTED" },
++    })));
++
++    expect(parsed.statusCode).toBe(429);
++    expect(parsed.resetsAtMs).toBeUndefined();
++  });
++
++  it("ignores RetryInfo outside a 429 response", async () => {
++    const parsed = await parseUpstreamError(jsonResponse(400, AISTUDIO_DAILY_LIMIT_429));
++
++    expect(parsed.statusCode).toBe(400);
++    expect(parsed.resetsAtMs).toBeUndefined();
++  });
++});
+-- 
+2.55.0
+
