@@ -81,6 +81,7 @@
     "tests/unit/claude-signature-foreign-opaque.test.js",
     "tests/unit/codex-compact-routing.test.js",
     "tests/unit/codex-legacy-item-ids.test.js",
+    "tests/unit/codex-stream-bootstrap.test.js",
     "tests/unit/combo-body-isolation.test.js",
     "tests/unit/combo-hold-deadline.test.js",
     "tests/unit/combo-transient-no-sleep.test.js",
