@@ -21,7 +21,7 @@ const CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS = ["selected model is at capacity", "m
 // Handshake events carry no generated output. Holding them keeps the downstream response
 // uncommitted so an overload rejection inside the 200 stream can fail over to another account.
 const CODEX_SSE_HANDSHAKE_EVENT_TYPES = new Set([
-  "response.created", "response.in_progress", "codex.rate_limits", "codex.response.metadata",
+  "response.created", "response.in_progress", "response.metadata", "codex.rate_limits", "codex.response.metadata",
 ]);
 const CODEX_SSE_BOOTSTRAP_MAX_EVENTS = 16;
 const CODEX_SSE_USER_OUTPUT_PATTERNS = [

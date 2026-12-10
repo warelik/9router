@@ -25,6 +25,7 @@ function sseFrame(event, data, eol = "\n") {
 
 const created = sseFrame("response.created", { type: "response.created", response: { id: "resp_1" } });
 const inProgress = sseFrame("response.in_progress", { type: "response.in_progress", response: { id: "resp_1" } });
+const responseMetadata = sseFrame("response.metadata", { type: "response.metadata", sequence_number: 2 });
 const outputAdded = sseFrame("response.output_item.added", {
   type: "response.output_item.added",
   item: { id: "msg_1", type: "message", role: "assistant", content: [] },
@@ -79,6 +80,15 @@ describe("Codex SSE bootstrap buffering", () => {
 
     expect(response.status).toBe(503);
     expect(base).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats response.metadata as a no-output handshake before an overload", async () => {
+    const executor = new CodexExecutor();
+    mockUpstream(sseResponse(created, inProgress, responseMetadata, overload, failedOverload));
+
+    const { response } = await executor.execute(ARGS);
+
+    expect(response.status).toBe(503);
   });
 
   it("recognizes an overload that shares a chunk with response.created", async () => {
