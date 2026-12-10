@@ -176,6 +176,64 @@ describe("production combo account waiting", () => {
     expect(mocks.handleChatCore).toHaveBeenCalledTimes(2);
   });
 
+  it("does not poll an account whose upstream reset is beyond the member window", async () => {
+    const resetAt = Date.now() + 60_000;
+    const connection = { connectionId: "conn-a", connectionName: "account-a" };
+    let failed = false;
+    mocks.markAccountUnavailable.mockImplementation(async (_id, _status, _error, _provider, _model, resetsAtMs) => ({
+      shouldFallback: true,
+      cooldownMs: resetsAtMs - Date.now(),
+    }));
+    mocks.getProviderCredentials.mockImplementation(async (_provider, _exclude, model) => {
+      if (model === "model-a") {
+        if (failed) {
+          return {
+            allRateLimited: true,
+            retryAfter: new Date(resetAt).toISOString(),
+            retryAfterHuman: "reset after 1m",
+            lastError: "quota exhausted",
+            lastErrorCode: 429,
+          };
+        }
+        return connection;
+      }
+      return { connectionId: `conn-${model}`, connectionName: model };
+    });
+    mocks.handleChatCore
+      .mockImplementationOnce(async () => {
+        failed = true;
+        return {
+          success: false,
+          status: 429,
+          error: "quota exhausted",
+          resetsAtMs: resetAt,
+          response: new Response(JSON.stringify({ error: { message: "quota exhausted" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json" },
+          }),
+        };
+      })
+      .mockImplementation(async ({ modelInfo }) => ({
+        success: true,
+        response: sse([role, content(`from-${modelInfo.model}`), done]),
+      }));
+
+    const started = Date.now();
+    const result = await handleChat(
+      post({ model: "Main", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      null,
+      { holdUntil: Date.now() + 900 },
+    );
+
+    expect(result.status).toBe(200);
+    await expect(result.text()).resolves.toContain("from-model-b");
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(mocks.handleChatCore.mock.calls.map(([args]) => args.modelInfo.model)).toEqual(["model-a", "model-b"]);
+    expect(mocks.markAccountUnavailable).toHaveBeenCalledWith(
+      "conn-a", 429, "quota exhausted", "openai", "model-a", resetAt,
+    );
+  });
+
   it("does not wait out permanent account locks", async () => {
     mocks.getProviderCredentials.mockImplementation(async () => ({
       allRateLimited: true,
