@@ -85,4 +85,22 @@ describe("combo account wait is driven by holdDeadlineAt only", () => {
     expect(Date.now() - started).toBeLessThan(1500);
     expect(calls.length).toBeGreaterThanOrEqual(2);
   });
+
+  it("with a live deadline, permanent member failures are not re-passed", async () => {
+    const calls = [];
+    const handleSingleModel = async (_body, modelStr) => {
+      calls.push(modelStr);
+      return resultFor(404, false);
+    };
+    const started = Date.now();
+    await handleComboChat({
+      body: { model: "combo", messages: [{ role: "user", content: "hi" }] },
+      models: ["p/a", "p/b"],
+      handleSingleModel,
+      log,
+      holdDeadlineAt: Date.now() + 900,
+    });
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(calls).toEqual(["p/a", "p/b"]);
+  });
 });
