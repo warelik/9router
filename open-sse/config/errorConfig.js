@@ -46,6 +46,10 @@ export const RATE_LIMIT_COOLDOWN_DIVISOR = 3;
 
 export const TRANSIENT_COOLDOWN_MS = 30 * 1000;
 
+// Account-lock causes worth polling inside a request wait window. Authentication,
+// permission, missing-model and request-shape locks do not recover by waiting.
+export const ACCOUNT_WAITABLE_STATUSES = new Set([429, 502, 503, 504]);
+
 // Hard cap for provider-reported rate limit cooldown (e.g. codex resets_at can be 5-6h)
 export const MAX_RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
 
