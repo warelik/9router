@@ -272,6 +272,85 @@ export function extractMuseCustomInput(argumentsText) {
   return argumentsText;
 }
 
+const JSON_NUMBER_PATTERN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+
+// Meta writes integral values for "type":"number" as 30000.0, which strict integer decoders reject even though JSON treats 30000.0 and 30000 as the same number.
+export function canonicalizeMuseZeroFractionJsonNumbers(text) {
+  if (typeof text !== "string" || !text.includes(".0")) return text;
+  try { JSON.parse(text); } catch { return text; }
+
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length;) {
+    const char = text[i];
+    if (inString) {
+      out += char;
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      i += 1;
+      continue;
+    }
+    if (char === '"') {
+      out += char;
+      inString = true;
+      i += 1;
+      continue;
+    }
+    if (char === "-" || (char >= "0" && char <= "9")) {
+      JSON_NUMBER_PATTERN.lastIndex = i;
+      const match = JSON_NUMBER_PATTERN.exec(text);
+      if (match) {
+        let token = match[0];
+        if (!/[eE]/.test(token)) {
+          const dot = token.indexOf(".");
+          if (dot > 0 && /^0+$/.test(token.slice(dot + 1))) token = token.slice(0, dot);
+        }
+        out += token;
+        i += match[0].length;
+        continue;
+      }
+    }
+    out += char;
+    i += 1;
+  }
+  return out;
+}
+
+/** Copy a Responses payload with complete Muse function arguments canonicalized; unchanged payloads are returned by identity. */
+export function normalizeMuseFunctionCallArguments(payload) {
+  if (!payload || typeof payload !== "object") return payload;
+  if (Array.isArray(payload)) {
+    let changed = false;
+    const out = payload.map(item => {
+      const normalized = normalizeMuseFunctionCallArguments(item);
+      changed = changed || normalized !== item;
+      return normalized;
+    });
+    return changed ? out : payload;
+  }
+
+  let out = payload;
+  const put = (key, value) => {
+    if (out === payload) out = { ...payload };
+    out[key] = value;
+  };
+  if ((payload.type === RESPONSES_ITEM.FUNCTION_CALL || payload.type === "response.function_call_arguments.done")
+    && typeof payload.arguments === "string") {
+    const normalized = canonicalizeMuseZeroFractionJsonNumbers(payload.arguments);
+    if (normalized !== payload.arguments) put("arguments", normalized);
+  }
+  for (const key of ["output", "item", "response", "data"]) {
+    const value = payload[key];
+    if (value && typeof value === "object") {
+      const normalized = normalizeMuseFunctionCallArguments(value);
+      if (normalized !== value) put(key, normalized);
+    }
+  }
+  return out;
+}
+
 /** True when a function_call item is one of the converted custom tools. */
 export function isMuseCustomToolCall(item, customToolNames) {
   if (item?.type !== RESPONSES_ITEM.FUNCTION_CALL || typeof item.name !== "string") return false;
