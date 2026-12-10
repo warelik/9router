@@ -11,7 +11,7 @@ import {
   isValidNativeGeminiResponse,
 } from "./streamHelpers.js";
 import { restoreToolNames } from "./opencodeFingerprint.js";
-import { convertMuseCustomStreamEvent, restoreMuseNamespaceCalls } from "./museCloaking.js";
+import { convertMuseCustomStreamEvent, normalizeMuseFunctionCallArguments, restoreMuseNamespaceCalls } from "./museCloaking.js";
 import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
 
@@ -423,6 +423,7 @@ export function createSSEStream(options = {}) {
           let injectedUsage = false;
           let responsesTerminal = false;
           let customConverted = false;
+          let museArgumentsNormalized = false;
 
           // Upstream already sent the sentinel; flush() must not append a second one.
           if (trimmed.startsWith("data:") && trimmed.slice(5).trim() === "[DONE]") streamDoneSent = true;
@@ -438,7 +439,14 @@ export function createSSEStream(options = {}) {
               // chunk reaches the client.
               const toolCallIdFixed = ensureStreamToolCallIds(parsed, seenToolCallIds);
 
-              if (musePassthrough) restoreMuseNamespaceCalls(parsed, toolNameMap);
+              if (musePassthrough) {
+                restoreMuseNamespaceCalls(parsed, toolNameMap);
+                const normalized = normalizeMuseFunctionCallArguments(parsed);
+                if (normalized !== parsed) {
+                  parsed = normalized;
+                  museArgumentsNormalized = true;
+                }
+              }
 
               // Converted Muse custom calls: argument deltas are buffered
               // (event dropped together with its held `event:` line), and a
@@ -564,7 +572,7 @@ export function createSSEStream(options = {}) {
                 parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
                 output = `data: ${JSON.stringify(parsed)}\n`;
                 injectedUsage = true;
-              } else if (idFixed || fieldsInjected || toolCallIdFixed || toolNameRestored || customConverted) {
+              } else if (idFixed || fieldsInjected || toolCallIdFixed || toolNameRestored || customConverted || museArgumentsNormalized) {
                 output = `data: ${JSON.stringify(parsed)}\n`;
                 injectedUsage = true;
               }
@@ -601,8 +609,9 @@ export function createSSEStream(options = {}) {
         // Translate mode
         if (!trimmed) continue;
 
-        const parsed = parseSSELine(trimmed, targetFormat);
+        let parsed = parseSSELine(trimmed, targetFormat);
         if (!parsed) continue;
+        if (provider === "muse") parsed = normalizeMuseFunctionCallArguments(parsed);
 
         // Responses API same-format passthrough: preserve event framing + track terminal state
         const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;
