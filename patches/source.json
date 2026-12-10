@@ -84,6 +84,7 @@
     "tests/unit/codex-stream-bootstrap.test.js",
     "tests/unit/combo-body-isolation.test.js",
     "tests/unit/combo-hold-deadline.test.js",
+    "tests/unit/combo-hold-production.test.js",
     "tests/unit/combo-transient-no-sleep.test.js",
     "tests/unit/deepseek-web-history-window.test.js",
     "tests/unit/docker-publish-source-recipe.test.js",

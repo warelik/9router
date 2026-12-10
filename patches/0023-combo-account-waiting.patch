@@ -1,0 +1,492 @@
+From f1cbcfc7c11e35fc7394ca36350f0823f9273f26 Mon Sep 17 00:00:00 2001
+From: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:56:45 +0000
+Subject: [PATCH 23/23] Wire combo account waiting into chat routing
+
+ACCOUNT_WAIT_DEADLINE_MS and COMBO_MODEL_WAIT_MS existed in configuration and combo internals, but production chat routing never passed the deadline, abort signal or per-member hold into account selection. Wire the full path, poll only transient account exhaustion, keep permanent credential failures immediate, and cover the production fallback regression.
+---
+ open-sse/config/errorConfig.js           |   4 +
+ open-sse/services/combo.js               |  17 +--
+ src/sse/handlers/chat.js                 |  74 ++++++++--
+ tests/unit/combo-hold-deadline.test.js   |  18 +++
+ tests/unit/combo-hold-production.test.js | 171 +++++++++++++++++++++++
+ 5 files changed, 263 insertions(+), 21 deletions(-)
+ create mode 100644 tests/unit/combo-hold-production.test.js
+
+diff --git a/open-sse/config/errorConfig.js b/open-sse/config/errorConfig.js
+index e04a70f..3536d13 100644
+--- a/open-sse/config/errorConfig.js
++++ b/open-sse/config/errorConfig.js
+@@ -46,6 +46,10 @@ export const RATE_LIMIT_COOLDOWN_DIVISOR = 3;
+ 
+ export const TRANSIENT_COOLDOWN_MS = 30 * 1000;
+ 
++// Account-lock causes worth polling inside a request wait window. Authentication,
++// permission, missing-model and request-shape locks do not recover by waiting.
++export const ACCOUNT_WAITABLE_STATUSES = new Set([429, 502, 503, 504]);
++
+ // Hard cap for provider-reported rate limit cooldown (e.g. codex resets_at can be 5-6h)
+ export const MAX_RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
+ 
+diff --git a/open-sse/services/combo.js b/open-sse/services/combo.js
+index d7a2adc..aa6fd0a 100644
+--- a/open-sse/services/combo.js
++++ b/open-sse/services/combo.js
+@@ -5,6 +5,7 @@
+ import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
+ import { classifyClaudeError } from "../utils/claudeCloaking.js";
+ import { COMBO_MODEL_WAIT_MS } from "../config/runtimeConfig.js";
++import { ACCOUNT_WAITABLE_STATUSES } from "../config/errorConfig.js";
+ import { unavailableResponse } from "../utils/error.js";
+ import { getCapabilitiesForModel } from "../providers/capabilities.js";
+ import { parseModel } from "./model.js";
+@@ -365,7 +366,7 @@ export function isZeroContentResponse(data, nativeResponseProjection = null) {
+  */
+ // Sleep that wakes early when the client disconnects, so a combo waiting for
+ // a free account never lingers after its caller is gone.
+-function sleepAbortable(ms, signal) {
++export function sleepAbortable(ms, signal) {
+   if (!(ms > 0)) return Promise.resolve();
+   return new Promise((resolve) => {
+     const timer = setTimeout(resolve, ms);
+@@ -394,7 +395,7 @@ export async function handleComboChat({
+ }) {
+   // True when at least one member failed on its accounts (not on the request):
+   // only then can waiting for an account to free up change the outcome.
+-  let sawAccountFailure = false;
++  let sawWaitableAccountFailure = false;
+   let rotatedModels = models;
+   let activeStickyModel = null;
+   const stickySessionId = sessionId && (tenant === undefined ? sessionId : tenant ? JSON.stringify([tenant, sessionId]) : null);
+@@ -639,8 +640,7 @@ export async function handleComboChat({
+       // request-scoped fault must not evict a healthy account from rotation).
+       if (requestScoped) {
+         log.warn("COMBO", `Model ${modelStr} rejected the request (${result.status}), trying next`, { status: result.status });
+-        sawAccountFailure = true;
+-      lastError = errorText || String(result.status);
++        lastError = errorText || String(result.status);
+         if (!lastStatus) lastStatus = result.status;
+         if (!requestScopedResult) requestScopedResult = result;
+         continue;
+@@ -650,8 +650,9 @@ export async function handleComboChat({
+       // cooldown only marks the account unavailable (see checkFallbackError and
+       // markAccountUnavailable); it never delays the current request.
+ 
+-      // Fallback to next model
+-      sawAccountFailure = true;
++      // Fallback to next model. Only transient exhaustion can become healthy
++      // inside the wait window; permanent credential/config failures must not spin.
++      sawWaitableAccountFailure = sawWaitableAccountFailure || ACCOUNT_WAITABLE_STATUSES.has(result.status);
+       lastError = errorText || String(result.status);
+       if (!lastStatus) lastStatus = result.status;
+       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
+@@ -660,7 +661,6 @@ export async function handleComboChat({
+       if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
+         clearStickyComboSession(comboName, stickySessionId);
+       }
+-      sawAccountFailure = true;
+       lastError = error.message || String(error);
+       if (!lastStatus) lastStatus = 500;
+       log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
+@@ -669,7 +669,7 @@ export async function handleComboChat({
+     // Every member failed on account exhaustion (not on the request itself):
+     // wait for the earliest account to free up and pass the member list again
+     // instead of returning 429/503, until the wait deadline expires.
+-    if (i === rotatedModels.length - 1 && holdDeadlineAt && sawAccountFailure && !clientSignal?.aborted) {
++    if (i === rotatedModels.length - 1 && holdDeadlineAt && sawWaitableAccountFailure && !clientSignal?.aborted) {
+       const now = Date.now();
+       if (now < holdDeadlineAt) {
+         let waitMs = earliestRetryAfter ? new Date(earliestRetryAfter).getTime() - now : 1000;
+@@ -677,6 +677,7 @@ export async function handleComboChat({
+         log.info("COMBO", `All models busy — waiting ${Math.round(waitMs)}ms before another pass (${Math.round((holdDeadlineAt - now) / 1000)}s left)`);
+         await sleepAbortable(waitMs, clientSignal);
+         earliestRetryAfter = null;
++        sawWaitableAccountFailure = false;
+         i = -1; // restart the member pass
+       }
+     }
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index 601db67..e98a006 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -19,10 +19,11 @@ import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
+ import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+ import { classifyClaudeError } from "open-sse/utils/claudeCloaking.js";
+ import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
+-import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
++import { handleComboChat, handleFusionChat, detectRequiredCapabilities, sleepAbortable } from "open-sse/services/combo.js";
+ import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
+ import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
+ import { HTTP_STATUS, ACCOUNT_WAIT_DEADLINE_MS } from "open-sse/config/runtimeConfig.js";
++import { ACCOUNT_WAITABLE_STATUSES } from "open-sse/config/errorConfig.js";
+ import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
+ import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
+ import * as log from "../utils/logger.js";
+@@ -282,7 +283,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+       models: augmentedModels,
+       nativeResponseProjection: isNativeGeminiRequest(options) ? getNativeGeminiResponseProjection(clientRawRequest) : null,
+       handleSingleModel: withCapacityAdapterStripping(
+-        (b, m) => handleSingleModelChat(
++        (b, m, holdMs) => handleSingleModelChat(
+           b,
+           m,
+           clientRawRequest,
+@@ -290,7 +291,8 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+           apiKey,
+           null,
+           options,
+-          adapterAdded.includes(m) ? null : comboSuffix
++          adapterAdded.includes(m) ? null : comboSuffix,
++          holdMs
+         ),
+         adapterAdded
+       ),
+@@ -298,6 +300,8 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+       comboName,
+       comboStrategy,
+       comboStickyLimit,
++      holdDeadlineAt: options.holdUntil,
++      clientSignal: request?.signal,
+       sessionId,
+       tenant: serverPartsTenant,
+       smartPolicy: comboCfg.smartPolicy || "smart",
+@@ -325,12 +329,14 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+       models: soloAugmented,
+       nativeResponseProjection: isNativeGeminiRequest(options) ? getNativeGeminiResponseProjection(clientRawRequest) : null,
+       handleSingleModel: withCapacityAdapterStripping(
+-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, options),
++        (b, m, holdMs) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, options, null, holdMs),
+         adapterAdded
+       ),
+       log,
+       comboName: modelStr,
+-      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
++      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings),
++      holdDeadlineAt: options.holdUntil,
++      clientSignal: request?.signal
+     });
+   }
+ 
+@@ -340,7 +346,13 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+ /**
+  * Handle single model chat request
+  */
+-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, options = {}, inheritedComboSuffix = null) {
++async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, options = {}, inheritedComboSuffix = null, holdMs = null) {
++  // A combo member gets the tighter of its per-model share and the request-wide deadline.
++  let accountWaitDeadlineAt = Number.isFinite(options?.holdUntil) ? options.holdUntil : null;
++  if (Number.isFinite(holdMs)) {
++    const memberDeadline = Date.now() + Math.max(0, holdMs);
++    accountWaitDeadlineAt = accountWaitDeadlineAt == null ? memberDeadline : Math.min(accountWaitDeadlineAt, memberDeadline);
++  }
+   const modelInfo = await getModelInfo(modelStr);
+ 
+   // If provider is null, this might be a combo name - check and handle
+@@ -392,7 +404,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+         models: augmentedModels,
+         nativeResponseProjection: isNativeGeminiRequest(options) ? getNativeGeminiResponseProjection(clientRawRequest) : null,
+         handleSingleModel: withCapacityAdapterStripping(
+-          (b, m) => handleSingleModelChat(
++          (b, m, holdMs) => handleSingleModelChat(
+             b,
+             m,
+             clientRawRequest,
+@@ -400,7 +412,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+             apiKey,
+             null,
+             options,
+-            adapterAdded.includes(m) ? null : comboSuffix
++            adapterAdded.includes(m) ? null : comboSuffix,
++            holdMs
+           ),
+           adapterAdded
+         ),
+@@ -408,6 +421,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+         comboName,
+         comboStrategy,
+         comboStickyLimit,
++        holdDeadlineAt: accountWaitDeadlineAt,
++        clientSignal: request?.signal,
+         sessionId: nestedSessionId,
+         tenant: options.serverPartsTenant,
+         smartPolicy: comboCfg.smartPolicy || "smart",
+@@ -441,16 +456,40 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+   let lastStatus = null;
+   let lastHeaders = null;
+   let lastNativeResponse = null;
++  const retryableConnectionIds = new Set();
++  let waitedForAccount = false;
+ 
+   while (true) {
+     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+ 
+     // All accounts unavailable
+     if (!credentials || credentials.allRateLimited) {
++      const now = Date.now();
++      const retryAfterMs = credentials?.retryAfter ? new Date(credentials.retryAfter).getTime() : null;
++      const hasRetryableExcludedAccount = [...retryableConnectionIds].some((id) => excludeConnectionIds.has(id));
++      const lockedByWaitableError = credentials?.allRateLimited
++        && (!credentials.lastErrorCode || ACCOUNT_WAITABLE_STATUSES.has(Number(credentials.lastErrorCode)));
++      const canWait = accountWaitDeadlineAt && now < accountWaitDeadlineAt && !request?.signal?.aborted
++        && (lockedByWaitableError || hasRetryableExcludedAccount);
++      if (canWait) {
++        const targetMs = Number.isFinite(retryAfterMs) ? retryAfterMs : now + 1000;
++        const waitMs = Math.min(Math.max(targetMs - now, 250), 2000, accountWaitDeadlineAt - now);
++        if (waitMs > 0) {
++          waitedForAccount = true;
++          log.info("CHAT", `[${provider}/${model}] waiting ${Math.round(waitMs)}ms for a free account (${Math.round((accountWaitDeadlineAt - now) / 1000)}s left)`);
++          await sleepAbortable(waitMs, request?.signal);
++          if (!request?.signal?.aborted && Date.now() < accountWaitDeadlineAt) {
++            for (const id of retryableConnectionIds) excludeConnectionIds.delete(id);
++            continue;
++          }
++        }
++      }
++
+       if (lastNativeResponse) return lastNativeResponse;
++      const waitExpired = waitedForAccount && accountWaitDeadlineAt && Date.now() >= accountWaitDeadlineAt;
+       if (credentials?.allRateLimited) {
+         const errorMsg = lastError || credentials.lastError || "Unavailable";
+-        const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
++        const status = waitExpired ? HTTP_STATUS.BAD_GATEWAY : HTTP_STATUS.SERVICE_UNAVAILABLE;
+         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+         const response = unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
+         return responseErrorForClient(response, options);
+@@ -460,7 +499,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+         return errorResponseForClient(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`, options);
+       }
+       log.warn("CHAT", "No more accounts available", { provider });
+-      return errorResponseForClient(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", options, lastHeaders);
++      const expiredStatus = waitExpired && (lastStatus === 429 || lastStatus === HTTP_STATUS.SERVICE_UNAVAILABLE)
++        ? HTTP_STATUS.BAD_GATEWAY
++        : null;
++      return errorResponseForClient(expiredStatus || lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", options, lastHeaders);
+     }
+ 
+     // Account selection shown in the unified "▶" line (acc:...)
+@@ -564,9 +606,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+ 
+     // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.
+     // Do not persist a modelLock_* for this path.
+-    const shouldFallback = provider === "antigravity" && quotaResetMs
+-      ? true
+-      : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
++    let shouldFallback;
++    if (provider === "antigravity" && quotaResetMs) {
++      shouldFallback = true;
++      retryableConnectionIds.add(credentials.connectionId);
++    } else {
++      const unavailable = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs);
++      shouldFallback = unavailable.shouldFallback;
++      if ((unavailable.cooldownMs || 0) > 0 && ACCOUNT_WAITABLE_STATUSES.has(result.status)) retryableConnectionIds.add(credentials.connectionId);
++    }
+ 
+     if (shouldFallback) {
+       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
+diff --git a/tests/unit/combo-hold-deadline.test.js b/tests/unit/combo-hold-deadline.test.js
+index 50cd690..53a1a92 100644
+--- a/tests/unit/combo-hold-deadline.test.js
++++ b/tests/unit/combo-hold-deadline.test.js
+@@ -85,4 +85,22 @@ describe("combo account wait is driven by holdDeadlineAt only", () => {
+     expect(Date.now() - started).toBeLessThan(1500);
+     expect(calls.length).toBeGreaterThanOrEqual(2);
+   });
++
++  it("with a live deadline, permanent member failures are not re-passed", async () => {
++    const calls = [];
++    const handleSingleModel = async (_body, modelStr) => {
++      calls.push(modelStr);
++      return resultFor(404, false);
++    };
++    const started = Date.now();
++    await handleComboChat({
++      body: { model: "combo", messages: [{ role: "user", content: "hi" }] },
++      models: ["p/a", "p/b"],
++      handleSingleModel,
++      log,
++      holdDeadlineAt: Date.now() + 900,
++    });
++    expect(Date.now() - started).toBeLessThan(500);
++    expect(calls).toEqual(["p/a", "p/b"]);
++  });
+ });
+diff --git a/tests/unit/combo-hold-production.test.js b/tests/unit/combo-hold-production.test.js
+new file mode 100644
+index 0000000..2f9cf9c
+--- /dev/null
++++ b/tests/unit/combo-hold-production.test.js
+@@ -0,0 +1,171 @@
++// Production wiring for the combo account-wait contract: handleChat must hand its
++// deadline/abort signal to the real combo and the combo's per-member hold must reach
++// single-model account selection. Otherwise an exhausted first member falls through
++// to the next model immediately, exactly as if ACCOUNT_WAIT_DEADLINE_MS were unset.
++import { describe, expect, it, vi, beforeEach } from "vitest";
++
++process.env.COMBO_MODEL_WAIT_MS = "1000";
++
++const fx = vi.hoisted(() => ({
++  combos: [{ id: "c1", name: "Main", models: ["openai/model-a", "openai/model-b"] }],
++}));
++const mocks = vi.hoisted(() => ({
++  getProviderCredentials: vi.fn(),
++  handleChatCore: vi.fn(),
++  markAccountUnavailable: vi.fn(),
++}));
++
++vi.mock("@/lib/localDb", () => ({
++  getSettings: async () => ({ requireApiKey: false, comboStrategy: "fallback" }),
++  getModelAliases: async () => ({}),
++  getComboByName: async (name) => fx.combos.find((c) => c.name === name) || null,
++  getProviderNodes: async () => [],
++  getCombos: async () => fx.combos,
++  getProviderConnections: async () => [],
++  getProviderConnectionById: async () => null,
++  getCustomModels: async () => [],
++}));
++vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
++vi.mock("@/lib/db/repos/combosRepo.js", () => ({ getCombos: async () => fx.combos }));
++vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeyByKey: async () => null }));
++vi.mock("@/lib/usageDb.js", () => ({ saveRequestUsage: vi.fn() }));
++vi.mock("@/sse/services/auth.js", () => ({
++  getProviderCredentials: mocks.getProviderCredentials,
++  markAccountUnavailable: mocks.markAccountUnavailable,
++  clearAccountError: vi.fn(),
++  extractApiKey: () => null,
++  isValidApiKey: async () => false,
++}));
++vi.mock("@/sse/services/tokenRefresh.js", () => ({
++  checkAndRefreshToken: async (_provider, credentials) => credentials,
++  updateProviderCredentials: vi.fn(),
++}));
++vi.mock("open-sse/handlers/chatCore.js", () => ({ handleChatCore: mocks.handleChatCore }));
++
++const { handleChat } = await import("../../src/sse/handlers/chat.js");
++
++const enc = new TextEncoder();
++const sse = (frames) => new Response(new ReadableStream({
++  start(controller) {
++    for (const frame of frames) controller.enqueue(enc.encode(frame));
++    controller.close();
++  },
++}), { status: 200, headers: { "Content-Type": "text/event-stream" } });
++const role = 'data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n';
++const content = (text) => `data: {"id":"x","choices":[{"index":0,"delta":{"content":"${text}"},"finish_reason":null}]}\n\n`;
++const done = "data: [DONE]\n\n";
++
++function post(body) {
++  return new Request("http://localhost/v1/chat/completions", {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(body),
++  });
++}
++
++beforeEach(() => {
++  vi.clearAllMocks();
++  mocks.markAccountUnavailable.mockResolvedValue({ shouldFallback: false, cooldownMs: 0 });
++  mocks.handleChatCore.mockImplementation(async ({ modelInfo }) => ({
++    success: true,
++    response: sse([role, content(`from-${modelInfo.model}`), done]),
++  }));
++});
++
++describe("production combo account waiting", () => {
++  it("waits for the first member's account instead of falling through to the next member", async () => {
++    const unlockAt = Date.now() + 250;
++    mocks.getProviderCredentials.mockImplementation(async (_provider, _exclude, model) => {
++      if (model === "model-a" && Date.now() < unlockAt) {
++        return {
++          allRateLimited: true,
++          retryAfter: new Date(unlockAt).toISOString(),
++          retryAfterHuman: "reset after 1s",
++          lastError: "account exhausted",
++        };
++      }
++      return { connectionId: `conn-${model}`, connectionName: model };
++    });
++
++    const started = Date.now();
++    const result = await handleChat(
++      post({ model: "Main", stream: true, messages: [{ role: "user", content: "hi" }] }),
++      null,
++      { holdUntil: Date.now() + 900 },
++    );
++
++    expect(result.status).toBe(200);
++    await expect(result.text()).resolves.toContain("from-model-a");
++    expect(Date.now() - started).toBeGreaterThanOrEqual(200);
++    expect(mocks.handleChatCore.mock.calls.map(([args]) => args.modelInfo.model)).toEqual(["model-a"]);
++  });
++
++  it("retries a transiently failed account after its cooldown", async () => {
++    const unlockAt = Date.now() + 250;
++    const connection = { connectionId: "conn-a", connectionName: "account-a" };
++    let failed = false;
++    mocks.markAccountUnavailable.mockResolvedValue({ shouldFallback: true, cooldownMs: 250 });
++    mocks.getProviderCredentials.mockImplementation(async () => {
++      if (failed && Date.now() < unlockAt) {
++        return {
++          allRateLimited: true,
++          retryAfter: new Date(unlockAt).toISOString(),
++          retryAfterHuman: "reset after 1s",
++          lastError: "overloaded",
++          lastErrorCode: 503,
++        };
++      }
++      return connection;
++    });
++    mocks.handleChatCore
++      .mockImplementationOnce(async () => {
++        failed = true;
++        return {
++          success: false,
++          status: 503,
++          error: "overloaded",
++          response: new Response(JSON.stringify({ error: { message: "overloaded" } }), {
++            status: 503,
++            headers: { "Content-Type": "application/json" },
++          }),
++        };
++      })
++      .mockImplementation(async ({ modelInfo }) => ({
++        success: true,
++        response: sse([role, content(`from-${modelInfo.model}`), done]),
++      }));
++
++    const started = Date.now();
++    const result = await handleChat(
++      post({ model: "openai/model-a", stream: true, messages: [{ role: "user", content: "hi" }] }),
++      null,
++      { holdUntil: Date.now() + 900 },
++    );
++
++    expect(result.status).toBe(200);
++    await expect(result.text()).resolves.toContain("from-model-a");
++    expect(Date.now() - started).toBeGreaterThanOrEqual(200);
++    expect(mocks.handleChatCore).toHaveBeenCalledTimes(2);
++  });
++
++  it("does not wait out permanent account locks", async () => {
++    mocks.getProviderCredentials.mockImplementation(async () => ({
++      allRateLimited: true,
++      retryAfter: new Date(Date.now() + 60_000).toISOString(),
++      retryAfterHuman: "reset after 1m",
++      lastError: "invalid api key",
++      lastErrorCode: 401,
++    }));
++
++    const started = Date.now();
++    const result = await handleChat(
++      post({ model: "openai/model-a", stream: true, messages: [{ role: "user", content: "hi" }] }),
++      null,
++      { holdUntil: Date.now() + 900 },
++    );
++
++    expect(result.status).toBe(503);
++    expect(Date.now() - started).toBeLessThan(500);
++    expect(mocks.handleChatCore).not.toHaveBeenCalled();
++  });
++});
+-- 
+2.55.0
+
