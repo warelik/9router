@@ -1,0 +1,68 @@
+From b7b119ed74782d44eac30f23491c1ea3d4ed46ba Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Thu, 10 Dec 2026 17:55:25 +0000
+Subject: [PATCH 24/24] Skip futile combo account waits
+
+A combo member must not spend its bounded hold window waiting for an account whose earliest unlock is already beyond that window. Return the member failure immediately so fallback reaches the next provider; short unlocks still wait as before.
+---
+ src/sse/handlers/chat.js                 |  3 ++-
+ tests/unit/combo-hold-production.test.js | 28 ++++++++++++++++++++++++
+ 2 files changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index e98a006..39e5504 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -469,8 +469,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+       const hasRetryableExcludedAccount = [...retryableConnectionIds].some((id) => excludeConnectionIds.has(id));
+       const lockedByWaitableError = credentials?.allRateLimited
+         && (!credentials.lastErrorCode || ACCOUNT_WAITABLE_STATUSES.has(Number(credentials.lastErrorCode)));
++      const unlockInsideDeadline = !Number.isFinite(retryAfterMs) || retryAfterMs <= accountWaitDeadlineAt;
+       const canWait = accountWaitDeadlineAt && now < accountWaitDeadlineAt && !request?.signal?.aborted
+-        && (lockedByWaitableError || hasRetryableExcludedAccount);
++        && unlockInsideDeadline && (lockedByWaitableError || hasRetryableExcludedAccount);
+       if (canWait) {
+         const targetMs = Number.isFinite(retryAfterMs) ? retryAfterMs : now + 1000;
+         const waitMs = Math.min(Math.max(targetMs - now, 250), 2000, accountWaitDeadlineAt - now);
+diff --git a/tests/unit/combo-hold-production.test.js b/tests/unit/combo-hold-production.test.js
+index 2f9cf9c..6a070ea 100644
+--- a/tests/unit/combo-hold-production.test.js
++++ b/tests/unit/combo-hold-production.test.js
+@@ -100,6 +100,34 @@ describe("production combo account waiting", () => {
+     expect(mocks.handleChatCore.mock.calls.map(([args]) => args.modelInfo.model)).toEqual(["model-a"]);
+   });
+ 
++  it("moves to the next member at once when the earliest unlock is beyond the member window", async () => {
++    const unlockAt = Date.now() + 60_000;
++    mocks.getProviderCredentials.mockImplementation(async (_provider, _exclude, model) => {
++      if (model === "model-a") {
++        return {
++          allRateLimited: true,
++          retryAfter: new Date(unlockAt).toISOString(),
++          retryAfterHuman: "reset after 1m",
++          lastError: "account exhausted",
++          lastErrorCode: 429,
++        };
++      }
++      return { connectionId: `conn-${model}`, connectionName: model };
++    });
++
++    const started = Date.now();
++    const result = await handleChat(
++      post({ model: "Main", stream: true, messages: [{ role: "user", content: "hi" }] }),
++      null,
++      { holdUntil: Date.now() + 900 },
++    );
++
++    expect(result.status).toBe(200);
++    await expect(result.text()).resolves.toContain("from-model-b");
++    expect(Date.now() - started).toBeLessThan(500);
++    expect(mocks.handleChatCore.mock.calls.map(([args]) => args.modelInfo.model)).toEqual(["model-b"]);
++  });
++
+   it("retries a transiently failed account after its cooldown", async () => {
+     const unlockAt = Date.now() + 250;
+     const connection = { connectionId: "conn-a", connectionName: "account-a" };
+-- 
+2.55.0
+
