@@ -357,14 +357,12 @@ export class CodexExecutor extends BaseExecutor {
     // Reuses 503 retry config — same semantic: upstream temporarily unavailable
     const retryConfig = { ...DEFAULT_RETRY_CONFIG, ...this.config.retry };
     const { attempts, delayMs } = resolveRetryEntry(retryConfig[503]);
-    // A single eligible account has nothing to fail over to: release the first event at once.
-    // With several accounts, hold the handshake to catch an in-stream overload before commit.
-    const accountCount = args.credentials?.availableAccountCount;
-    const peekMode = accountCount != null && Number(accountCount) <= 1 ? "eager" : "bootstrap";
+    // Even with one eligible account the router can retry it or a combo can move to
+    // another model, so hold the handshake to catch an in-stream overload before commit.
     let attempt = 0;
     while (true) {
       const result = await super.execute(args);
-      const peek = await this._peekSseTransientError(result.response, peekMode);
+      const peek = await this._peekSseTransientError(result.response);
       if (!peek.matched) {
         // Replace body with re-assembled stream (prefix bytes already read + rest)
         if (peek.replacementBody) {
@@ -408,7 +406,7 @@ export class CodexExecutor extends BaseExecutor {
   // Peek first N bytes of SSE body to detect upstream transient errors.
   // Returns { matched, message, accountFallback, startupOverload, status, replacementBody }.
   // Caller must use replacementBody when no error matched (original body has been read).
-  async _peekSseTransientError(response, mode = "bootstrap") {
+  async _peekSseTransientError(response) {
     if (!response || !response.ok || !response.body) return { matched: null, message: null, accountFallback: false, startupOverload: false, status: null, replacementBody: null };
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -416,7 +414,6 @@ export class CodexExecutor extends BaseExecutor {
     const contentType = response.headers?.get?.("content-type") || "";
     // Codex always streams Responses SSE; only a JSON body (e.g. /responses/compact) skips bootstrap.
     const isSse = !contentType || contentType.includes("text/event-stream");
-    const bootstrap = mode !== "eager";
     const bootstrapState = { pending: "" };
     let text = "";
     let bufferedHandshakes = 0;
@@ -464,13 +461,6 @@ export class CodexExecutor extends BaseExecutor {
               if (bufferedHandshakes === 0) {
                 sseError = { type: classified.eventType, status: classified.status || HTTP_STATUS.BAD_GATEWAY };
               }
-              release = true;
-              break;
-            }
-            if (!bootstrap) {
-              // Eager: commit at the first data-bearing event. Comments carry no data and
-              // keep the peek open, matching a client reading the stream directly.
-              if (classified.kind === "comment") continue;
               release = true;
               break;
             }

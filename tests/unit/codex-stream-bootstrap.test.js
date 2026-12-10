@@ -213,16 +213,14 @@ describe("Codex SSE bootstrap buffering", () => {
 });
 
 describe("Codex stream release with a single eligible account", () => {
-  it("releases at the first event and forwards a later overload in-stream", async () => {
+  it("does not commit the handshake before a later overload", async () => {
     const executor = new CodexExecutor();
-    const base = mockUpstream(sseResponse(created, inProgress, overload));
+    const keepalive = ": keep-alive\n\n";
+    const base = mockUpstream(sseResponse(created, inProgress + keepalive + responseMetadata, overload, failedOverload));
 
     const { response } = await executor.execute(SINGLE_ACCOUNT_ARGS);
-    const body = await response.text();
 
-    expect(response.status).toBe(200);
-    expect(body).toContain("response.created");
-    expect(body).toContain("server_is_overloaded");
+    expect(response.status).toBe(503);
     expect(base).toHaveBeenCalledTimes(1);
   });
 
