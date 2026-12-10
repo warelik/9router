@@ -469,8 +469,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       const hasRetryableExcludedAccount = [...retryableConnectionIds].some((id) => excludeConnectionIds.has(id));
       const lockedByWaitableError = credentials?.allRateLimited
         && (!credentials.lastErrorCode || ACCOUNT_WAITABLE_STATUSES.has(Number(credentials.lastErrorCode)));
+      const unlockInsideDeadline = !Number.isFinite(retryAfterMs) || retryAfterMs <= accountWaitDeadlineAt;
       const canWait = accountWaitDeadlineAt && now < accountWaitDeadlineAt && !request?.signal?.aborted
-        && (lockedByWaitableError || hasRetryableExcludedAccount);
+        && unlockInsideDeadline && (lockedByWaitableError || hasRetryableExcludedAccount);
       if (canWait) {
         const targetMs = Number.isFinite(retryAfterMs) ? retryAfterMs : now + 1000;
         const waitMs = Math.min(Math.max(targetMs - now, 250), 2000, accountWaitDeadlineAt - now);
