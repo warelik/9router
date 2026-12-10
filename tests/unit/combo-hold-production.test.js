@@ -100,6 +100,34 @@ describe("production combo account waiting", () => {
     expect(mocks.handleChatCore.mock.calls.map(([args]) => args.modelInfo.model)).toEqual(["model-a"]);
   });
 
+  it("moves to the next member at once when the earliest unlock is beyond the member window", async () => {
+    const unlockAt = Date.now() + 60_000;
+    mocks.getProviderCredentials.mockImplementation(async (_provider, _exclude, model) => {
+      if (model === "model-a") {
+        return {
+          allRateLimited: true,
+          retryAfter: new Date(unlockAt).toISOString(),
+          retryAfterHuman: "reset after 1m",
+          lastError: "account exhausted",
+          lastErrorCode: 429,
+        };
+      }
+      return { connectionId: `conn-${model}`, connectionName: model };
+    });
+
+    const started = Date.now();
+    const result = await handleChat(
+      post({ model: "Main", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      null,
+      { holdUntil: Date.now() + 900 },
+    );
+
+    expect(result.status).toBe(200);
+    await expect(result.text()).resolves.toContain("from-model-b");
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(mocks.handleChatCore.mock.calls.map(([args]) => args.modelInfo.model)).toEqual(["model-b"]);
+  });
+
   it("retries a transiently failed account after its cooldown", async () => {
     const unlockAt = Date.now() + 250;
     const connection = { connectionId: "conn-a", connectionName: "account-a" };
