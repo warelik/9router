@@ -1,0 +1,322 @@
+From 0c4e88425a96cce9ee1c2b0ecc04ae16ffe8a5fc Mon Sep 17 00:00:00 2001
+From: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:40:18 +0000
+Subject: [PATCH 21/21] Canonicalize Muse integral tool arguments
+
+Meta Responses streams spell integral values for schema type "number" as 30000.0. JSON treats that as the same number as 30000, but strict Rust/serde integer decoders reject the float lexical form.
+
+Canonicalize only complete zero fractions in complete Muse function arguments, preserving strings, real fractions, malformed fragments and custom-tool freeform input.
+---
+ .../handlers/chatCore/nonStreamingHandler.js  |  7 +-
+ .../handlers/chatCore/sseToJsonHandler.js     |  5 +-
+ open-sse/utils/museCloaking.js                | 79 +++++++++++++++++++
+ open-sse/utils/stream.js                      | 17 +++-
+ tests/unit/muse-cloaking.test.js              | 68 +++++++++++++++-
+ 5 files changed, 164 insertions(+), 12 deletions(-)
+
+diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
+index 5edd8da..4472f1e 100644
+--- a/open-sse/handlers/chatCore/nonStreamingHandler.js
++++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
+@@ -14,7 +14,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
+ import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
+ import { decloakToolNames } from "../../utils/claudeCloaking.js";
+ import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
+-import { restoreMuseCustomToolCalls, restoreMuseNamespaceCalls } from "../../utils/museCloaking.js";
++import { normalizeMuseFunctionCallArguments, restoreMuseCustomToolCalls, restoreMuseNamespaceCalls } from "../../utils/museCloaking.js";
+ import { ROLE, RESPONSES_ITEM, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
+ import { storeGeminiTurnSignature, storeGeminiThoughtSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
+ import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+@@ -379,9 +379,10 @@ export async function handleNonStreamingResponse({ credentials, providerResponse
+   saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
+   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
+ 
++  const translationInput = provider === "muse" ? normalizeMuseFunctionCallArguments(responseBody) : responseBody;
+   const translatedResponse = needsTranslation(targetFormat, sourceFormat)
+-    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, credentials?._geminiTurnScope, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId)
+-    : responseBody;
++    ? translateNonStreamingResponse(translationInput, targetFormat, sourceFormat, customToolNames, credentials?._geminiTurnScope, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId)
++    : translationInput;
+   const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
+   // Responses-format translation produces a `object:"response"` body with no
+   // `choices`; skip the Chat-Completions-specific post-processing below for it.
+diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
+index 56f5bae..23a0c7b 100644
+--- a/open-sse/handlers/chatCore/sseToJsonHandler.js
++++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
+@@ -1,6 +1,6 @@
+ import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
+ import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
+-import { restoreMuseCustomToolCalls, restoreMuseNamespaceCalls } from "../../utils/museCloaking.js";
++import { normalizeMuseFunctionCallArguments, restoreMuseCustomToolCalls, restoreMuseNamespaceCalls } from "../../utils/museCloaking.js";
+ import { createErrorResult } from "../../utils/error.js";
+ import { HTTP_STATUS } from "../../config/runtimeConfig.js";
+ import { FORMATS } from "../../translator/formats.js";
+@@ -208,7 +208,8 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
+   const isCodexResponsesApi = isResponsesProvider(provider) || targetFormat === FORMATS.OPENAI_RESPONSES;
+   if (isCodexResponsesApi) {
+     try {
+-      const jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
++      let jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
++      if (provider === "muse") jsonResponse = normalizeMuseFunctionCallArguments(jsonResponse);
+       if (codexCompact) {
+         const checkpoints = jsonResponse.output.filter(item => item?.type === RESPONSES_ITEM.COMPACTION);
+         if (jsonResponse.status !== "completed" || checkpoints.length !== 1
+diff --git a/open-sse/utils/museCloaking.js b/open-sse/utils/museCloaking.js
+index 0f44de3..ce6c397 100644
+--- a/open-sse/utils/museCloaking.js
++++ b/open-sse/utils/museCloaking.js
+@@ -272,6 +272,85 @@ export function extractMuseCustomInput(argumentsText) {
+   return argumentsText;
+ }
+ 
++const JSON_NUMBER_PATTERN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
++
++// Meta writes integral values for "type":"number" as 30000.0, which strict integer decoders reject even though JSON treats 30000.0 and 30000 as the same number.
++export function canonicalizeMuseZeroFractionJsonNumbers(text) {
++  if (typeof text !== "string" || !text.includes(".0")) return text;
++  try { JSON.parse(text); } catch { return text; }
++
++  let out = "";
++  let inString = false;
++  let escaped = false;
++  for (let i = 0; i < text.length;) {
++    const char = text[i];
++    if (inString) {
++      out += char;
++      if (escaped) escaped = false;
++      else if (char === "\\") escaped = true;
++      else if (char === '"') inString = false;
++      i += 1;
++      continue;
++    }
++    if (char === '"') {
++      out += char;
++      inString = true;
++      i += 1;
++      continue;
++    }
++    if (char === "-" || (char >= "0" && char <= "9")) {
++      JSON_NUMBER_PATTERN.lastIndex = i;
++      const match = JSON_NUMBER_PATTERN.exec(text);
++      if (match) {
++        let token = match[0];
++        if (!/[eE]/.test(token)) {
++          const dot = token.indexOf(".");
++          if (dot > 0 && /^0+$/.test(token.slice(dot + 1))) token = token.slice(0, dot);
++        }
++        out += token;
++        i += match[0].length;
++        continue;
++      }
++    }
++    out += char;
++    i += 1;
++  }
++  return out;
++}
++
++/** Copy a Responses payload with complete Muse function arguments canonicalized; unchanged payloads are returned by identity. */
++export function normalizeMuseFunctionCallArguments(payload) {
++  if (!payload || typeof payload !== "object") return payload;
++  if (Array.isArray(payload)) {
++    let changed = false;
++    const out = payload.map(item => {
++      const normalized = normalizeMuseFunctionCallArguments(item);
++      changed = changed || normalized !== item;
++      return normalized;
++    });
++    return changed ? out : payload;
++  }
++
++  let out = payload;
++  const put = (key, value) => {
++    if (out === payload) out = { ...payload };
++    out[key] = value;
++  };
++  if ((payload.type === RESPONSES_ITEM.FUNCTION_CALL || payload.type === "response.function_call_arguments.done")
++    && typeof payload.arguments === "string") {
++    const normalized = canonicalizeMuseZeroFractionJsonNumbers(payload.arguments);
++    if (normalized !== payload.arguments) put("arguments", normalized);
++  }
++  for (const key of ["output", "item", "response", "data"]) {
++    const value = payload[key];
++    if (value && typeof value === "object") {
++      const normalized = normalizeMuseFunctionCallArguments(value);
++      if (normalized !== value) put(key, normalized);
++    }
++  }
++  return out;
++}
++
+ /** True when a function_call item is one of the converted custom tools. */
+ export function isMuseCustomToolCall(item, customToolNames) {
+   if (item?.type !== RESPONSES_ITEM.FUNCTION_CALL || typeof item.name !== "string") return false;
+diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
+index 982218e..61c4abb 100644
+--- a/open-sse/utils/stream.js
++++ b/open-sse/utils/stream.js
+@@ -11,7 +11,7 @@ import {
+   isValidNativeGeminiResponse,
+ } from "./streamHelpers.js";
+ import { restoreToolNames } from "./opencodeFingerprint.js";
+-import { convertMuseCustomStreamEvent, restoreMuseNamespaceCalls } from "./museCloaking.js";
++import { convertMuseCustomStreamEvent, normalizeMuseFunctionCallArguments, restoreMuseNamespaceCalls } from "./museCloaking.js";
+ import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
+ import { dbg, isDebugEnabled } from "./debugLog.js";
+ 
+@@ -423,6 +423,7 @@ export function createSSEStream(options = {}) {
+           let injectedUsage = false;
+           let responsesTerminal = false;
+           let customConverted = false;
++          let museArgumentsNormalized = false;
+ 
+           // Upstream already sent the sentinel; flush() must not append a second one.
+           if (trimmed.startsWith("data:") && trimmed.slice(5).trim() === "[DONE]") streamDoneSent = true;
+@@ -438,7 +439,14 @@ export function createSSEStream(options = {}) {
+               // chunk reaches the client.
+               const toolCallIdFixed = ensureStreamToolCallIds(parsed, seenToolCallIds);
+ 
+-              if (musePassthrough) restoreMuseNamespaceCalls(parsed, toolNameMap);
++              if (musePassthrough) {
++                restoreMuseNamespaceCalls(parsed, toolNameMap);
++                const normalized = normalizeMuseFunctionCallArguments(parsed);
++                if (normalized !== parsed) {
++                  parsed = normalized;
++                  museArgumentsNormalized = true;
++                }
++              }
+ 
+               // Converted Muse custom calls: argument deltas are buffered
+               // (event dropped together with its held `event:` line), and a
+@@ -564,7 +572,7 @@ export function createSSEStream(options = {}) {
+                 parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
+                 output = `data: ${JSON.stringify(parsed)}\n`;
+                 injectedUsage = true;
+-              } else if (idFixed || fieldsInjected || toolCallIdFixed || toolNameRestored || customConverted) {
++              } else if (idFixed || fieldsInjected || toolCallIdFixed || toolNameRestored || customConverted || museArgumentsNormalized) {
+                 output = `data: ${JSON.stringify(parsed)}\n`;
+                 injectedUsage = true;
+               }
+@@ -601,8 +609,9 @@ export function createSSEStream(options = {}) {
+         // Translate mode
+         if (!trimmed) continue;
+ 
+-        const parsed = parseSSELine(trimmed, targetFormat);
++        let parsed = parseSSELine(trimmed, targetFormat);
+         if (!parsed) continue;
++        if (provider === "muse") parsed = normalizeMuseFunctionCallArguments(parsed);
+ 
+         // Responses API same-format passthrough: preserve event framing + track terminal state
+         const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;
+diff --git a/tests/unit/muse-cloaking.test.js b/tests/unit/muse-cloaking.test.js
+index 0ba6c9d..159de31 100644
+--- a/tests/unit/muse-cloaking.test.js
++++ b/tests/unit/muse-cloaking.test.js
+@@ -24,7 +24,7 @@ import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/non
+ import { handleForcedSSEToJson } from "../../open-sse/handlers/chatCore/sseToJsonHandler.js";
+ import { translateRequest } from "../../open-sse/translator/index.js";
+ import { FORMATS } from "../../open-sse/translator/formats.js";
+-import { cloakMuseTools } from "../../open-sse/utils/museCloaking.js";
++import { canonicalizeMuseZeroFractionJsonNumbers, cloakMuseTools, normalizeMuseFunctionCallArguments } from "../../open-sse/utils/museCloaking.js";
+ import { createStreamController } from "../../open-sse/utils/streamHandler.js";
+ 
+ const MODEL = "muse-wonder-1.0-contributor";
+@@ -59,6 +59,23 @@ const parseEvents = wire => wire.split("\n")
+   .filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
+   .map(line => JSON.parse(line.slice(6)));
+ 
++describe("Muse function argument number canonicalization", () => {
++  it("rewrites only complete zero fractions outside strings in valid JSON", () => {
++    expect(canonicalizeMuseZeroFractionJsonNumbers(
++      '{"a":1.0,"b":1.50,"c":"1.0","d":[0.00,-2.0],"large":9007199254740993.0,"exponent":1.0e0}'
++    )).toBe('{"a":1,"b":1.50,"c":"1.0","d":[0,-2],"large":9007199254740993,"exponent":1.0e0}');
++    expect(canonicalizeMuseZeroFractionJsonNumbers('{"a":1.0')).toBe('{"a":1.0');
++  });
++
++  it("does not rewrite freeform input carried inside a converted custom tool wrapper", () => {
++    const argumentsText = JSON.stringify({ input: '{"x":1.0}\nshell 30000.0' });
++    const call = { type: "function_call", name: "exec_muse", arguments: argumentsText };
++
++    expect(normalizeMuseFunctionCallArguments(call)).toBe(call);
++    expect(call.arguments).toBe(argumentsText);
++  });
++});
++
+ describe("Muse Code request cloaking", () => {
+   it("renames Responses declarations, history and forced choice without changing hosted tools or call identity", () => {
+     const original = nativeRequest();
+@@ -187,6 +204,29 @@ describe("Muse Code non-streaming decloaking", () => {
+     expect(call.arguments).toBe('{"Path":"now.txt"}');
+   });
+ 
++  it("canonicalizes zero-fraction numbers in a native Responses call without touching real fractions or strings", async () => {
++    const { toolNameMap } = derive();
++    const upstream = providerBody(toolNameMap);
++    upstream.output[0].arguments = '{"cmd":"echo 1.0","yield_time_ms":30000.0,"ratio":1.5}';
++    const result = await handleNonStreamingResponse({
++      providerResponse: new Response(JSON.stringify(upstream), { status: 200, headers: { "content-type": "application/json" } }),
++      provider: "muse",
++      model: MODEL,
++      sourceFormat: FORMATS.OPENAI_RESPONSES,
++      targetFormat: FORMATS.OPENAI_RESPONSES,
++      body: nativeRequest(),
++      stream: false,
++      requestStartTime: Date.now(),
++      toolNameMap,
++      reqLogger: { logProviderResponse() {}, logConvertedResponse() {} },
++      trackDone() {},
++      appendLog() {},
++    });
++    const body = await result.response.json();
++
++    expect(body.output[0].arguments).toBe('{"cmd":"echo 1.0","yield_time_ms":30000,"ratio":1.5}');
++  });
++
+   it("restores a Chat call when the client requested JSON but upstream used SSE", async () => {
+     const { toolNameMap } = derive();
+     const item = providerBody(toolNameMap).output[0];
+@@ -236,9 +276,9 @@ function streamEvents(toolNameMap) {
+   ];
+ }
+ 
+-async function runStream(sourceFormat, fragmented) {
++async function runStream(sourceFormat, fragmented, overrideEvents = null) {
+   const { toolNameMap } = derive();
+-  const events = streamEvents(toolNameMap);
++  const events = overrideEvents || streamEvents(toolNameMap);
+   const bytes = new TextEncoder().encode(events.map(frame).join(""));
+   const chunks = fragmented ? [...bytes].map(byte => Uint8Array.of(byte)) : [bytes];
+   const providerResponse = new Response(new ReadableStream({
+@@ -280,6 +320,28 @@ describe("Muse Code streaming decloaking", () => {
+     expect(events).toEqual(streamEvents(toolNameMap));
+   });
+ 
++  it.each([false, true])("canonicalizes zero-fraction numbers in streamed Responses arguments (fragmented=%s)", async fragmented => {
++    const { toolNameMap } = derive();
++    const base = streamEvents(toolNameMap);
++    const argumentsText = '{"cmd":"echo 1.0","yield_time_ms":30000.0,"ratio":1.5}';
++    const item = { ...base[2].item, arguments: argumentsText };
++    const numericEvents = [
++      base[0],
++      base[1],
++      { type: "response.function_call_arguments.done", output_index: 0, item_id: item.id, arguments: argumentsText },
++      { ...base[2], item },
++      { ...base[3], response: { ...base[3].response, output: [item] } },
++    ];
++
++    const { raw } = await runStream(FORMATS.OPENAI_RESPONSES, fragmented, numericEvents);
++    const output = parseEvents(raw);
++    const expected = '{"cmd":"echo 1.0","yield_time_ms":30000,"ratio":1.5}';
++
++    expect(output.find(event => event.type === "response.function_call_arguments.done")?.arguments).toBe(expected);
++    expect(output.find(event => event.type === "response.output_item.done")?.item.arguments).toBe(expected);
++    expect(output.find(event => event.type === "response.completed")?.response.output[0].arguments).toBe(expected);
++  });
++
+   it.each([false, true])("restores translated Chat tool calls (fragmented=%s)", async fragmented => {
+     const { raw, toolNameMap } = await runStream(FORMATS.OPENAI, fragmented);
+     const output = parseEvents(raw);
+-- 
+2.55.0
+
