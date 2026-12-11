@@ -1,8 +1,7 @@
-From 861b1013ec774ad31653a635a56f71a7e91ec828 Mon Sep 17 00:00:00 2001
+From f535b41d426f02694503873c5b2a63b4259b387c Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 05/20] Preserve native Gemini, Antigravity, and AIStudio
- routes
+Subject: [PATCH] Preserve native Gemini, Antigravity, and AIStudio routes
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -39,7 +38,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  open-sse/utils/antigravityNative.js           |  505 +++++++++
  open-sse/utils/proxyFetch.js                  |    2 +
  open-sse/utils/sessionManager.js              |   16 +
- open-sse/utils/stream.js                      |  424 ++++++-
+ open-sse/utils/stream.js                      |  426 ++++++-
  open-sse/utils/streamHandler.js               |   60 +-
  open-sse/utils/streamHelpers.js               |   50 +-
  open-sse/utils/usageTracking.js               |    2 +-
@@ -81,7 +80,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  .../unit/native-public-gemini-rewrite.test.js |  133 +++
  .../unit/translated-chat-stream-done.test.js  |   57 +
  tests/unit/zed-completions-wire.test.js       |  227 ++++
- 66 files changed, 9244 insertions(+), 472 deletions(-)
+ 66 files changed, 9246 insertions(+), 472 deletions(-)
  create mode 100644 open-sse/providers/registry/aistudio.js
  create mode 100644 open-sse/services/aistudioModels.js
  create mode 100644 open-sse/utils/antigravityNative.js
@@ -368,7 +367,7 @@ index 638321be..cdc60931 100644
          dbg("FETCH", `${this.provider.toUpperCase()} ✖ ${error.name}: ${error.message}${isConnectTimeout ? " (connect timeout)" : ""}`);
          // Connect timeout is internal — convert to retryable network error, don't propagate AbortError
 diff --git a/open-sse/executors/default.js b/open-sse/executors/default.js
-index e2ad464a..ac54f663 100644
+index d401bc01..3a6a8291 100644
 --- a/open-sse/executors/default.js
 +++ b/open-sse/executors/default.js
 @@ -4,6 +4,7 @@ import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
@@ -540,7 +539,7 @@ index b88d2762..bfe3a2cc 100644
        response: wrapped,
        url: `${this.config?.llmBaseUrl || "https://cloud.zed.dev"}/completions`,
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 5e4f3d58..428995de 100644
+index 5cf79c8a..93cafd34 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -1,7 +1,7 @@
@@ -693,8 +692,8 @@ index 5e4f3d58..428995de 100644
 +      model: nativeGemini ? stripThinkingSuffix(upstreamModel) : model,
        body: translatedBody,
        stream,
-       credentials,
-@@ -502,7 +541,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+       clientRequestedStreaming,
+@@ -503,7 +542,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
          }
          try {
            const retryResult = await executor.execute({
@@ -702,8 +701,8 @@ index 5e4f3d58..428995de 100644
 +            model: nativeGemini ? stripThinkingSuffix(upstreamModel) : model,
              body: translatedBody,
              stream,
-             credentials,
-@@ -529,6 +568,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+             clientRequestedStreaming,
+@@ -531,6 +570,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
  
    // Provider returned error
    if (!providerResponse.ok) {
@@ -721,7 +720,7 @@ index 5e4f3d58..428995de 100644
      trackPendingRequest(model, provider, connectionId, false, true);
      const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
      appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
-@@ -549,10 +599,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -551,10 +601,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
        log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
      }
      reqLogger.logError(new Error(message), finalBody || translatedBody);
@@ -735,7 +734,7 @@ index 5e4f3d58..428995de 100644
    const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
    const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
  
-@@ -567,7 +618,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -569,7 +620,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
  
    // True non-streaming response
    if (!stream) {
@@ -1254,7 +1253,7 @@ index 00000000..2eeed51b
 +  passthroughModels: true,
 +};
 diff --git a/open-sse/providers/registry/index.js b/open-sse/providers/registry/index.js
-index 0d5741e6..d092b20a 100644
+index 20586e6b..39570c25 100644
 --- a/open-sse/providers/registry/index.js
 +++ b/open-sse/providers/registry/index.js
 @@ -139,6 +139,7 @@ import p135 from "./minimax-code-global.js";
@@ -1265,7 +1264,7 @@ index 0d5741e6..d092b20a 100644
  import p140 from "./deepseek-web.js";
  import p143 from "./gemini-web.js";
  import p144 from "./muse-web.js";
-@@ -292,6 +293,7 @@ export default [
+@@ -293,6 +294,7 @@ export default [
    p136,
    p137,
    p138,
@@ -3144,7 +3143,7 @@ index 4f701b88..8fb60815 100644
      return resolveSessionIdentity(opts).sessionId;
  }
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 845ffff3..80914b3d 100644
+index 5f44ecff..0ee8d622 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -1,15 +1,20 @@
@@ -3632,13 +3631,15 @@ index 845ffff3..80914b3d 100644
              reqLogger?.appendConvertedChunk?.(output);
              controller.enqueue(sharedEncoder.encode(output));
            }
-@@ -498,15 +833,13 @@ export function createSSEStream(options = {}) {
+@@ -498,15 +833,15 @@ export function createSSEStream(options = {}) {
            // Some clients (e.g. OpenClaw) expect the OpenAI-style sentinel:
            //   data: [DONE]\n\n
            // Without it they can hang until timeout and trigger failover.
 -          // Gemini-family clients (Antigravity, Vertex, Gemini) reject this sentinel with 400 syntax errors.
--          const isGeminiFamily = provider === "antigravity" || provider === "gemini" || provider === "vertex";
+-          const isGeminiFamily = provider === "antigravity" || provider === "gemini" || provider === "vertex" || provider === "google-ai-plan";
 -          if (!streamDoneSent && !isGeminiFamily) {
++          // Native Gemini passthrough returns from its dedicated branch above, so this
++          // generic branch already serves a protocol whose clients use the sentinel.
 +          if (!streamDoneSent) {
              const doneOutput = "data: [DONE]\n\n";
              reqLogger?.appendConvertedChunk?.(doneOutput);
@@ -3650,7 +3651,7 @@ index 845ffff3..80914b3d 100644
            return;
          }
  
-@@ -541,6 +874,7 @@ export function createSSEStream(options = {}) {
+@@ -541,6 +876,7 @@ export function createSSEStream(options = {}) {
                  const output = formatSSE(item, sourceFormat);
                  reqLogger?.appendConvertedChunk?.(output);
                  controller.enqueue(sharedEncoder.encode(output));
@@ -3658,7 +3659,7 @@ index 845ffff3..80914b3d 100644
                }
              }
            }
-@@ -561,6 +895,7 @@ export function createSSEStream(options = {}) {
+@@ -561,6 +897,7 @@ export function createSSEStream(options = {}) {
              const output = formatSSE(item, sourceFormat);
              reqLogger?.appendConvertedChunk?.(output);
              controller.enqueue(sharedEncoder.encode(output));
@@ -3666,7 +3667,7 @@ index 845ffff3..80914b3d 100644
            }
          }
  
-@@ -581,16 +916,44 @@ export function createSSEStream(options = {}) {
+@@ -581,16 +918,44 @@ export function createSSEStream(options = {}) {
            streamDoneSent = true;
          }
  
@@ -3714,7 +3715,7 @@ index 845ffff3..80914b3d 100644
    return createSSEStream({
      mode: STREAM_MODE.TRANSLATE,
      targetFormat,
-@@ -604,13 +967,20 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
+@@ -604,13 +969,20 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
      body,
      onStreamComplete,
      apiKey,
@@ -3992,7 +3993,7 @@ index c3441222..64ea092f 100644
        'estimated'
      ],
 diff --git a/src/app/api/providers/[id]/models/route.js b/src/app/api/providers/[id]/models/route.js
-index fc818e4a..39183bfa 100644
+index be9a26bc..73940ed8 100644
 --- a/src/app/api/providers/[id]/models/route.js
 +++ b/src/app/api/providers/[id]/models/route.js
 @@ -10,6 +10,7 @@ import { resolveKiroModels } from "open-sse/services/kiroModels.js";
@@ -4003,7 +4004,7 @@ index fc818e4a..39183bfa 100644
  import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
  import { resolveCursorModels } from "open-sse/services/cursorModels.js";
  import { resolveZedModels } from "open-sse/shared/zedAuth.js";
-@@ -212,6 +213,11 @@ function buildQoderModelsResolver(providerId) {
+@@ -216,6 +217,11 @@ function buildQoderModelsResolver(providerId) {
  
  // Provider models endpoints configuration
  const PROVIDER_MODELS_CONFIG = {
@@ -4016,10 +4017,10 @@ index fc818e4a..39183bfa 100644
      url: "https://api.meta.ai/v1/models",
      method: "GET",
 diff --git a/src/app/api/providers/[id]/test/testUtils.js b/src/app/api/providers/[id]/test/testUtils.js
-index 08c3db4c..05602000 100644
+index 9f00c252..afe2165d 100644
 --- a/src/app/api/providers/[id]/test/testUtils.js
 +++ b/src/app/api/providers/[id]/test/testUtils.js
-@@ -810,6 +810,7 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
+@@ -847,6 +847,7 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
        case "atria":
        case "agnes":
        case "bai":
@@ -4073,7 +4074,7 @@ index 77df20f3..8ffcecc0 100644
    return Response.json(data, {
      ...options,
 diff --git a/src/app/api/v1/models/route.js b/src/app/api/v1/models/route.js
-index 1e2cfeb5..9fd0c753 100644
+index 6fcad48c..61b21485 100644
 --- a/src/app/api/v1/models/route.js
 +++ b/src/app/api/v1/models/route.js
 @@ -17,6 +17,7 @@ import { resolveCopilotModels } from "open-sse/services/copilotModels.js";
@@ -4083,8 +4084,8 @@ index 1e2cfeb5..9fd0c753 100644
 +import { resolveAIStudioModels } from "open-sse/services/aistudioModels.js";
  import { resolveZedModels } from "open-sse/shared/zedAuth.js";
  import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
- import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
-@@ -102,6 +103,12 @@ const LIVE_MODEL_RESOLVERS = {
+ import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
+@@ -104,6 +105,12 @@ const LIVE_MODEL_RESOLVERS = {
        return null;
      }
    },
@@ -4727,10 +4728,10 @@ index 5b11a1c8..7833f007 100644
    }
  }
 diff --git a/src/sse/services/keyAccess.js b/src/sse/services/keyAccess.js
-index 4450fdc7..6de0e321 100644
+index 99d3f489..b95e057c 100644
 --- a/src/sse/services/keyAccess.js
 +++ b/src/sse/services/keyAccess.js
-@@ -41,7 +41,7 @@ const canonicalModel = (provider, model) => lower(`${provider}/${model}`);
+@@ -46,7 +46,7 @@ const canonicalModel = (provider, model) => lower(`${provider}/${model}`);
  /**
   * The client key, read from the same places and in the same order as the
   * middleware (src/dashboardGuard.js) reads the key it authorizes a remote
@@ -4739,7 +4740,7 @@ index 4450fdc7..6de0e321 100644
   * extractApiKey() only reads the first two, so using it here would let a
   * restricted key sent as x-goog-api-key look like "no key" (= unrestricted).
   */
-@@ -55,7 +55,8 @@ export function extractClientApiKey(request) {
+@@ -60,7 +60,8 @@ export function extractClientApiKey(request) {
    const googKey = headers.get("x-goog-api-key");
    if (googKey) return googKey;
    try {
@@ -11852,3 +11853,6 @@ index 38f04d81..640105d9 100644
 +    }
 +  });
  });
+-- 
+2.55.0
+

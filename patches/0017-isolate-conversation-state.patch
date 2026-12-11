@@ -1,7 +1,7 @@
-From d31a6283e6987d3b86430400b0551a0d17f89cc6 Mon Sep 17 00:00:00 2001
+From 52bf66b1f50b9808f973266ad424543e3a339b4a Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:29:39 +0000
-Subject: [PATCH 17/20] Isolate conversation and combo request state
+Subject: [PATCH] Isolate conversation and combo request state
 
 ---
  open-sse/executors/antigravity.js             |   6 +-
@@ -55,7 +55,7 @@ index 6e209e2a..60a87c18 100644
          firstFunctionCallSeen = true;
          if (callSig) {
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 486f0102..4fe198de 100644
+index 097eb4dd..84708d3a 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -68,7 +68,7 @@ export function stripContinuityFields(body) {
@@ -993,3 +993,6 @@ index ae2c3db3..fe108b3f 100644
    it("preserves a compacted start in the Claude-to-Kiro target payload", () => {
      const credentials = {
        connectionId: "kiro-account",
+-- 
+2.55.0
+

@@ -1,7 +1,7 @@
-From 56f2feb74836ca22e4c2ea49c232bc51af87204b Mon Sep 17 00:00:00 2001
+From 9770b89d614df14b9bfd450cd098776476af06ff Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:31:39 +0000
-Subject: [PATCH 18/20] Fix plain Gemini Web replies after submission
+Subject: [PATCH] Fix plain Gemini Web replies after submission
 
 ---
  open-sse/executors/gemini-web.js              | 20 ------
@@ -114,3 +114,6 @@ index 00000000..ff8f1d52
 +  expect(await response.text()).toContain("does not support");
 +  expect(acquireGeminiBrowser).not.toHaveBeenCalled();
 +});
+-- 
+2.55.0
+

@@ -1,7 +1,7 @@
-From 0c4e88425a96cce9ee1c2b0ecc04ae16ffe8a5fc Mon Sep 17 00:00:00 2001
+From cf94c79f3b0147c7060a7ec0342c10646560a6e8 Mon Sep 17 00:00:00 2001
 From: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 08:40:18 +0000
-Subject: [PATCH 21/21] Canonicalize Muse integral tool arguments
+Subject: [PATCH] Canonicalize Muse integral tool arguments
 
 Meta Responses streams spell integral values for schema type "number" as 30000.0. JSON treats that as the same number as 30000, but strict Rust/serde integer decoders reject the float lexical form.
 
@@ -15,7 +15,7 @@ Canonicalize only complete zero fractions in complete Muse function arguments, p
  5 files changed, 164 insertions(+), 12 deletions(-)
 
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index 5edd8da..4472f1e 100644
+index 5edd8da8..4472f1ee 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -14,7 +14,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
@@ -41,7 +41,7 @@ index 5edd8da..4472f1e 100644
    // Responses-format translation produces a `object:"response"` body with no
    // `choices`; skip the Chat-Completions-specific post-processing below for it.
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index 56f5bae..23a0c7b 100644
+index f3668038..02eda1f4 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -1,6 +1,6 @@
@@ -51,8 +51,8 @@ index 56f5bae..23a0c7b 100644
 +import { normalizeMuseFunctionCallArguments, restoreMuseCustomToolCalls, restoreMuseNamespaceCalls } from "../../utils/museCloaking.js";
  import { createErrorResult } from "../../utils/error.js";
  import { HTTP_STATUS } from "../../config/runtimeConfig.js";
- import { FORMATS } from "../../translator/formats.js";
-@@ -208,7 +208,8 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
+ import { ResponsesJsonIdleTimeoutError } from "../../utils/responsesJsonIdleTimeout.js";
+@@ -209,7 +209,8 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
    const isCodexResponsesApi = isResponsesProvider(provider) || targetFormat === FORMATS.OPENAI_RESPONSES;
    if (isCodexResponsesApi) {
      try {
@@ -63,7 +63,7 @@ index 56f5bae..23a0c7b 100644
          const checkpoints = jsonResponse.output.filter(item => item?.type === RESPONSES_ITEM.COMPACTION);
          if (jsonResponse.status !== "completed" || checkpoints.length !== 1
 diff --git a/open-sse/utils/museCloaking.js b/open-sse/utils/museCloaking.js
-index 0f44de3..ce6c397 100644
+index 0f44de36..ce6c3977 100644
 --- a/open-sse/utils/museCloaking.js
 +++ b/open-sse/utils/museCloaking.js
 @@ -272,6 +272,85 @@ export function extractMuseCustomInput(argumentsText) {
@@ -153,7 +153,7 @@ index 0f44de3..ce6c397 100644
  export function isMuseCustomToolCall(item, customToolNames) {
    if (item?.type !== RESPONSES_ITEM.FUNCTION_CALL || typeof item.name !== "string") return false;
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 982218e..61c4abb 100644
+index 5714248b..4e658aa2 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -11,7 +11,7 @@ import {
@@ -210,7 +210,7 @@ index 982218e..61c4abb 100644
          // Responses API same-format passthrough: preserve event framing + track terminal state
          const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;
 diff --git a/tests/unit/muse-cloaking.test.js b/tests/unit/muse-cloaking.test.js
-index 0ba6c9d..159de31 100644
+index 0ba6c9df..159de31a 100644
 --- a/tests/unit/muse-cloaking.test.js
 +++ b/tests/unit/muse-cloaking.test.js
 @@ -24,7 +24,7 @@ import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/non

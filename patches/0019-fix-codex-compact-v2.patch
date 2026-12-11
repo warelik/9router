@@ -1,7 +1,7 @@
-From 046a8cefd388c3c25f4f5c25e259296e9145f2e3 Mon Sep 17 00:00:00 2001
+From 8aa6617652d8eb5fcb81e8a9a1aa256d608b838d Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 13:24:30 +0000
-Subject: [PATCH 19/20] Adapt Codex compaction to native Responses V2
+Subject: [PATCH] Adapt Codex compaction to native Responses V2
 
 ---
  open-sse/executors/codex.js                   | 19 +++--
@@ -14,10 +14,10 @@ Subject: [PATCH 19/20] Adapt Codex compaction to native Responses V2
  7 files changed, 160 insertions(+), 30 deletions(-)
 
 diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
-index 0c39c42d..13402d68 100644
+index 54257b27..714bcd9f 100644
 --- a/open-sse/executors/codex.js
 +++ b/open-sse/executors/codex.js
-@@ -310,11 +310,6 @@ export class CodexExecutor extends BaseExecutor {
+@@ -313,11 +313,6 @@ export class CodexExecutor extends BaseExecutor {
      return headers;
    }
  
@@ -29,7 +29,7 @@ index 0c39c42d..13402d68 100644
    async refreshCredentials(credentials, log) {
      if (!credentials?.refreshToken) return null;
      return refreshProviderCredentials("codex", credentials, log);
-@@ -604,7 +599,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -610,7 +605,7 @@ export class CodexExecutor extends BaseExecutor {
     */
    transformRequest(model, body, stream, credentials) {
      // A retry receives the same body after the internal marker has been removed.
@@ -38,7 +38,7 @@ index 0c39c42d..13402d68 100644
      delete body._compact;
      // Resolve conversation-stable session_id (priority: body → assistant-text → workspace → machine)
      this._currentSessionId = resolveCacheSessionId(body, credentials);
-@@ -619,10 +614,8 @@ export class CodexExecutor extends BaseExecutor {
+@@ -625,10 +620,8 @@ export class CodexExecutor extends BaseExecutor {
      // Register hosted search before choosing transport; Lite cannot execute it.
      const autoWebSearch = body._autoCodexWebSearch === true;
      delete body._autoCodexWebSearch;
@@ -51,7 +51,7 @@ index 0c39c42d..13402d68 100644
        && body.input.some(item => item?.type === RESPONSES_ITEM.WEB_SEARCH_CALL);
      if ((autoWebSearch || hasHostedSearchHistory)
        && !body.tools?.some?.(tool => tool?.type === RESPONSES_TOOL.WEB_SEARCH)) {
-@@ -759,6 +752,12 @@ export class CodexExecutor extends BaseExecutor {
+@@ -765,6 +758,12 @@ export class CodexExecutor extends BaseExecutor {
        if (!RESPONSES_API_ALLOWLIST.has(k)) delete body[k];
      }
  
@@ -65,7 +65,7 @@ index 0c39c42d..13402d68 100644
    }
  }
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 4fe198de..f6cbe415 100644
+index 84708d3a..80cde1db 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -197,6 +197,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
@@ -81,7 +81,7 @@ index 4fe198de..f6cbe415 100644
    if (sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat !== FORMATS.OPENAI_RESPONSES
      && Array.isArray(body.input) && body.input.some(item => item?.type === RESPONSES_ITEM.COMPACTION)) {
      return createErrorResult(HTTP_STATUS.BAD_REQUEST,
-@@ -617,7 +623,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -619,7 +625,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    // non-stream OpenAI/native client behind a Responses upstream must also take
    // this path — handleForcedSSEToJson returns null when the body is not SSE.
    if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
@@ -91,10 +91,10 @@ index 4fe198de..f6cbe415 100644
    }
  
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index f243ddca..56f5bae8 100644
+index f27cadce..f3668038 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
-@@ -188,7 +188,7 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
+@@ -189,7 +189,7 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
   * Handle case: provider forced streaming but client wants JSON.
   * Supports both Codex/Responses API SSE and standard Chat Completions SSE.
   */
@@ -103,7 +103,7 @@ index f243ddca..56f5bae8 100644
    const contentType = providerResponse.headers.get("content-type") || "";
    const isSSE = contentType.includes("text/event-stream") || (contentType === "" && isResponsesProvider(provider));
    if (!isSSE) return null; // not handled here
-@@ -209,6 +209,14 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
+@@ -210,6 +210,14 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
    if (isCodexResponsesApi) {
      try {
        const jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
@@ -373,3 +373,6 @@ index 0a742abe..4a749a44 100644
 +  expect(events.find((event) => event.type === "response.output_item.done")?.item).toEqual(compact);
 +  expect(events.some((event) => event.type === "response.completed")).toBe(true);
 +});
+-- 
+2.55.0
+

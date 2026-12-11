@@ -1,7 +1,7 @@
-From 72beb4b2eb640e728ca57562892d68a75d12922c Mon Sep 17 00:00:00 2001
+From 07f1e1da25202ac1842f8b80352a2d5e325c730b Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 01/20] Build inputs, packaging, and shared fixtures
+Subject: [PATCH] Build inputs, packaging, and shared fixtures
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -11,11 +11,11 @@ The historical migration source and cutoff are recorded in patches/source.json.
 ---
  .github/workflows/docker-publish.yml          |   10 -
  Dockerfile                                    |    6 +-
- npm-shrinkwrap.json                           | 9529 +++++++++++++++++
+ npm-shrinkwrap.json                           | 9537 +++++++++++++++++
  tests/helpers/isolatedDataDir.js              |   20 +
  tests/translator/golden-url-header.test.js    |   18 +-
  .../unit/docker-publish-source-recipe.test.js |   53 +
- 6 files changed, 9622 insertions(+), 14 deletions(-)
+ 6 files changed, 9630 insertions(+), 14 deletions(-)
  create mode 100644 npm-shrinkwrap.json
  create mode 100644 tests/helpers/isolatedDataDir.js
  create mode 100644 tests/unit/docker-publish-source-recipe.test.js
@@ -73,19 +73,19 @@ index 24641323..8601ae0a 100644
        --fetch-retry-factor=2 \
 diff --git a/npm-shrinkwrap.json b/npm-shrinkwrap.json
 new file mode 100644
-index 00000000..f21450fb
+index 00000000..ec80307f
 --- /dev/null
 +++ b/npm-shrinkwrap.json
-@@ -0,0 +1,9529 @@
+@@ -0,0 +1,9537 @@
 +{
 +  "name": "9router-app",
-+  "version": "0.5.131",
++  "version": "0.6.1",
 +  "lockfileVersion": 3,
 +  "requires": true,
 +  "packages": {
 +    "": {
 +      "name": "9router-app",
-+      "version": "0.5.131",
++      "version": "0.6.1",
 +      "dependencies": {
 +        "@dnd-kit/core": "^6.3.1",
 +        "@dnd-kit/modifiers": "^9.0.0",
@@ -104,7 +104,7 @@ index 00000000..f21450fb
 +        "material-symbols": "^0.44.6",
 +        "monaco-editor": "^0.57.0",
 +        "next": "^16.4.6",
-+        "node-forge": "^1.4.3",
++        "node-forge": "^1.4.4",
 +        "node-machine-id": "^1.1.12",
 +        "open": "^11.0.0",
 +        "ora": "^9.1.0",
@@ -134,7 +134,7 @@ index 00000000..f21450fb
 +        "@aws-sdk/credential-providers": "^3.1135.0",
 +        "ajv": "^8.17.1",
 +        "better-sqlite3": "^12.6.2",
-+        "ws": "^8.18.0"
++        "ws": "^8.23.2"
 +      }
 +    },
 +    "node_modules/@alloc/quick-lru": {
@@ -1538,6 +1538,13 @@ index 00000000..f21450fb
 +        "url": "https://opencollective.com/libvips"
 +      }
 +    },
++    "node_modules/@isaacs/nonrecursive-glob-match": {
++      "version": "1.1.0",
++      "resolved": "https://registry.npmjs.org/@isaacs/nonrecursive-glob-match/-/nonrecursive-glob-match-1.1.0.tgz",
++      "integrity": "sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==",
++      "dev": true,
++      "license": "BlueOak-1.0.0"
++    },
 +    "node_modules/@jridgewell/gen-mapping": {
 +      "version": "0.3.13",
 +      "resolved": "https://registry.npmjs.org/@jridgewell/gen-mapping/-/gen-mapping-0.3.13.tgz",
@@ -2774,16 +2781,17 @@ index 00000000..f21450fb
 +      }
 +    },
 +    "node_modules/@typescript-eslint/typescript-estree/node_modules/minimatch": {
-+      "version": "10.2.6",
-+      "resolved": "https://registry.npmjs.org/minimatch/-/minimatch-10.2.6.tgz",
-+      "integrity": "sha512-vpLQEs+VLCr1nU0BXS07maYoFwlDAH0gngQuuttxIwutDFEMHq2blX+8vpgxDdK3J1PwjCJiep77OitTZ4Ll1A==",
++      "version": "11.0.12",
++      "resolved": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.12.tgz",
++      "integrity": "sha512-dGyog28vhmnAFXZovYZ1g2HRZoWBXiVSkNSttBGkPU/1u33JN7ZX/iY+xsXbrDcTkkFfeG9kLrJ89IuHZvoxRg==",
 +      "dev": true,
 +      "license": "BlueOak-1.0.0",
 +      "dependencies": {
-+        "brace-expansion": "^5.0.8"
++        "@isaacs/nonrecursive-glob-match": "^1.1.0",
++        "brace-expansion": "^5.0.12"
 +      },
 +      "engines": {
-+        "node": "18 || 20 || >=22"
++        "node": "20 || >=22"
 +      },
 +      "funding": {
 +        "url": "https://github.com/sponsors/isaacs"
@@ -4114,9 +4122,9 @@ index 00000000..f21450fb
 +      "license": "MIT"
 +    },
 +    "node_modules/cross-spawn": {
-+      "version": "7.0.6",
-+      "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
-+      "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==",
++      "version": "7.1.2",
++      "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
++      "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
 +      "dev": true,
 +      "license": "MIT",
 +      "dependencies": {
@@ -4532,9 +4540,9 @@ index 00000000..f21450fb
 +      }
 +    },
 +    "node_modules/dompurify": {
-+      "version": "3.4.17",
-+      "resolved": "https://registry.npmjs.org/dompurify/-/dompurify-3.4.17.tgz",
-+      "integrity": "sha512-B/pSlYVHQ58kqISD/yDjuJ1yfzI34m1gF4lAod2bwSRhiN4K5Cl3H8Af7hqB2PmTL911tdEudnnXn5FnhRoz0w==",
++      "version": "3.5.1",
++      "resolved": "https://registry.npmjs.org/dompurify/-/dompurify-3.5.1.tgz",
++      "integrity": "sha512-9fRTM0QJhaSDzR2y4Ym59AW3J3wvNIsQrFQmDilCsExEA/Daks2t5UXh75tE38PB7v8S2/3+JP1UT89Zo9YvEg==",
 +      "license": "(MPL-2.0 OR Apache-2.0)",
 +      "optionalDependencies": {
 +        "@types/trusted-types": "^2.0.7"
@@ -9400,9 +9408,9 @@ index 00000000..f21450fb
 +      }
 +    },
 +    "node_modules/ws": {
-+      "version": "8.22.0",
-+      "resolved": "https://registry.npmjs.org/ws/-/ws-8.22.0.tgz",
-+      "integrity": "sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg==",
++      "version": "8.23.2",
++      "resolved": "https://registry.npmjs.org/ws/-/ws-8.23.2.tgz",
++      "integrity": "sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==",
 +      "license": "MIT",
 +      "optional": true,
 +      "engines": {
@@ -9730,3 +9738,6 @@ index 00000000..bae2f872
 +    }
 +  });
 +});
+-- 
+2.55.0
+

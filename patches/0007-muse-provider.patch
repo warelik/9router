@@ -1,8 +1,7 @@
-From c3e3b8c58d51fdf8b204386e0817a3ac5ea07240 Mon Sep 17 00:00:00 2001
+From d49de20f2e404c46b2abbd84a5fea05063b241e8 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 07/20] Adapt Muse transport, retry recovery, tools, and
- pricing
+Subject: [PATCH] Adapt Muse transport, retry recovery, tools, and pricing
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -62,10 +61,10 @@ index 88ac5ead..e04a70f0 100644
    { text: "request not allowed",      cooldownMs: COOLDOWN.short },
    { text: "improperly formed request", cooldownMs: COOLDOWN.long },
 diff --git a/open-sse/executors/index.js b/open-sse/executors/index.js
-index abb3c5c9..ce906a5e 100644
+index d6a828c6..aae601de 100644
 --- a/open-sse/executors/index.js
 +++ b/open-sse/executors/index.js
-@@ -19,6 +19,7 @@ import { PerplexityWebExecutor } from "./perplexity-web.js";
+@@ -20,6 +20,7 @@ import { PerplexityWebExecutor } from "./perplexity-web.js";
  import { DeepSeekWebExecutor } from "./deepseek-web.js";
  import { GeminiWebExecutor } from "./gemini-web.js";
  import { MuseWebExecutor } from "./muse-web.js";
@@ -73,7 +72,7 @@ index abb3c5c9..ce906a5e 100644
  import { VeoAiFreeWebExecutor } from "./veoaifree-web.js";
  import { UcWebExecutor } from "./uc-web.js";
  import { ChatGptWebExecutor } from "./chatgpt-web.js";
-@@ -64,6 +65,7 @@ const executors = {
+@@ -66,6 +67,7 @@ const executors = {
    "perplexity-web": new PerplexityWebExecutor(),
    "deepseek-web": new DeepSeekWebExecutor(),
    "gemini-web": new GeminiWebExecutor(),
@@ -81,7 +80,7 @@ index abb3c5c9..ce906a5e 100644
    "muse-web": new MuseWebExecutor(),
    "veoaifree-web": new VeoAiFreeWebExecutor(),
    "veo-free": new VeoAiFreeWebExecutor(), // Alias
-@@ -127,6 +129,7 @@ export { GrokCliExecutor } from "./grok-cli.js";
+@@ -130,6 +132,7 @@ export { GrokCliExecutor } from "./grok-cli.js";
  export { PerplexityWebExecutor } from "./perplexity-web.js";
  export { DeepSeekWebExecutor } from "./deepseek-web.js";
  export { GeminiWebExecutor } from "./gemini-web.js";
@@ -419,7 +418,7 @@ index 00000000..2bec85ca
 +
 +export default MuseExecutor;
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 428995de..10f50341 100644
+index 93cafd34..ec3094f3 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -37,6 +37,7 @@ import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
@@ -479,7 +478,7 @@ index c3dbc3b0..ebde4067 100644
      })
    };
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index 3bcd7f81..f243ddca 100644
+index 27118be6..f27cadce 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -1,5 +1,6 @@
@@ -488,8 +487,8 @@ index 3bcd7f81..f243ddca 100644
 +import { restoreMuseCustomToolCalls, restoreMuseNamespaceCalls } from "../../utils/museCloaking.js";
  import { createErrorResult } from "../../utils/error.js";
  import { HTTP_STATUS } from "../../config/runtimeConfig.js";
- import { FORMATS } from "../../translator/formats.js";
-@@ -233,7 +234,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
+ import { ResponsesJsonIdleTimeoutError } from "../../utils/responsesJsonIdleTimeout.js";
+@@ -234,7 +235,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
  
        // Client is Responses API → return as-is
        if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
@@ -514,7 +513,7 @@ index d827b12b..2ab5e94a 100644
  
  /**
 diff --git a/open-sse/providers/capabilities.js b/open-sse/providers/capabilities.js
-index da991632..36d55a66 100644
+index 2cdb0c6f..8cd8a474 100644
 --- a/open-sse/providers/capabilities.js
 +++ b/open-sse/providers/capabilities.js
 @@ -56,6 +56,7 @@ export const DEFAULT_CAPABILITIES = {
@@ -525,7 +524,7 @@ index da991632..36d55a66 100644
    tools: true,          // function / tool calling
    reasoning: false,     // thinking / reasoning
    // thinking wire format (only meaningful when reasoning:true). null → derive from transport.format.
-@@ -580,13 +581,13 @@ export const PATTERN_CAPABILITIES = [
+@@ -588,13 +589,13 @@ export const PATTERN_CAPABILITIES = [
    // Gemini 4 Hydrogen: text/image/video/audio/PDF in, 1M unified window, 64K per request
    // (models/gemini-4-hydrogen: inputTokenLimit 1048576, outputTokenLimit 65536). Levels in thinkingLevels.js.
    // longDecode: a max_tokens above 64K runs CONTINUATION hops up to 1M (utils/geminiLongDecode.js).
@@ -545,7 +544,7 @@ index da991632..36d55a66 100644
    { pattern: "*gemini-2.5*",    caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-budget", thinkingRange: { min: 0, max: 24576 }, contextWindow: 1048576, maxOutput: 65536 } },
    { pattern: "*gemini-2*",      caps: { vision: true, audioInput: true, videoInput: true, search: true, contextWindow: 1048576, maxOutput: 65536 } },
    { pattern: "*gemini*",        caps: { vision: true, search: true, contextWindow: 1048576 } },
-@@ -742,7 +743,8 @@ export const PATTERN_CAPABILITIES = [
+@@ -750,7 +751,8 @@ export const PATTERN_CAPABILITIES = [
    { pattern: "*laguna*",        caps: { reasoning: true, thinkingFormat: "openai", contextWindow: 200000, maxOutput: 32000 } },
  
  
@@ -556,7 +555,7 @@ index da991632..36d55a66 100644
    // ── Others ───────────────────────────────────────────────────────
    { pattern: "*hunyuan*",       caps: { reasoning: true, thinkingFormat: "hunyuan", contextWindow: 262144, maxOutput: 262144 } },
 diff --git a/open-sse/providers/pricing.js b/open-sse/providers/pricing.js
-index d392e320..ff31bfa9 100644
+index e2199b46..119db27d 100644
 --- a/open-sse/providers/pricing.js
 +++ b/open-sse/providers/pricing.js
 @@ -190,6 +190,11 @@ export const MODEL_PRICING = {
@@ -1099,7 +1098,7 @@ index 00000000..e2460925
 +  }
 +}
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 80914b3d..bc8f5efd 100644
+index b8f89f81..fc2557b2 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -11,6 +11,7 @@ import {
@@ -1238,7 +1237,7 @@ index 80914b3d..bc8f5efd 100644
              reqLogger?.appendConvertedChunk?.(output);
              controller.enqueue(sharedEncoder.encode(output));
            }
-@@ -974,7 +1036,7 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
+@@ -976,7 +1038,7 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
    });
  }
  
@@ -1247,7 +1246,7 @@ index 80914b3d..bc8f5efd 100644
    return createSSEStream({
      mode: STREAM_MODE.PASSTHROUGH,
      sourceFormat,
-@@ -984,6 +1046,7 @@ export function createPassthroughStreamWithLogger(provider = null, reqLogger = n
+@@ -986,6 +1048,7 @@ export function createPassthroughStreamWithLogger(provider = null, reqLogger = n
      provider,
      reqLogger,
      toolNameMap,
@@ -2448,3 +2447,6 @@ index 00000000..69c37cbf
 +    expect(cost).toBeCloseTo(0.04 + 0.198 + 0.20, 6);
 +  });
 +});
+-- 
+2.55.0
+

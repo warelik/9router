@@ -1,7 +1,7 @@
-From 27b949d245d2898c3069053a0739ba5ab6eef24f Mon Sep 17 00:00:00 2001
+From 20dc93ce885461b88406663b18dee8c2fcd13ff5 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 04/20] Preserve Claude and Kiro transport and signatures
+Subject: [PATCH] Preserve Claude and Kiro transport and signatures
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -32,7 +32,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  create mode 100644 tests/unit/kiro-namespace-descriptors.test.js
 
 diff --git a/open-sse/translator/formats/claude.js b/open-sse/translator/formats/claude.js
-index 4de8d516..abc3c36f 100644
+index 7cf91bf5..eafb634b 100644
 --- a/open-sse/translator/formats/claude.js
 +++ b/open-sse/translator/formats/claude.js
 @@ -4,7 +4,7 @@ import { ROLE, CLAUDE_BLOCK } from "../schema/index.js";
@@ -1474,3 +1474,6 @@ index 00000000..a7104c88
 +    expect(out.choices[0].delta.tool_calls[0].function.name).toBe("original_tool");
 +  });
 +});
+-- 
+2.55.0
+

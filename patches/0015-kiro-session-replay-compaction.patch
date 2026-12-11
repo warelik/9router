@@ -1,7 +1,7 @@
-From ab775ed5c97e33ec65d5d305d3972dc362d77072 Mon Sep 17 00:00:00 2001
+From 85aec2ddf7346efbeb550cfd733631ff854264eb Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 07:35:01 +0000
-Subject: [PATCH 15/20] Fix Kiro replay clobbering compacted history
+Subject: [PATCH] Fix Kiro replay clobbering compacted history
 
 ---
  open-sse/utils/kiroSessionReplay.js           |  41 ++++--
@@ -228,3 +228,6 @@ index 00000000..ae2c3db3
 +    expect(JSON.stringify(compacted)).not.toContain(original);
 +  });
 +});
+-- 
+2.55.0
+

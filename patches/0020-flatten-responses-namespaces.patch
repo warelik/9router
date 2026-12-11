@@ -1,7 +1,7 @@
-From 69337f5888800cc71a669e0b5df7f3c7b12ab19c Mon Sep 17 00:00:00 2001
+From 821f46247bdfed1c35dffc3dde28984992adef0e Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Tue, 8 Dec 2026 15:21:00 +0000
-Subject: [PATCH 20/20] Flatten Responses namespaces for non-native providers
+Subject: [PATCH] Flatten Responses namespaces for non-native providers
 
 ---
  .../concerns/responsesNamespaces.js           | 134 ++++++++++++++++++
@@ -644,3 +644,6 @@ index 00000000..ce6ae84f
 +  expect(result.body).toBe(body);
 +  expect(result.toolNameMap.size).toBe(0);
 +});
+-- 
+2.55.0
+

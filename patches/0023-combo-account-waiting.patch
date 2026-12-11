@@ -1,7 +1,7 @@
-From f1cbcfc7c11e35fc7394ca36350f0823f9273f26 Mon Sep 17 00:00:00 2001
+From 36399c4a0ae52cb39a2f598b1d042d52f2c66d66 Mon Sep 17 00:00:00 2001
 From: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:56:45 +0000
-Subject: [PATCH 23/23] Wire combo account waiting into chat routing
+Subject: [PATCH] Wire combo account waiting into chat routing
 
 ACCOUNT_WAIT_DEADLINE_MS and COMBO_MODEL_WAIT_MS existed in configuration and combo internals, but production chat routing never passed the deadline, abort signal or per-member hold into account selection. Wire the full path, poll only transient account exhaustion, keep permanent credential failures immediate, and cover the production fallback regression.
 ---
@@ -14,7 +14,7 @@ ACCOUNT_WAIT_DEADLINE_MS and COMBO_MODEL_WAIT_MS existed in configuration and co
  create mode 100644 tests/unit/combo-hold-production.test.js
 
 diff --git a/open-sse/config/errorConfig.js b/open-sse/config/errorConfig.js
-index e04a70f..3536d13 100644
+index e04a70f0..3536d13c 100644
 --- a/open-sse/config/errorConfig.js
 +++ b/open-sse/config/errorConfig.js
 @@ -46,6 +46,10 @@ export const RATE_LIMIT_COOLDOWN_DIVISOR = 3;
@@ -29,7 +29,7 @@ index e04a70f..3536d13 100644
  export const MAX_RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
  
 diff --git a/open-sse/services/combo.js b/open-sse/services/combo.js
-index d7a2adc..aa6fd0a 100644
+index d7a2adc3..aa6fd0a6 100644
 --- a/open-sse/services/combo.js
 +++ b/open-sse/services/combo.js
 @@ -5,6 +5,7 @@
@@ -106,7 +106,7 @@ index d7a2adc..aa6fd0a 100644
        }
      }
 diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
-index 601db67..e98a006 100644
+index 601db67f..e98a0061 100644
 --- a/src/sse/handlers/chat.js
 +++ b/src/sse/handlers/chat.js
 @@ -19,10 +19,11 @@ import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
@@ -284,7 +284,7 @@ index 601db67..e98a006 100644
      if (shouldFallback) {
        log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
 diff --git a/tests/unit/combo-hold-deadline.test.js b/tests/unit/combo-hold-deadline.test.js
-index 50cd690..53a1a92 100644
+index 50cd6908..53a1a92d 100644
 --- a/tests/unit/combo-hold-deadline.test.js
 +++ b/tests/unit/combo-hold-deadline.test.js
 @@ -85,4 +85,22 @@ describe("combo account wait is driven by holdDeadlineAt only", () => {
@@ -312,7 +312,7 @@ index 50cd690..53a1a92 100644
  });
 diff --git a/tests/unit/combo-hold-production.test.js b/tests/unit/combo-hold-production.test.js
 new file mode 100644
-index 0000000..2f9cf9c
+index 00000000..2f9cf9c0
 --- /dev/null
 +++ b/tests/unit/combo-hold-production.test.js
 @@ -0,0 +1,171 @@

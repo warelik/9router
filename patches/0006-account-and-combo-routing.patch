@@ -1,7 +1,7 @@
-From 34a147a00cf927dde8761b5914eecb2a0f09bd29 Mon Sep 17 00:00:00 2001
+From 3b42938f783011ba9d2c5c3b2d53fa1f1374835f Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH 06/20] Manage account availability and native Gemini combos
+Subject: [PATCH] Manage account availability and native Gemini combos
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -64,10 +64,10 @@ index 032be6ce..88ac5ead 100644
  
  // Backward compat: COOLDOWN_MS object (used by index.js re-export)
 diff --git a/open-sse/config/runtimeConfig.js b/open-sse/config/runtimeConfig.js
-index b3e8394c..0998097f 100644
+index b4b48b6e..13a42230 100644
 --- a/open-sse/config/runtimeConfig.js
 +++ b/open-sse/config/runtimeConfig.js
-@@ -169,13 +169,41 @@ export const RETRY_CONFIG = {
+@@ -172,13 +172,41 @@ export const RETRY_CONFIG = {
  
  // Default retry config by status code: { attempts, delayMs }
  // Backward compat: if value is a number, treated as attempts with RETRY_CONFIG.delayMs
@@ -760,18 +760,18 @@ index 7833f007..c82db061 100644
      log.warn("CHAT", "Invalid model format", { model: modelStr });
      return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Invalid model format", options);
 diff --git a/src/sse/services/auth.js b/src/sse/services/auth.js
-index d868a465..b1af9202 100644
+index 8d033df7..4c60b813 100644
 --- a/src/sse/services/auth.js
 +++ b/src/sse/services/auth.js
 @@ -3,6 +3,7 @@ import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/con
- import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
+ import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, MODEL_LOCK_PREFIX, MODEL_LOCK_ALL } from "open-sse/services/accountFallback.js";
  import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
  import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
 +import { ACCOUNT_START_LIMIT_PER_MIN } from "open-sse/config/runtimeConfig.js";
  import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
  import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
  import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
-@@ -11,6 +12,35 @@ import * as log from "../utils/logger.js";
+@@ -18,6 +19,35 @@ const RATE_LIMIT_RECOVERY = {
  // Mutex to prevent race conditions during account selection
  let selectionMutex = Promise.resolve();
  
@@ -807,7 +807,7 @@ index d868a465..b1af9202 100644
  const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
  
  function githubMonthlyResetMs(status, errorText, provider) {
-@@ -107,7 +137,8 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+@@ -122,7 +152,8 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
      const azurePoolOwnsModel = isAzureDeployment && connections.some((conn) =>
        getAzureDeploymentPool(conn.providerSpecificData).includes(model));
  
@@ -817,7 +817,7 @@ index d868a465..b1af9202 100644
      const availableConnections = connections.filter(c => {
        if (excludeSet.has(c.id)) return false;
        if (isModelLockActive(c, model)) return false;
-@@ -116,6 +147,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+@@ -131,6 +162,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
          if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
          if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
        }
@@ -825,7 +825,7 @@ index d868a465..b1af9202 100644
        const enabled = c.providerSpecificData?.enabledModels;
        if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
        // Antigravity: skip if live quota exhausted for this model
-@@ -145,6 +177,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+@@ -160,6 +192,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
        // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
        const lockedConns = connections.filter(c => isModelLockActive(c, model));
        const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
@@ -838,7 +838,7 @@ index d868a465..b1af9202 100644
        if (isAntigravity && model && antigravityQuotaCache) {
          connections.forEach((c) => {
            const connQuotas = antigravityQuotaCache.get(c.id);
-@@ -230,6 +268,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+@@ -245,6 +283,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
  
      const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
  
@@ -850,10 +850,10 @@ index d868a465..b1af9202 100644
        authType: connection.authType,
        apiKey: connection.apiKey,
 diff --git a/src/sse/services/keyAccess.js b/src/sse/services/keyAccess.js
-index 6de0e321..5643f494 100644
+index b95e057c..3e9ac020 100644
 --- a/src/sse/services/keyAccess.js
 +++ b/src/sse/services/keyAccess.js
-@@ -26,6 +26,7 @@ import { getApiKeyByKey } from "@/lib/db/repos/apiKeysRepo.js";
+@@ -31,6 +31,7 @@ import { isKeyExpired, keyLimitStatus, formatLimitAmount } from "@/shared/utils/
  import { getCombos } from "@/lib/db/repos/combosRepo.js";
  import { getModelInfo, getComboModels } from "./model.js";
  import { resolveProviderId } from "@/shared/constants/providers.js";
@@ -861,7 +861,7 @@ index 6de0e321..5643f494 100644
  import {
    KEY_ACCESS_COMBO_OWNER,
    KEY_ACCESS_PROVIDER_AS_MODEL_KINDS,
-@@ -107,8 +108,10 @@ async function isModelStringAllowed(ctx, requested) {
+@@ -146,8 +147,10 @@ async function isModelStringAllowed(ctx, requested) {
    const sets = await getAllowSets(ctx);
    const info = await getModelInfo(requested);
    // provider null ⇔ an existing combo with no members (routes nowhere).
@@ -874,7 +874,7 @@ index 6de0e321..5643f494 100644
  }
  
  export function keyAccessDeniedResponse(ctx, requested) {
-@@ -126,9 +129,12 @@ export async function enforceKeyAccess(ctx, requested) {
+@@ -167,9 +170,12 @@ export async function enforceKeyAccess(ctx, requested) {
    if (typeof requested !== "string" || !requested) return keyAccessDeniedResponse(ctx, String(requested ?? ""));
    const sets = await getAllowSets(ctx);
    const comboModels = await getComboModels(requested);
@@ -890,7 +890,7 @@ index 6de0e321..5643f494 100644
    return allowed ? null : keyAccessDeniedResponse(ctx, requested);
  }
  
-@@ -143,7 +149,9 @@ export async function enforceKeyAccessResolved(ctx, requested, provider, model)
+@@ -186,7 +192,9 @@ export async function enforceKeyAccessResolved(ctx, requested, provider, model)
    const label = requested || (provider ? `${provider}/${model ?? ""}` : "");
    if (!provider || !model) return keyAccessDeniedResponse(ctx, label);
    const sets = await getAllowSets(ctx);
@@ -1568,3 +1568,6 @@ index 00000000..680f2667
 +    expect(services.handleChatCore).toHaveBeenCalled();
 +  });
 +});
+-- 
+2.55.0
+

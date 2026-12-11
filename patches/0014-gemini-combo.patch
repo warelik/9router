@@ -1,7 +1,7 @@
-From a23ed299669ea3cc4d4f831fdd7123fb25d7aa1c Mon Sep 17 00:00:00 2001
+From 3d95fd2053048ca7ee24c68761a371309a56c31e Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 27 Nov 2026 20:21:39 +0000
-Subject: [PATCH 14/20] Preserve native Gemini combo responses and nested model
+Subject: [PATCH] Preserve native Gemini combo responses and nested model
  identity
 
 ---
@@ -15,7 +15,7 @@ Subject: [PATCH 14/20] Preserve native Gemini combo responses and nested model
  7 files changed, 247 insertions(+), 79 deletions(-)
 
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 22421476..90165c61 100644
+index fb07f01d..485c3da3 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -13,7 +13,7 @@ import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModel
@@ -659,3 +659,6 @@ index 680f2667..037edb3c 100644
 +    expect(flashCalls.map(call => call.body.model)).toEqual(["aistudio/literal-model(medium)"]);
 +  });
  });
+-- 
+2.55.0
+

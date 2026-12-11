@@ -1,4 +1,4 @@
-From 030ecbf5b3c44ee2e9a6b07a40325a6572480385 Mon Sep 17 00:00:00 2001
+From 557d7f54b22a9cd4ee1ca5b87f485267113bae8b Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Thu, 10 Dec 2026 18:15:54 +0000
 Subject: [PATCH] Honor Google retry hints in upstream errors
@@ -15,7 +15,7 @@ short exponential cooldown.
  create mode 100644 tests/unit/google-retry-info.test.js
 
 diff --git a/open-sse/utils/error.js b/open-sse/utils/error.js
-index 6992d4a..629c2ca 100644
+index 6992d4a4..629c2ca4 100644
 --- a/open-sse/utils/error.js
 +++ b/open-sse/utils/error.js
 @@ -50,6 +50,24 @@ export async function writeStreamError(writer, statusCode, message) {
@@ -72,7 +72,7 @@ index 6992d4a..629c2ca 100644
  
  /**
 diff --git a/tests/unit/combo-hold-production.test.js b/tests/unit/combo-hold-production.test.js
-index 6a070ea..cae688f 100644
+index 6a070eac..cae688fb 100644
 --- a/tests/unit/combo-hold-production.test.js
 +++ b/tests/unit/combo-hold-production.test.js
 @@ -176,6 +176,64 @@ describe("production combo account waiting", () => {
@@ -142,7 +142,7 @@ index 6a070ea..cae688f 100644
        allRateLimited: true,
 diff --git a/tests/unit/google-retry-info.test.js b/tests/unit/google-retry-info.test.js
 new file mode 100644
-index 0000000..05a9f2c
+index 00000000..05a9f2cd
 --- /dev/null
 +++ b/tests/unit/google-retry-info.test.js
 @@ -0,0 +1,50 @@

@@ -1,7 +1,7 @@
-From ce1c7126bdfb6a21ddbc91ad47f4ae1d69f57fb7 Mon Sep 17 00:00:00 2001
+From 7f85ac215e7c4639648500a729626e4ee2eb73a8 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:10:49 +0000
-Subject: [PATCH 16/20] Preserve rewritten history and request-local compaction
+Subject: [PATCH] Preserve rewritten history and request-local compaction
 
 ---
  open-sse/executors/base.js                    |   2 +-
@@ -38,10 +38,10 @@ index cdc60931..0438e442 100644
        const headers = this.buildHeaders(credentials, stream, url, model, transformedBody);
        // User per-provider override wins over registry headers (blocked names filtered at the API)
 diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
-index 4013ecbb..0c39c42d 100644
+index 4c14e3e5..54257b27 100644
 --- a/open-sse/executors/codex.js
 +++ b/open-sse/executors/codex.js
-@@ -280,6 +280,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -283,6 +283,7 @@ export class CodexExecutor extends BaseExecutor {
    constructor() {
      super("codex", PROVIDERS.codex);
      this._currentSessionId = null;
@@ -49,7 +49,7 @@ index 4013ecbb..0c39c42d 100644
    }
  
    /**
-@@ -309,9 +310,9 @@ export class CodexExecutor extends BaseExecutor {
+@@ -312,9 +313,9 @@ export class CodexExecutor extends BaseExecutor {
      return headers;
    }
  
@@ -61,7 +61,7 @@ index 4013ecbb..0c39c42d 100644
    }
  
    async refreshCredentials(credentials, log) {
-@@ -602,7 +603,8 @@ export class CodexExecutor extends BaseExecutor {
+@@ -608,7 +609,8 @@ export class CodexExecutor extends BaseExecutor {
     * Image fetching is handled separately in prefetchImages() so this stays sync.
     */
    transformRequest(model, body, stream, credentials) {
@@ -71,7 +71,7 @@ index 4013ecbb..0c39c42d 100644
      delete body._compact;
      // Resolve conversation-stable session_id (priority: body → assistant-text → workspace → machine)
      this._currentSessionId = resolveCacheSessionId(body, credentials);
-@@ -620,7 +622,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -626,7 +628,7 @@ export class CodexExecutor extends BaseExecutor {
      // History with hosted web_search_call items requires the tool to be declared;
      // otherwise upstream answers 200 with a terminal SSE error. The /compact
      // endpoint was not observed failing this way, so its request is left unchanged.
@@ -542,7 +542,7 @@ index 87d64574..6a16af18 100644
      return { response: finalResponse, url: PPLX_SSE_ENDPOINT, headers, transformedBody: pplxBody };
    }
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 90165c61..486f0102 100644
+index 485c3da3..097eb4dd 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -3,6 +3,7 @@ import { translateRequest } from "../translator/index.js";
@@ -915,3 +915,6 @@ index 00000000..0a742abe
 +  expect(upstreamBody().input[0]).toEqual(compact);
 +  expect(upstreamBody().previous_response_id).toBe(ref);
 +});
+-- 
+2.55.0
+

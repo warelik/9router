@@ -1,7 +1,7 @@
-From 82f13c09bf298510f6365b20887f480aead8a034 Mon Sep 17 00:00:00 2001
+From 19a67d818474739123c2de54550f9980d64c25f2 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 27 Nov 2026 20:03:43 +0000
-Subject: [PATCH 11/20] fix(antigravity): preserve translated execute lifecycle
+Subject: [PATCH] fix(antigravity): preserve translated execute lifecycle
 
 ---
  open-sse/executors/antigravity.js     | 22 +++++++++-------------
@@ -76,3 +76,6 @@ index da0e09d7..2d7c95c3 100644
    it("still caps models without long decode at 64000", async () => {
      fetchMock.mockResolvedValueOnce(jsonResponse({ response: { candidates: [cand([{ text: "x" }], { finishReason: "STOP" })] } }));
      await run("gemini-4-argon-high", 300000);
+-- 
+2.55.0
+
