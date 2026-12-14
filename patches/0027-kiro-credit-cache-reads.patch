@@ -1,0 +1,249 @@
+From b908d6c4be02406b3ead9101a1a21798126c50c2 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Mon, 14 Dec 2026 18:44:11 +0000
+Subject: [PATCH] Derive Kiro cache reads from charged credits
+
+Kiro reports credits but no cache tokens. Estimate cache_read_input_tokens for calibrated models from the measured credit rates, and keep Claude input_tokens exclusive of cached tokens.
+---
+ open-sse/executors/kiro.js                    | 25 +++++
+ .../translator/response/kiro-to-claude.js     | 36 +++-----
+ tests/unit/kiro-credit-cache.test.js          | 91 +++++++++++++++++++
+ .../kiro-usage-and-tool-integrity.test.js     |  6 +-
+ 4 files changed, 134 insertions(+), 24 deletions(-)
+ create mode 100644 tests/unit/kiro-credit-cache.test.js
+
+diff --git a/open-sse/executors/kiro.js b/open-sse/executors/kiro.js
+index a7479eb4..540b060d 100644
+--- a/open-sse/executors/kiro.js
++++ b/open-sse/executors/kiro.js
+@@ -45,6 +45,29 @@ const KIRO_EVENT_TYPES = new Set([
+   "meteringEvent",
+   "metricsEvent"
+ ]);
++// Kiro reports credits, not cache tokens. Measured 2026-12-14: an uncached
++// input token costs 6.146e-6 credits at a 1.0x rate, a cache read costs
++// `cacheRead` of that, and an estimated output token about 20x. Models absent
++// here get no estimate.
++const KIRO_CREDITS_PER_TOKEN = 6.146e-6;
++const KIRO_OUTPUT_TOKEN_WEIGHT = 20;
++const KIRO_CACHE_PRICING = {
++  "claude-sonnet-5.5": { rate: 1.3, cacheRead: 0.2718 },
++  "claude-opus-5.5": { rate: 2.0, cacheRead: 0.2718 }
++};
++
++/** Cache-read tokens implied by the credits Kiro charged for a turn, or 0. */
++export function estimateKiroCacheRead(usage, upstreamModel) {
++  const pricing = KIRO_CACHE_PRICING[upstreamModel];
++  const credits = Number(usage?.kiro_credits);
++  const prompt = Number(usage?.prompt_tokens) || 0;
++  if (!pricing || !Number.isFinite(credits) || prompt <= 0 || usage.cache_read_input_tokens !== undefined) return 0;
++  const billed = credits / (KIRO_CREDITS_PER_TOKEN * pricing.rate);
++  const output = Number(usage.completion_tokens) || 0;
++  const read = (prompt + KIRO_OUTPUT_TOKEN_WEIGHT * output - billed) / (1 - pricing.cacheRead);
++  return Math.max(0, Math.min(prompt, Math.round(read)));
++}
++
+ const encoder = new TextEncoder();
+ const decoder = new TextDecoder();
+ const REPAIR_INSTRUCTIONS = Object.freeze({
+@@ -1304,6 +1327,8 @@ export class KiroExecutor extends BaseExecutor {
+           total_tokens: prompt + completion
+         };
+       }
++      const cacheRead = estimateKiroCacheRead(state.usage, capabilityModel);
++      if (cacheRead > 0) state.usage = { ...state.usage, cache_read_input_tokens: cacheRead };
+       const finishReason = truncatedAfterOutput
+         ? "length"
+         : state.hasToolCalls
+diff --git a/open-sse/translator/response/kiro-to-claude.js b/open-sse/translator/response/kiro-to-claude.js
+index eeccab0e..1d439f50 100644
+--- a/open-sse/translator/response/kiro-to-claude.js
++++ b/open-sse/translator/response/kiro-to-claude.js
+@@ -74,6 +74,19 @@ function convertFinishReason(reason) {
+   }
+ }
+ 
++// The executor's prompt_tokens include cached tokens (Chat semantics); Claude's
++// input_tokens exclude cache reads and writes. Both cache spellings are accepted:
++// the executor emits the flat form, passthrough responses the nested details form.
++function claudeUsage(promptTokens, outputTokens, usage) {
++  const cacheRead = usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens;
++  const cacheCreation = usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_tokens;
++  const cached = (typeof cacheRead === "number" ? cacheRead : 0) + (typeof cacheCreation === "number" ? cacheCreation : 0);
++  const out = { input_tokens: Math.max(0, promptTokens - cached), output_tokens: outputTokens };
++  if (typeof cacheRead === "number") out.cache_read_input_tokens = cacheRead;
++  if (typeof cacheCreation === "number") out.cache_creation_input_tokens = cacheCreation;
++  return out;
++}
++
+ /**
+  * Convert one OpenAI-format chunk (from KiroExecutor) into Claude SSE events.
+  * Returns an array of Claude events, or null when the chunk yields nothing.
+@@ -114,16 +127,7 @@ export function kiroToClaudeResponse(chunk, state) {
+       typeof data.usage.completion_tokens === "number"
+         ? data.usage.completion_tokens
+         : 0;
+-    state.usage = { input_tokens: promptTokens, output_tokens: outputTokens };
+-    // Claude clients read cache_read/cache_creation to price a turn and to size
+-    // their prompt cache. Both spellings are accepted because the Kiro executor
+-    // emits the Chat shape and passthrough responses use the nested details form.
+-    const cacheRead = data.usage.cache_read_input_tokens
+-      ?? data.usage.prompt_tokens_details?.cached_tokens;
+-    const cacheCreation = data.usage.cache_creation_input_tokens
+-      ?? data.usage.prompt_tokens_details?.cache_creation_tokens;
+-    if (typeof cacheRead === "number") state.usage.cache_read_input_tokens = cacheRead;
+-    if (typeof cacheCreation === "number") state.usage.cache_creation_input_tokens = cacheCreation;
++    state.usage = claudeUsage(promptTokens, outputTokens, data.usage);
+   }
+ 
+   // First chunk → emit message_start.
+@@ -324,17 +328,7 @@ export function kiroToClaudeNonStreaming(data) {
+     content,
+     model: data?.model || "kiro",
+     stop_reason: convertFinishReason(choice?.finish_reason || "stop"),
+-    usage: {
+-      input_tokens: usage.prompt_tokens || 0,
+-      output_tokens: usage.completion_tokens || 0,
+-      // Same cache preservation as the streaming path above.
+-      ...(typeof (usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens) === "number"
+-        ? { cache_read_input_tokens: usage.cache_read_input_tokens ?? usage.prompt_tokens_details.cached_tokens }
+-        : {}),
+-      ...(typeof (usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_tokens) === "number"
+-        ? { cache_creation_input_tokens: usage.cache_creation_input_tokens ?? usage.prompt_tokens_details.cache_creation_tokens }
+-        : {}),
+-    },
++    usage: claudeUsage(usage.prompt_tokens || 0, usage.completion_tokens || 0, usage),
+   };
+ }
+ 
+diff --git a/tests/unit/kiro-credit-cache.test.js b/tests/unit/kiro-credit-cache.test.js
+new file mode 100644
+index 00000000..e3fea516
+--- /dev/null
++++ b/tests/unit/kiro-credit-cache.test.js
+@@ -0,0 +1,91 @@
++import { describe, it, expect, vi } from "vitest";
++
++vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
++
++const { KiroExecutor, estimateKiroCacheRead } = await import("../../open-sse/executors/kiro.js");
++import { crc32 } from "../../open-sse/utils/awsEventStream.js";
++import { kiroToClaudeResponse } from "../../open-sse/translator/response/kiro-to-claude.js";
++
++// Live Kiro measurements (2026-12-14): one 41k-token history prefix in one
++// conversation, sent cold and then again warm. Kiro reports only credits.
++const SONNET_COLD = { kiro_credits: 0.32919401731343284, prompt_tokens: 41201, completion_tokens: 1 };
++const SONNET_WARM = { kiro_credits: 0.08946819641791048, prompt_tokens: 41201, completion_tokens: 1 };
++const OPUS_COLD = { kiro_credits: 0.5070045731343283, prompt_tokens: 41245, completion_tokens: 1 };
++const OPUS_WARM = { kiro_credits: 0.13779263283582094, prompt_tokens: 41245, completion_tokens: 1 };
++
++const enc = new TextEncoder();
++
++function header(name, value) {
++  const n = enc.encode(name);
++  const v = enc.encode(value);
++  const out = new Uint8Array(4 + n.length + v.length);
++  out[0] = n.length;
++  out.set(n, 1);
++  out[1 + n.length] = 7;
++  new DataView(out.buffer).setUint16(2 + n.length, v.length, false);
++  out.set(v, 4 + n.length);
++  return out;
++}
++
++function frame(eventType, payload) {
++  const headers = [header(":message-type", "event"), header(":event-type", eventType), header(":content-type", "application/json")];
++  const headersLen = headers.reduce((s, h) => s + h.length, 0);
++  const body = enc.encode(JSON.stringify(payload));
++  const total = 12 + headersLen + body.length + 4;
++  const out = new Uint8Array(total);
++  const view = new DataView(out.buffer);
++  view.setUint32(0, total, false);
++  view.setUint32(4, headersLen, false);
++  view.setUint32(8, crc32(out.subarray(0, 8)), false);
++  let off = 12;
++  for (const h of headers) { out.set(h, off); off += h.length; }
++  out.set(body, off);
++  view.setUint32(total - 4, crc32(out.subarray(0, total - 4)), false);
++  return out;
++}
++
++async function finalUsage(credits) {
++  const frames = [
++    frame("assistantResponseEvent", { content: "OK" }),
++    frame("metadataEvent", { stopReason: "END_TURN" }),
++    frame("meteringEvent", { usage: credits, unit: "credit" }),
++    frame("contextUsageEvent", { contextUsagePercentage: 4.12 })
++  ];
++  const raw = new Response(new ReadableStream({
++    start(c) { for (const f of frames) c.enqueue(f); c.close(); }
++  }), { status: 200 });
++  const text = await new KiroExecutor().transformEventStreamToSSE(raw, "claude-sonnet-5.5").text();
++  const usages = text.split("\n").filter(l => l.startsWith("data: ") && l.includes('"usage"'))
++    .map(l => JSON.parse(l.slice(6)).usage);
++  return usages[usages.length - 1];
++}
++
++describe("Kiro cache reads derived from charged credits", () => {
++  it("reports no cache for cold turns and a full prefix for warm turns", () => {
++    expect(estimateKiroCacheRead(SONNET_COLD, "claude-sonnet-5.5")).toBeLessThan(100);
++    expect(estimateKiroCacheRead(OPUS_COLD, "claude-opus-5.5")).toBeLessThan(100);
++    expect(estimateKiroCacheRead(SONNET_WARM, "claude-sonnet-5.5")).toBe(41201);
++    expect(estimateKiroCacheRead(OPUS_WARM, "claude-opus-5.5")).toBe(41245);
++  });
++
++  it("leaves uncalibrated models and upstream-reported cache untouched", () => {
++    expect(estimateKiroCacheRead(SONNET_WARM, "claude-haiku-5.5")).toBe(0);
++    expect(estimateKiroCacheRead({ ...SONNET_WARM, cache_read_input_tokens: 5 }, "claude-sonnet-5.5")).toBe(0);
++    expect(estimateKiroCacheRead({ prompt_tokens: 41201, completion_tokens: 1 }, "claude-sonnet-5.5")).toBe(0);
++  });
++
++  it("emits the estimate on the stream and Claude input_tokens excludes it", async () => {
++    const cold = await finalUsage(SONNET_COLD.kiro_credits * 1.01);
++    expect(cold.cache_read_input_tokens).toBeUndefined();
++
++    const warm = await finalUsage(SONNET_WARM.kiro_credits);
++    expect(warm.cache_read_input_tokens).toBeGreaterThan(warm.prompt_tokens * 0.99);
++
++    const state = {};
++    kiroToClaudeResponse({ choices: [{ index: 0, delta: { content: "OK" } }], usage: warm }, state);
++    const events = kiroToClaudeResponse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: warm }, state) || [];
++    const usage = events.find(e => e.type === "message_delta")?.usage;
++    expect(usage.cache_read_input_tokens).toBe(warm.cache_read_input_tokens);
++    expect(usage.input_tokens).toBe(warm.prompt_tokens - warm.cache_read_input_tokens);
++  });
++});
+diff --git a/tests/unit/kiro-usage-and-tool-integrity.test.js b/tests/unit/kiro-usage-and-tool-integrity.test.js
+index 94908b5f..4ced4e24 100644
+--- a/tests/unit/kiro-usage-and-tool-integrity.test.js
++++ b/tests/unit/kiro-usage-and-tool-integrity.test.js
+@@ -294,7 +294,7 @@ describe("D: cache tokens survive the kiro -> claude translation", () => {
+       cache_read_input_tokens: 98000,
+       cache_creation_input_tokens: 1912
+     })).toEqual({
+-      input_tokens: 103000,
++      input_tokens: 3088,
+       output_tokens: 640,
+       cache_read_input_tokens: 98000,
+       cache_creation_input_tokens: 1912
+@@ -307,7 +307,7 @@ describe("D: cache tokens survive the kiro -> claude translation", () => {
+       completion_tokens: 20,
+       prompt_tokens_details: { cached_tokens: 480, cache_creation_tokens: 20 }
+     })).toEqual({
+-      input_tokens: 500,
++      input_tokens: 0,
+       output_tokens: 20,
+       cache_read_input_tokens: 480,
+       cache_creation_input_tokens: 20
+@@ -325,7 +325,7 @@ describe("D: cache tokens survive the kiro -> claude translation", () => {
+       usage: { prompt_tokens: 90, completion_tokens: 4, cache_read_input_tokens: 80 }
+     });
+     expect(message.usage).toMatchObject({
+-      input_tokens: 90,
++      input_tokens: 10,
+       output_tokens: 4,
+       cache_read_input_tokens: 80
+     });
+-- 
+2.55.0
+
