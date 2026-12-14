@@ -1,4 +1,4 @@
-From 85aec2ddf7346efbeb550cfd733631ff854264eb Mon Sep 17 00:00:00 2001
+From e709081312d9b8bffda3ba4ad2eb14b96414791f Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 07:35:01 +0000
 Subject: [PATCH] Fix Kiro replay clobbering compacted history
@@ -228,6 +228,3 @@ index 00000000..ae2c3db3
 +    expect(JSON.stringify(compacted)).not.toContain(original);
 +  });
 +});
--- 
-2.55.0
-

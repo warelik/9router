@@ -1,4 +1,4 @@
-From 4ed3c3af39e111ca361ab9e188f944834f179a63 Mon Sep 17 00:00:00 2001
+From 9f12d438b5c162c79329d0a6262120196e4cfae4 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Mon, 14 Dec 2026 09:58:26 +0000
 Subject: [PATCH] Preserve Kiro signed reasoning replay, metadata usage, and
@@ -19,7 +19,7 @@ Subject: [PATCH] Preserve Kiro signed reasoning replay, metadata usage, and
  create mode 100644 tests/unit/kiro-reasoning-replay.test.js
 
 diff --git a/open-sse/executors/kiro.js b/open-sse/executors/kiro.js
-index 77172dc..a7479eb 100644
+index 77172dc6..a7479eb4 100644
 --- a/open-sse/executors/kiro.js
 +++ b/open-sse/executors/kiro.js
 @@ -226,6 +226,40 @@ function inspectSSEChunk(chunk, state) {
@@ -130,7 +130,7 @@ index 77172dc..a7479eb 100644
          const percentage = Number(event.payload?.contextUsagePercentage);
          if (Number.isFinite(percentage)) {
 diff --git a/open-sse/translator/concerns/kiroConversation.js b/open-sse/translator/concerns/kiroConversation.js
-index b19e9ba..3a18b27 100644
+index b19e9ba6..3a18b278 100644
 --- a/open-sse/translator/concerns/kiroConversation.js
 +++ b/open-sse/translator/concerns/kiroConversation.js
 @@ -150,6 +150,9 @@ function mergeUser(target, source) {
@@ -144,7 +144,7 @@ index b19e9ba..3a18b27 100644
      target.toolUses = [...(target.toolUses || []), ...source.toolUses];
    }
 diff --git a/open-sse/translator/request/claude-to-kiro.js b/open-sse/translator/request/claude-to-kiro.js
-index 4eae33c..148bbca 100644
+index 4eae33c6..148bbca4 100644
 --- a/open-sse/translator/request/claude-to-kiro.js
 +++ b/open-sse/translator/request/claude-to-kiro.js
 @@ -48,6 +48,7 @@ function convertClaudeMessagesToKiro(messages, model) {
@@ -203,7 +203,7 @@ index 4eae33c..148bbca 100644
      currentMessage,
    });
 diff --git a/open-sse/translator/request/openai-to-kiro.js b/open-sse/translator/request/openai-to-kiro.js
-index 54cc775..feda98c 100644
+index 54cc7757..feda98cb 100644
 --- a/open-sse/translator/request/openai-to-kiro.js
 +++ b/open-sse/translator/request/openai-to-kiro.js
 @@ -371,7 +371,7 @@ export function openaiToKiroRequest(model, body, stream, credentials) {
@@ -216,7 +216,7 @@ index 54cc775..feda98c 100644
      currentMessage,
    });
 diff --git a/open-sse/translator/response/kiro-to-claude.js b/open-sse/translator/response/kiro-to-claude.js
-index 40d9919..eeccab0 100644
+index 40d9919f..eeccab0e 100644
 --- a/open-sse/translator/response/kiro-to-claude.js
 +++ b/open-sse/translator/response/kiro-to-claude.js
 @@ -149,9 +149,11 @@ export function kiroToClaudeResponse(chunk, state) {
@@ -269,7 +269,7 @@ index 40d9919..eeccab0 100644
  
    // Regular text content.
 diff --git a/open-sse/translator/response/kiro-to-openai.js b/open-sse/translator/response/kiro-to-openai.js
-index c0f2f7c..7a6c58e 100644
+index c0f2f7cf..7a6c58e7 100644
 --- a/open-sse/translator/response/kiro-to-openai.js
 +++ b/open-sse/translator/response/kiro-to-openai.js
 @@ -33,26 +33,38 @@ export function kiroToOpenAIResponse(chunk, state) {
@@ -330,7 +330,7 @@ index c0f2f7c..7a6c58e 100644
    
    // Handle string chunk (raw SSE data)
 diff --git a/tests/translator/__snapshots__/golden-request.test.js.snap b/tests/translator/__snapshots__/golden-request.test.js.snap
-index 6e4baee..7abb91e 100644
+index 6e4baee3..7abb91ed 100644
 --- a/tests/translator/__snapshots__/golden-request.test.js.snap
 +++ b/tests/translator/__snapshots__/golden-request.test.js.snap
 @@ -240,9 +240,7 @@ exports[`GOLDEN request: OpenAI → Kiro > full body (image base64 + tool_result
@@ -345,7 +345,7 @@ index 6e4baee..7abb91e 100644
          "origin": "AI_EDITOR",
          "userInputMessageContext": {
 diff --git a/tests/translator/claude-kiro-direct.test.js b/tests/translator/claude-kiro-direct.test.js
-index 67b7caf..f4b498c 100644
+index 67b7cafc..f4b498c9 100644
 --- a/tests/translator/claude-kiro-direct.test.js
 +++ b/tests/translator/claude-kiro-direct.test.js
 @@ -43,7 +43,7 @@ describe("Claude → Kiro (direct route)", () => {
@@ -359,7 +359,7 @@ index 67b7caf..f4b498c 100644
  
 diff --git a/tests/unit/kiro-reasoning-replay.test.js b/tests/unit/kiro-reasoning-replay.test.js
 new file mode 100644
-index 0000000..434453b
+index 00000000..434453b3
 --- /dev/null
 +++ b/tests/unit/kiro-reasoning-replay.test.js
 @@ -0,0 +1,437 @@
@@ -801,7 +801,7 @@ index 0000000..434453b
 +  });
 +});
 diff --git a/tests/unit/openai-to-kiro.test.js b/tests/unit/openai-to-kiro.test.js
-index 853c805..6a49352 100644
+index b8a29583..a946968a 100644
 --- a/tests/unit/openai-to-kiro.test.js
 +++ b/tests/unit/openai-to-kiro.test.js
 @@ -600,7 +600,7 @@ describe("openaiToKiroRequest", () => {
@@ -822,6 +822,3 @@ index 853c805..6a49352 100644
        expect(second.conversationState.currentMessage.userInputMessage.content).toContain("second turn");
      });
  
--- 
-2.55.0
-

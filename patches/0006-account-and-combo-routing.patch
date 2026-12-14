@@ -1,4 +1,4 @@
-From 3b42938f783011ba9d2c5c3b2d53fa1f1374835f Mon Sep 17 00:00:00 2001
+From 5077fdcf49cecbf4d1695c108bb5a584555e3e60 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH] Manage account availability and native Gemini combos
@@ -1568,6 +1568,3 @@ index 00000000..680f2667
 +    expect(services.handleChatCore).toHaveBeenCalled();
 +  });
 +});
--- 
-2.55.0
-

@@ -1,4 +1,4 @@
-From 4d8456015032e69471730e0451f236afb3fc3bfa Mon Sep 17 00:00:00 2001
+From 0a772525bd6b50780f8db862e33ad6aaa508138e Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH] Preserve Responses transport and Codex collaboration
@@ -60,7 +60,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  create mode 100644 tests/unit/undeclared-responses-sse.test.js
 
 diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
-index e4f00d69..4c14e3e5 100644
+index 787d45fa..f1f8af51 100644
 --- a/open-sse/executors/codex.js
 +++ b/open-sse/executors/codex.js
 @@ -1,15 +1,16 @@
@@ -82,7 +82,7 @@ index e4f00d69..4c14e3e5 100644
  import { dbg } from "../utils/debugLog.js";
  import { resolveSessionId } from "../utils/sessionManager.js";
  import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
-@@ -45,7 +46,7 @@ const SERVER_ID_PATTERN = /^(rs|fc|resp|msg)_/;
+@@ -52,7 +53,7 @@ const SERVER_ID_PATTERN = /^(rs|fc|resp|msg)_/;
  
  // Hosted tool types that Codex/OpenAI Responses executes server-side
  const CODEX_HOSTED_TOOL_TYPES = new Set([
@@ -91,7 +91,7 @@ index e4f00d69..4c14e3e5 100644
    "computer", "computer_use_preview", "code_interpreter", "mcp", "local_shell",
    "tool_search"
  ]);
-@@ -70,14 +71,15 @@ function convertSystemToDeveloperRole(body) {
+@@ -77,14 +78,15 @@ function convertSystemToDeveloperRole(body) {
    }
  }
  
@@ -109,7 +109,7 @@ index e4f00d69..4c14e3e5 100644
          && !(preserveLitePrefix && item.role === "developer" && item.id.startsWith("msg_"))) delete item.id;
      }
      return true;
-@@ -252,7 +254,9 @@ function classifyCodexBootstrapFrame(frame) {
+@@ -259,7 +261,9 @@ function classifyCodexBootstrapFrame(frame) {
    if (errorBody || eventType === "error" || eventType === "response.failed") {
      const matched = codexOverloadPattern(errorBody);
      if (matched) return { kind: "overload", matched, message: extractSseErrorMessage(frame, matched) };
@@ -118,9 +118,9 @@ index e4f00d69..4c14e3e5 100644
 +    const status = errorType === "invalid_request_error" ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.BAD_GATEWAY;
 +    return { kind: "terminal", eventType: eventType || "error", status };
    }
+   if (CODEX_SSE_HEARTBEAT_EVENT_TYPES.has(eventType)) return { kind: "heartbeat" };
    if (CODEX_SSE_HANDSHAKE_EVENT_TYPES.has(eventType)) return { kind: "handshake" };
-   return { kind: "output" };
-@@ -287,7 +291,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -295,7 +299,7 @@ export class CodexExecutor extends BaseExecutor {
     */
    buildHeaders(credentials, stream = true, _url = null, model = null, body = null) {
      const headers = super.buildHeaders(credentials, stream);
@@ -129,7 +129,7 @@ index e4f00d69..4c14e3e5 100644
        headers["x-openai-internal-codex-responses-lite"] = "true";
      }
      headers["session_id"] = this._currentSessionId || credentials?.connectionId || "default";
-@@ -395,6 +399,13 @@ export class CodexExecutor extends BaseExecutor {
+@@ -403,6 +407,13 @@ export class CodexExecutor extends BaseExecutor {
          result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || CODEX_MODEL_CAPACITY_MESSAGE);
          return result;
        }
@@ -143,7 +143,7 @@ index e4f00d69..4c14e3e5 100644
        if (attempt >= attempts) {
          args.log?.warn?.("RETRY", `CODEX | SSE overloaded "${peek.matched}" — retries exhausted (${attempt}/${attempts})`);
          result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || peek.matched);
-@@ -408,10 +419,11 @@ export class CodexExecutor extends BaseExecutor {
+@@ -416,10 +427,11 @@ export class CodexExecutor extends BaseExecutor {
    }
  
    // Peek first N bytes of SSE body to detect upstream transient errors.
@@ -157,7 +157,7 @@ index e4f00d69..4c14e3e5 100644
      const reader = response.body.getReader();
      const decoder = new TextDecoder();
      const chunks = [];
-@@ -425,6 +437,8 @@ export class CodexExecutor extends BaseExecutor {
+@@ -434,6 +446,8 @@ export class CodexExecutor extends BaseExecutor {
      let message = null;
      let accountFallback = false;
      let startupOverload = false;
@@ -166,7 +166,7 @@ index e4f00d69..4c14e3e5 100644
      try {
        while (text.length < CODEX_SSE_PEEK_BYTES) {
          const { done, value } = await (isSse && buffersJson ? readResponsesJsonChunk(reader) : reader.read());
-@@ -437,6 +451,8 @@ export class CodexExecutor extends BaseExecutor {
+@@ -446,6 +460,8 @@ export class CodexExecutor extends BaseExecutor {
                message = classified.message;
                startupOverload = true;
                accountFallback = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.includes(matched);
@@ -175,7 +175,7 @@ index e4f00d69..4c14e3e5 100644
              }
            }
            break;
-@@ -457,6 +473,13 @@ export class CodexExecutor extends BaseExecutor {
+@@ -466,6 +482,13 @@ export class CodexExecutor extends BaseExecutor {
                release = true;
                break;
              }
@@ -186,10 +186,10 @@ index e4f00d69..4c14e3e5 100644
 +              release = true;
 +              break;
 +            }
-             if (classified.kind === "comment" || classified.kind === "handshake") {
-               // Bound the uncommitted window; past the limit the stream is released untouched.
-               if (++bufferedHandshakes > CODEX_SSE_BOOTSTRAP_MAX_EVENTS) {
-@@ -476,7 +499,36 @@ export class CodexExecutor extends BaseExecutor {
+             if (classified.kind === "comment" || classified.kind === "heartbeat" || classified.kind === "handshake") {
+               // Bound the uncommitted window; past either limit the stream is released untouched.
+               // Queue heartbeats only count against the time limit.
+@@ -490,7 +513,36 @@ export class CodexExecutor extends BaseExecutor {
          if (accountHit) { matched = accountHit; accountFallback = true; break; }
          const retryHit = CODEX_SSE_RETRY_PATTERNS.find(p => lowerText.includes(p));
          if (retryHit) { matched = retryHit; break; }
@@ -227,7 +227,7 @@ index e4f00d69..4c14e3e5 100644
        }
      } catch (e) {
        if (e instanceof ResponsesJsonIdleTimeoutError) {
-@@ -486,10 +538,20 @@ export class CodexExecutor extends BaseExecutor {
+@@ -500,10 +552,20 @@ export class CodexExecutor extends BaseExecutor {
        dbg("CODEX", `peek read error: ${e.message}`);
      }
  
@@ -250,7 +250,7 @@ index e4f00d69..4c14e3e5 100644
      }
  
      reader.releaseLock();
-@@ -513,7 +575,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -527,7 +589,7 @@ export class CodexExecutor extends BaseExecutor {
          return upstreamReader?.cancel(reason);
        },
      });
@@ -259,7 +259,7 @@ index e4f00d69..4c14e3e5 100644
    }
  
    // Parse Codex usage_limit_reached to extract precise resetsAtMs; fallback to default otherwise
-@@ -553,34 +615,44 @@ export class CodexExecutor extends BaseExecutor {
+@@ -567,34 +629,44 @@ export class CodexExecutor extends BaseExecutor {
      // Convert string input to array format (Codex API requires input as array)
      const normalized = normalizeResponsesInput(body.input);
      if (normalized) body.input = normalized;
@@ -312,7 +312,7 @@ index e4f00d69..4c14e3e5 100644
  
      // Ensure input is present and non-empty (Codex API rejects empty input)
      if (!body.input || (Array.isArray(body.input) && body.input.length === 0)) {
-@@ -616,13 +688,13 @@ export class CodexExecutor extends BaseExecutor {
+@@ -630,13 +702,13 @@ export class CodexExecutor extends BaseExecutor {
      if (responsesLite) {
        // Codex 0.155 carries tools and instructions as input prefix items.
        const input = Array.isArray(body.input) ? body.input : [body.input];
@@ -4680,6 +4680,3 @@ index 00000000..8a0e19b6
 +    expect(handleNonStreamingResponseMock).not.toHaveBeenCalled();
 +  });
 +});
--- 
-2.55.0
-

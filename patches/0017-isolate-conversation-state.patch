@@ -1,4 +1,4 @@
-From 52bf66b1f50b9808f973266ad424543e3a339b4a Mon Sep 17 00:00:00 2001
+From d2f1f8ac87979b06d2f8e954bc33ab877c7da071 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:29:39 +0000
 Subject: [PATCH] Isolate conversation and combo request state
@@ -25,7 +25,7 @@ Subject: [PATCH] Isolate conversation and combo request state
  create mode 100644 tests/unit/gemini-thought-signature-scoping.test.js
 
 diff --git a/open-sse/executors/antigravity.js b/open-sse/executors/antigravity.js
-index 6e209e2a..60a87c18 100644
+index 23142f8d..be86e0ef 100644
 --- a/open-sse/executors/antigravity.js
 +++ b/open-sse/executors/antigravity.js
 @@ -370,15 +370,13 @@ export class AntigravityExecutor extends BaseExecutor {
@@ -45,7 +45,7 @@ index 6e209e2a..60a87c18 100644
            return saved ? { ...part, thoughtSignature: saved } : part;
          })),
        })));
-@@ -671,7 +669,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -672,7 +670,7 @@ export class AntigravityExecutor extends BaseExecutor {
        const modifiedParts = parts?.map(p => {
          if (!p.functionCall) return p;
          const callId = p.functionCall.id;
@@ -993,6 +993,3 @@ index ae2c3db3..fe108b3f 100644
    it("preserves a compacted start in the Claude-to-Kiro target payload", () => {
      const credentials = {
        connectionId: "kiro-account",
--- 
-2.55.0
-

@@ -1,4 +1,4 @@
-From 19a67d818474739123c2de54550f9980d64c25f2 Mon Sep 17 00:00:00 2001
+From 2452a3b884bb35ab816fe99e045bc044886015e3 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 27 Nov 2026 20:03:43 +0000
 Subject: [PATCH] fix(antigravity): preserve translated execute lifecycle
@@ -9,7 +9,7 @@ Subject: [PATCH] fix(antigravity): preserve translated execute lifecycle
  2 files changed, 26 insertions(+), 13 deletions(-)
 
 diff --git a/open-sse/executors/antigravity.js b/open-sse/executors/antigravity.js
-index 450aaeb7..6e209e2a 100644
+index 91453ceb..23142f8d 100644
 --- a/open-sse/executors/antigravity.js
 +++ b/open-sse/executors/antigravity.js
 @@ -357,6 +357,15 @@ export class AntigravityExecutor extends BaseExecutor {
@@ -28,7 +28,7 @@ index 450aaeb7..6e209e2a 100644
      const contents = args.body?.request?.contents;
      if (Array.isArray(contents) && !isImageModel(args.model)) {
        const sessionId = args.credentials?._clientSessionId || args.body.request.sessionId;
-@@ -795,19 +804,6 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -796,19 +805,6 @@ export class AntigravityExecutor extends BaseExecutor {
      };
    }
  
@@ -76,6 +76,3 @@ index da0e09d7..2d7c95c3 100644
    it("still caps models without long decode at 64000", async () => {
      fetchMock.mockResolvedValueOnce(jsonResponse({ response: { candidates: [cand([{ text: "x" }], { finishReason: "STOP" })] } }));
      await run("gemini-4-argon-high", 300000);
--- 
-2.55.0
-

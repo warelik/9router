@@ -1,4 +1,4 @@
-From 8aa6617652d8eb5fcb81e8a9a1aa256d608b838d Mon Sep 17 00:00:00 2001
+From 9a8bb89e4fa46c77a580c6f5694103de59ef099a Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 13:24:30 +0000
 Subject: [PATCH] Adapt Codex compaction to native Responses V2
@@ -14,10 +14,10 @@ Subject: [PATCH] Adapt Codex compaction to native Responses V2
  7 files changed, 160 insertions(+), 30 deletions(-)
 
 diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
-index 54257b27..714bcd9f 100644
+index b19c218c..bd9cb007 100644
 --- a/open-sse/executors/codex.js
 +++ b/open-sse/executors/codex.js
-@@ -313,11 +313,6 @@ export class CodexExecutor extends BaseExecutor {
+@@ -321,11 +321,6 @@ export class CodexExecutor extends BaseExecutor {
      return headers;
    }
  
@@ -29,7 +29,7 @@ index 54257b27..714bcd9f 100644
    async refreshCredentials(credentials, log) {
      if (!credentials?.refreshToken) return null;
      return refreshProviderCredentials("codex", credentials, log);
-@@ -610,7 +605,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -624,7 +619,7 @@ export class CodexExecutor extends BaseExecutor {
     */
    transformRequest(model, body, stream, credentials) {
      // A retry receives the same body after the internal marker has been removed.
@@ -38,7 +38,7 @@ index 54257b27..714bcd9f 100644
      delete body._compact;
      // Resolve conversation-stable session_id (priority: body → assistant-text → workspace → machine)
      this._currentSessionId = resolveCacheSessionId(body, credentials);
-@@ -625,10 +620,8 @@ export class CodexExecutor extends BaseExecutor {
+@@ -639,10 +634,8 @@ export class CodexExecutor extends BaseExecutor {
      // Register hosted search before choosing transport; Lite cannot execute it.
      const autoWebSearch = body._autoCodexWebSearch === true;
      delete body._autoCodexWebSearch;
@@ -51,7 +51,7 @@ index 54257b27..714bcd9f 100644
        && body.input.some(item => item?.type === RESPONSES_ITEM.WEB_SEARCH_CALL);
      if ((autoWebSearch || hasHostedSearchHistory)
        && !body.tools?.some?.(tool => tool?.type === RESPONSES_TOOL.WEB_SEARCH)) {
-@@ -765,6 +758,12 @@ export class CodexExecutor extends BaseExecutor {
+@@ -779,6 +772,12 @@ export class CodexExecutor extends BaseExecutor {
        if (!RESPONSES_API_ALLOWLIST.has(k)) delete body[k];
      }
  
@@ -373,6 +373,3 @@ index 0a742abe..4a749a44 100644
 +  expect(events.find((event) => event.type === "response.output_item.done")?.item).toEqual(compact);
 +  expect(events.some((event) => event.type === "response.completed")).toBe(true);
 +});
--- 
-2.55.0
-

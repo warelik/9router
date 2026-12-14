@@ -1,4 +1,4 @@
-From c570fa70eb73d266c15a1e67c87a759120a8f16f Mon Sep 17 00:00:00 2001
+From a7244b198bbd39289bb5160320ed83234560567b Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Thu, 10 Dec 2026 17:55:25 +0000
 Subject: [PATCH] Skip futile combo account waits
@@ -63,6 +63,3 @@ index 2f9cf9c0..6a070eac 100644
    it("retries a transiently failed account after its cooldown", async () => {
      const unlockAt = Date.now() + 250;
      const connection = { connectionId: "conn-a", connectionName: "account-a" };
--- 
-2.55.0
-

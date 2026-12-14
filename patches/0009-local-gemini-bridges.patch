@@ -1,4 +1,4 @@
-From fba46a57fcf4bb30435ed488fd6c8d59c7345eb3 Mon Sep 17 00:00:00 2001
+From cc46827113278965c8b89d967fd2abbfe3424342 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH] Register local Gemini and Antigravity bridges
@@ -162,7 +162,7 @@ index 00000000..b2e9de61
 +  passthroughModels: true,
 +};
 diff --git a/open-sse/providers/registry/index.js b/open-sse/providers/registry/index.js
-index 39570c25..a2e0807f 100644
+index 2d997156..20d56097 100644
 --- a/open-sse/providers/registry/index.js
 +++ b/open-sse/providers/registry/index.js
 @@ -140,6 +140,8 @@ import p136 from "./bedrock.js";
@@ -174,7 +174,7 @@ index 39570c25..a2e0807f 100644
  import p140 from "./deepseek-web.js";
  import p143 from "./gemini-web.js";
  import p144 from "./muse-web.js";
-@@ -295,6 +297,8 @@ export default [
+@@ -296,6 +298,8 @@ export default [
    p137,
    p138,
    pAistudio,
@@ -216,7 +216,7 @@ index fd9ca402..13b02925 100644
        result.tools = [...(Array.isArray(result.tools) ? result.tools : []), { googleSearch: {} }];
        result.toolConfig = {
 diff --git a/src/app/api/providers/[id]/models/route.js b/src/app/api/providers/[id]/models/route.js
-index 73940ed8..264ec492 100644
+index ae6ca5da..6a524781 100644
 --- a/src/app/api/providers/[id]/models/route.js
 +++ b/src/app/api/providers/[id]/models/route.js
 @@ -222,6 +222,18 @@ const PROVIDER_MODELS_CONFIG = {
@@ -239,10 +239,10 @@ index 73940ed8..264ec492 100644
      url: "https://api.meta.ai/v1/models",
      method: "GET",
 diff --git a/src/app/api/providers/[id]/test/testUtils.js b/src/app/api/providers/[id]/test/testUtils.js
-index afe2165d..4678aa96 100644
+index 57ef556a..1ec7bbef 100644
 --- a/src/app/api/providers/[id]/test/testUtils.js
 +++ b/src/app/api/providers/[id]/test/testUtils.js
-@@ -848,6 +848,8 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
+@@ -854,6 +854,8 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
        case "agnes":
        case "bai":
        case "aistudio":
@@ -252,10 +252,10 @@ index afe2165d..4678aa96 100644
        case "runcrate":
        case "synthetic": {
 diff --git a/src/app/api/providers/validate/route.js b/src/app/api/providers/validate/route.js
-index 8983af6c..ed37ec0f 100644
+index b30e28a6..edbdb988 100644
 --- a/src/app/api/providers/validate/route.js
 +++ b/src/app/api/providers/validate/route.js
-@@ -404,6 +404,8 @@ export async function POST(request) {
+@@ -413,6 +413,8 @@ export async function POST(request) {
          }
  
          case "aistudio":
@@ -290,7 +290,7 @@ index 61b21485..7c26fdab 100644
      const result = await resolveKiroModels({
        accessToken: conn.accessToken,
 diff --git a/src/shared/utils/providerIcon.js b/src/shared/utils/providerIcon.js
-index d8bf5ba9..286cb74c 100644
+index 875d1f85..5f5a19a0 100644
 --- a/src/shared/utils/providerIcon.js
 +++ b/src/shared/utils/providerIcon.js
 @@ -15,6 +15,9 @@ const ICON_ALIASES = {
@@ -301,8 +301,8 @@ index d8bf5ba9..286cb74c 100644
 +  "aistudio": "gemini",
 +  "antigravity2api": "antigravity",
    "chatgpt-web": "openai",
+   "chatgpt": "openai",
  };
- 
 diff --git a/tests/translator/golden-url-header.test.js b/tests/translator/golden-url-header.test.js
 index ddbfeda1..9faeb80c 100644
 --- a/tests/translator/golden-url-header.test.js
@@ -897,6 +897,3 @@ index 00000000..dbb143c7
 +    expect(translated.toolConfig?.includeServerSideToolInvocations).toBeUndefined();
 +  });
 +});
--- 
-2.55.0
-

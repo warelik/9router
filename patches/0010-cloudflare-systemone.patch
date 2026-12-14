@@ -1,4 +1,4 @@
-From ce2ae3a4a4ce60330172a9fd41a80a4180b6a80f Mon Sep 17 00:00:00 2001
+From c621183f6e14a967bd203559704ec351e8d4e11b Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH] Validate Cloudflare System One response envelopes
@@ -158,6 +158,3 @@ index 00000000..80299c61
 +    expect(fetchMock.mock.calls[0][0]).toBe("https://v1m.ir/v1/systemone");
 +  });
 +});
--- 
-2.55.0
-

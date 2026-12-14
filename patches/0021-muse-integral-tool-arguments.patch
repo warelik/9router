@@ -1,4 +1,4 @@
-From cf94c79f3b0147c7060a7ec0342c10646560a6e8 Mon Sep 17 00:00:00 2001
+From 3c328feebfe6f71b424c260920d0de6c4f526cf5 Mon Sep 17 00:00:00 2001
 From: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 08:40:18 +0000
 Subject: [PATCH] Canonicalize Muse integral tool arguments
@@ -153,7 +153,7 @@ index 0f44de36..ce6c3977 100644
  export function isMuseCustomToolCall(item, customToolNames) {
    if (item?.type !== RESPONSES_ITEM.FUNCTION_CALL || typeof item.name !== "string") return false;
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 5714248b..4e658aa2 100644
+index 3e151236..85650a87 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -11,7 +11,7 @@ import {
@@ -317,6 +317,3 @@ index 0ba6c9df..159de31a 100644
    it.each([false, true])("restores translated Chat tool calls (fragmented=%s)", async fragmented => {
      const { raw, toolNameMap } = await runStream(FORMATS.OPENAI, fragmented);
      const output = parseEvents(raw);
--- 
-2.55.0
-

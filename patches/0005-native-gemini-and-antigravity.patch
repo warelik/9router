@@ -1,4 +1,4 @@
-From f535b41d426f02694503873c5b2a63b4259b387c Mon Sep 17 00:00:00 2001
+From c532b8838812ac19622ebb379baa7b4139c7baa6 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH] Preserve native Gemini, Antigravity, and AIStudio routes
@@ -142,7 +142,7 @@ index 50975a43..0460b522 100644
 +
 +export const SERVER_PARTS_PREFIX = "serverparts:";
 diff --git a/open-sse/executors/antigravity.js b/open-sse/executors/antigravity.js
-index d6e04682..450aaeb7 100644
+index 400d601b..91453ceb 100644
 --- a/open-sse/executors/antigravity.js
 +++ b/open-sse/executors/antigravity.js
 @@ -4,6 +4,7 @@ import { PROVIDERS } from "../config/providers.js";
@@ -225,7 +225,7 @@ index d6e04682..450aaeb7 100644
  // Image generation model name patterns
  const IMAGE_MODEL_PATTERNS = [
    /image/i,
-@@ -497,6 +556,30 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -498,6 +557,30 @@ export class AntigravityExecutor extends BaseExecutor {
      const bodyProjectId = typeof body?.project === "string" ? body.project.trim() : "";
      const projectId = credentialsProjectId || bodyProjectId;
  
@@ -256,7 +256,7 @@ index d6e04682..450aaeb7 100644
      // OpenAI clients may include stream_options even for non-streaming calls.
      // Google generateContent rejects that combination before processing the request.
      if (stream !== true) delete body.stream_options;
-@@ -559,6 +642,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -560,6 +643,7 @@ export class AntigravityExecutor extends BaseExecutor {
  
      // ─── Standard (non-image) request ───
      // Fix contents for Claude models via Antigravity
@@ -264,7 +264,7 @@ index d6e04682..450aaeb7 100644
      const rawContents = (body.request?.contents || []).map(c => {
        let role = c.role;
        // functionResponse must be role "user" for Claude models
-@@ -598,7 +682,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -599,7 +683,7 @@ export class AntigravityExecutor extends BaseExecutor {
          parts: modifiedParts || parts || [],
        };
      });
@@ -273,7 +273,7 @@ index d6e04682..450aaeb7 100644
      // Claude on Vertex enforces Anthropic's tool protocol: a tool_result must follow its
      // tool_use immediately, so tool-result turns lead with the responses.
      const finalContents = /claude/i.test(body.model || model)
-@@ -617,13 +701,19 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -618,13 +702,19 @@ export class AntigravityExecutor extends BaseExecutor {
            const name = sanitizeFunctionName(fn.name);
            if (seenToolNames.has(name)) continue;
            seenToolNames.add(name);
@@ -300,7 +300,7 @@ index d6e04682..450aaeb7 100644
          }
        }
        tools = allDeclarations.length > 0 ? [{ functionDeclarations: allDeclarations }] : [];
-@@ -635,20 +725,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -636,20 +726,7 @@ export class AntigravityExecutor extends BaseExecutor {
      
      // Rewrite competing-client branding in system prompts (e.g. Zed's Claude prompt,
      // OpenCode naming) so Antigravity doesn't flag the request with a 429 Quota Exhausted.
@@ -322,7 +322,7 @@ index d6e04682..450aaeb7 100644
  
      // The real client always opens the system prompt with the Antigravity identity.
      const systemParts = requestWithoutTools.systemInstruction?.parts;
-@@ -679,7 +756,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -680,7 +757,7 @@ export class AntigravityExecutor extends BaseExecutor {
        ...(tools && { tools }),
        sessionId,
        safetySettings: undefined,
@@ -331,7 +331,7 @@ index d6e04682..450aaeb7 100644
      };
  
      // Strip blacklisted thinking fields from top-level body (set by thinkingUnified.js at root, not body.request)
-@@ -718,6 +795,19 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -719,6 +796,19 @@ export class AntigravityExecutor extends BaseExecutor {
      };
    }
  
@@ -1253,7 +1253,7 @@ index 00000000..2eeed51b
 +  passthroughModels: true,
 +};
 diff --git a/open-sse/providers/registry/index.js b/open-sse/providers/registry/index.js
-index 20586e6b..39570c25 100644
+index db2a0710..2d997156 100644
 --- a/open-sse/providers/registry/index.js
 +++ b/open-sse/providers/registry/index.js
 @@ -139,6 +139,7 @@ import p135 from "./minimax-code-global.js";
@@ -1264,7 +1264,7 @@ index 20586e6b..39570c25 100644
  import p140 from "./deepseek-web.js";
  import p143 from "./gemini-web.js";
  import p144 from "./muse-web.js";
-@@ -293,6 +294,7 @@ export default [
+@@ -294,6 +295,7 @@ export default [
    p136,
    p137,
    p138,
@@ -3096,7 +3096,7 @@ index 00000000..5761ed80
 +  });
 +}
 diff --git a/open-sse/utils/proxyFetch.js b/open-sse/utils/proxyFetch.js
-index 56a20885..069de432 100644
+index 3342d7bc..36eb3bcf 100644
 --- a/open-sse/utils/proxyFetch.js
 +++ b/open-sse/utils/proxyFetch.js
 @@ -537,6 +537,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
@@ -3993,7 +3993,7 @@ index c3441222..64ea092f 100644
        'estimated'
      ],
 diff --git a/src/app/api/providers/[id]/models/route.js b/src/app/api/providers/[id]/models/route.js
-index be9a26bc..73940ed8 100644
+index 9d794461..ae6ca5da 100644
 --- a/src/app/api/providers/[id]/models/route.js
 +++ b/src/app/api/providers/[id]/models/route.js
 @@ -10,6 +10,7 @@ import { resolveKiroModels } from "open-sse/services/kiroModels.js";
@@ -4017,10 +4017,10 @@ index be9a26bc..73940ed8 100644
      url: "https://api.meta.ai/v1/models",
      method: "GET",
 diff --git a/src/app/api/providers/[id]/test/testUtils.js b/src/app/api/providers/[id]/test/testUtils.js
-index 9f00c252..afe2165d 100644
+index 556124b3..57ef556a 100644
 --- a/src/app/api/providers/[id]/test/testUtils.js
 +++ b/src/app/api/providers/[id]/test/testUtils.js
-@@ -847,6 +847,7 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
+@@ -853,6 +853,7 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
        case "atria":
        case "agnes":
        case "bai":
@@ -4029,10 +4029,10 @@ index 9f00c252..afe2165d 100644
        case "runcrate":
        case "synthetic": {
 diff --git a/src/app/api/providers/validate/route.js b/src/app/api/providers/validate/route.js
-index 6be25e37..8983af6c 100644
+index 2e27bd74..b30e28a6 100644
 --- a/src/app/api/providers/validate/route.js
 +++ b/src/app/api/providers/validate/route.js
-@@ -403,6 +403,7 @@ export async function POST(request) {
+@@ -412,6 +412,7 @@ export async function POST(request) {
            break;
          }
  
@@ -11853,6 +11853,3 @@ index 38f04d81..640105d9 100644
 +    }
 +  });
  });
--- 
-2.55.0
-

@@ -1,4 +1,4 @@
-From 07f1e1da25202ac1842f8b80352a2d5e325c730b Mon Sep 17 00:00:00 2001
+From 5a1c5c9925343e7349f8d008409f4579f3c42011 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH] Build inputs, packaging, and shared fixtures
@@ -73,19 +73,19 @@ index 24641323..8601ae0a 100644
        --fetch-retry-factor=2 \
 diff --git a/npm-shrinkwrap.json b/npm-shrinkwrap.json
 new file mode 100644
-index 00000000..ec80307f
+index 00000000..89705893
 --- /dev/null
 +++ b/npm-shrinkwrap.json
 @@ -0,0 +1,9537 @@
 +{
 +  "name": "9router-app",
-+  "version": "0.6.1",
++  "version": "0.6.2",
 +  "lockfileVersion": 3,
 +  "requires": true,
 +  "packages": {
 +    "": {
 +      "name": "9router-app",
-+      "version": "0.6.1",
++      "version": "0.6.2",
 +      "dependencies": {
 +        "@dnd-kit/core": "^6.3.1",
 +        "@dnd-kit/modifiers": "^9.0.0",
@@ -9738,6 +9738,3 @@ index 00000000..bae2f872
 +    }
 +  });
 +});
--- 
-2.55.0
-

@@ -1,4 +1,4 @@
-From 36399c4a0ae52cb39a2f598b1d042d52f2c66d66 Mon Sep 17 00:00:00 2001
+From 25944c6f253e9351ea441020c89e280ff2bf6160 Mon Sep 17 00:00:00 2001
 From: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:56:45 +0000
 Subject: [PATCH] Wire combo account waiting into chat routing
@@ -487,6 +487,3 @@ index 00000000..2f9cf9c0
 +    expect(mocks.handleChatCore).not.toHaveBeenCalled();
 +  });
 +});
--- 
-2.55.0
-

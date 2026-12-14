@@ -1,4 +1,4 @@
-From d49de20f2e404c46b2abbd84a5fea05063b241e8 Mon Sep 17 00:00:00 2001
+From 72430bd51952b848d6824ae6656ded9580cb96a1 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
 Subject: [PATCH] Adapt Muse transport, retry recovery, tools, and pricing
@@ -61,10 +61,10 @@ index 88ac5ead..e04a70f0 100644
    { text: "request not allowed",      cooldownMs: COOLDOWN.short },
    { text: "improperly formed request", cooldownMs: COOLDOWN.long },
 diff --git a/open-sse/executors/index.js b/open-sse/executors/index.js
-index d6a828c6..aae601de 100644
+index f3546d94..cbf3927e 100644
 --- a/open-sse/executors/index.js
 +++ b/open-sse/executors/index.js
-@@ -20,6 +20,7 @@ import { PerplexityWebExecutor } from "./perplexity-web.js";
+@@ -22,6 +22,7 @@ import { PerplexityWebExecutor } from "./perplexity-web.js";
  import { DeepSeekWebExecutor } from "./deepseek-web.js";
  import { GeminiWebExecutor } from "./gemini-web.js";
  import { MuseWebExecutor } from "./muse-web.js";
@@ -72,7 +72,7 @@ index d6a828c6..aae601de 100644
  import { VeoAiFreeWebExecutor } from "./veoaifree-web.js";
  import { UcWebExecutor } from "./uc-web.js";
  import { ChatGptWebExecutor } from "./chatgpt-web.js";
-@@ -66,6 +67,7 @@ const executors = {
+@@ -70,6 +71,7 @@ const executors = {
    "perplexity-web": new PerplexityWebExecutor(),
    "deepseek-web": new DeepSeekWebExecutor(),
    "gemini-web": new GeminiWebExecutor(),
@@ -80,7 +80,7 @@ index d6a828c6..aae601de 100644
    "muse-web": new MuseWebExecutor(),
    "veoaifree-web": new VeoAiFreeWebExecutor(),
    "veo-free": new VeoAiFreeWebExecutor(), // Alias
-@@ -130,6 +132,7 @@ export { GrokCliExecutor } from "./grok-cli.js";
+@@ -136,6 +138,7 @@ export { GrokCliExecutor } from "./grok-cli.js";
  export { PerplexityWebExecutor } from "./perplexity-web.js";
  export { DeepSeekWebExecutor } from "./deepseek-web.js";
  export { GeminiWebExecutor } from "./gemini-web.js";
@@ -555,10 +555,10 @@ index 2cdb0c6f..8cd8a474 100644
    // ── Others ───────────────────────────────────────────────────────
    { pattern: "*hunyuan*",       caps: { reasoning: true, thinkingFormat: "hunyuan", contextWindow: 262144, maxOutput: 262144 } },
 diff --git a/open-sse/providers/pricing.js b/open-sse/providers/pricing.js
-index e2199b46..119db27d 100644
+index 5df061ae..ecd96940 100644
 --- a/open-sse/providers/pricing.js
 +++ b/open-sse/providers/pricing.js
-@@ -190,6 +190,11 @@ export const MODEL_PRICING = {
+@@ -195,6 +195,11 @@ export const MODEL_PRICING = {
    "muse-spark-1.1":                { input: 1.25, output: 4.25, cached: 0.15,  reasoning: 4.25,   cache_creation: 0 },
    "muse-spark-1.3-contributor":    { input: 0.10, output: 0.20, cached: 0.002, reasoning: 0.20,   cache_creation: 0 },
    "muse-spark-1.2-contributor":    { input: 0.10, output: 0.20, cached: 0.002, reasoning: 0.20,   cache_creation: 0 },
@@ -1098,7 +1098,7 @@ index 00000000..e2460925
 +  }
 +}
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index b8f89f81..fc2557b2 100644
+index 0ee8d622..257dd3ba 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -11,6 +11,7 @@ import {
@@ -2447,6 +2447,3 @@ index 00000000..69c37cbf
 +    expect(cost).toBeCloseTo(0.04 + 0.198 + 0.20, 6);
 +  });
 +});
--- 
-2.55.0
-

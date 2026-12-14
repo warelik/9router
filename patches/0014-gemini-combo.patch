@@ -1,4 +1,4 @@
-From 3d95fd2053048ca7ee24c68761a371309a56c31e Mon Sep 17 00:00:00 2001
+From eaf7a34e40adadec6fdebab4061694cf371ff0f1 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 27 Nov 2026 20:21:39 +0000
 Subject: [PATCH] Preserve native Gemini combo responses and nested model
@@ -659,6 +659,3 @@ index 680f2667..037edb3c 100644
 +    expect(flashCalls.map(call => call.body.model)).toEqual(["aistudio/literal-model(medium)"]);
 +  });
  });
--- 
-2.55.0
-
