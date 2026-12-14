@@ -72,6 +72,7 @@
     "tests/unit/zed-completions-wire.test.js"
   ],
   "regression_files": [
+    "tests/translator/claude-kiro-direct.test.js",
     "tests/translator/parallel-tool-blocks-sequential.test.js",
     "tests/translator/thinking-unified.test.js",
     "tests/unit/account-cooldown-division.test.js",
@@ -101,6 +102,7 @@
     "tests/unit/muse-custom-tools.test.js",
     "tests/unit/muse-foreign-reasoning-retry.test.js",
     "tests/unit/muse-responses-wire.test.js",
+    "tests/unit/openai-to-kiro.test.js",
     "tests/unit/perplexity-web-compaction.test.js",
     "tests/unit/provider-pricing-muse-wonder.test.js",
     "tests/unit/proxy-fetch-formdata-compat.test.js",
