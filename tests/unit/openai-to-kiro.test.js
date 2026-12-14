@@ -600,7 +600,7 @@ describe("openaiToKiroRequest", () => {
       expect(first.conversationState.currentMessage.userInputMessage.content).toContain("Current time");
     });
 
-    it("replays frozen msg0 for explicit Kiro sessions while keeping current time fresh", () => {
+    it("replays frozen msg0 for explicit Kiro sessions without mutating subsequent current messages", () => {
       const credentials = {
         connectionId: "kiro-account-openai-replay",
         rawHeaders: { "x-session-id": "hermes-session-openai-replay" },
@@ -624,7 +624,7 @@ describe("openaiToKiroRequest", () => {
         first.conversationState.currentMessage.userInputMessage.content
       );
       expect(second.conversationState.history[0].userInputMessage.modelId).toBe("claude-sonnet-4.6");
-      expect(second.conversationState.currentMessage.userInputMessage.content).toContain("Current time");
+      expect(second.conversationState.currentMessage.userInputMessage.content).not.toContain("Current time");
       expect(second.conversationState.currentMessage.userInputMessage.content).toContain("second turn");
     });
 
