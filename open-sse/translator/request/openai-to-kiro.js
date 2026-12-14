@@ -371,7 +371,7 @@ export function openaiToKiroRequest(model, body, stream, credentials) {
     modelId: upstreamModel,
     systemPrompt,
     contentPrefix,
-    currentContentPrefix: currentTimeContext,
+    currentContentPrefix: "",
     history,
     currentMessage,
   });

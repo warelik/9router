@@ -33,26 +33,38 @@ export function kiroToOpenAIResponse(chunk, state) {
   
   if (!chunk) return null;
 
-  // If chunk is already in OpenAI format (from executor transform), return it
-  // with the client's tool names restored.
+  // If chunk is already in OpenAI format (from executor transform), drop
+  // internal Claude-replay fields and restore the client's tool names.
   if (chunk.object === "chat.completion.chunk" && chunk.choices) {
-    if (!state?.toolNameMap?.size) return chunk;
-    return {
-      ...chunk,
-      choices: chunk.choices.map((choice) => {
-        const calls = choice?.delta?.tool_calls;
-        if (!Array.isArray(calls)) return choice;
-        return {
-          ...choice,
-          delta: {
-            ...choice.delta,
-            tool_calls: calls.map((tc) => tc?.function?.name
-              ? { ...tc, function: { ...tc.function, name: restoreToolName(state, tc.function.name) } }
-              : tc),
-          },
+    const hasInternalReasoning = chunk.choices.some(
+      (c) => c?.delta && (c.delta.reasoning_signature !== undefined || c.delta.redacted_thinking !== undefined)
+    );
+    if (!hasInternalReasoning && !state?.toolNameMap?.size) return chunk;
+    const choices = chunk.choices.map((choice) => {
+      let delta = choice?.delta;
+      if (delta && (delta.reasoning_signature !== undefined || delta.redacted_thinking !== undefined)) {
+        const { reasoning_signature: _sig, redacted_thinking: _red, ...cleanDelta } = delta;
+        delta = cleanDelta;
+      }
+      const calls = delta?.tool_calls;
+      if (Array.isArray(calls) && state?.toolNameMap?.size) {
+        delta = {
+          ...delta,
+          tool_calls: calls.map((tc) => tc?.function?.name
+            ? { ...tc, function: { ...tc.function, name: restoreToolName(state, tc.function.name) } }
+            : tc),
         };
-      }),
-    };
+      }
+      return delta === choice?.delta ? choice : { ...choice, delta };
+    });
+    if (
+      hasInternalReasoning &&
+      !chunk.usage &&
+      choices.every((c) => c.finish_reason == null && Object.keys(c.delta || {}).length === 0)
+    ) {
+      return null;
+    }
+    return { ...chunk, choices };
   }
   
   // Handle string chunk (raw SSE data)

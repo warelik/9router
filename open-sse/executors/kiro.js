@@ -226,6 +226,40 @@ function inspectSSEChunk(chunk, state) {
   }
 }
 
+function hasKiroHistoryReasoning(body) {
+  return Array.isArray(body?.conversationState?.history) &&
+    body.conversationState.history.some((entry) => Boolean(entry?.assistantResponseMessage?.reasoningContent));
+}
+
+function stripKiroHistoryReasoning(body) {
+  const history = body.conversationState.history.map((entry) => {
+    const assistant = entry?.assistantResponseMessage;
+    if (!assistant?.reasoningContent) return entry;
+    const { reasoningContent: _ignored, ...rest } = assistant;
+    return { ...entry, assistantResponseMessage: rest };
+  });
+  return { ...body, conversationState: { ...body.conversationState, history } };
+}
+
+function isThinkingSignatureInvalid(text) {
+  return /THINKING_SIGNATURE_INVALID|invalid\s+[`'"]?signature[`'"]?\s+in\s+[`'"]?thinking[`'"]?\s+block/i.test(
+    String(text || "")
+  );
+}
+
+async function readExecutorErrorText(result) {
+  if (typeof result.response.clone === "function") {
+    return await result.response.clone().text();
+  }
+  const text = await result.response.text();
+  result.response = new Response(text, {
+    status: result.response.status,
+    statusText: result.response.statusText,
+    headers: result.response.headers
+  });
+  return text;
+}
+
 /**
  * KiroExecutor - Executor for Kiro AI (AWS CodeWhisperer)
  * Uses AWS CodeWhisperer streaming API with AWS EventStream binary format
@@ -385,6 +419,17 @@ export class KiroExecutor extends BaseExecutor {
     }
 
     let result = await super.execute(args);
+
+    if (result?.response?.status === 400 && hasKiroHistoryReasoning(args?.body)) {
+      let errorBody = "";
+      try {
+        errorBody = await readExecutorErrorText(result);
+      } catch {}
+      if (isThinkingSignatureInvalid(errorBody)) {
+        args.log?.warn?.("KIRO", "THINKING_SIGNATURE_INVALID rejected history reasoningContent; retrying once without history reasoning");
+        result = await super.execute({ ...args, body: stripKiroHistoryReasoning(args.body) });
+      }
+    }
 
     // CreateResponse fallback: accounts enrolled in the create_response_api
     // experiment receive 429 USER_REQUEST_RATE_EXCEEDED on legacy generateAssistantResponse
@@ -954,10 +999,19 @@ export class KiroExecutor extends BaseExecutor {
       } else if (eventType === "reasoningContentEvent") {
         const value = event.payload?.reasoningContentEvent || event.payload || {};
         const content = typeof value === "string" ? value : value.text || value.content || "";
-        if (content) {
+        const signature = typeof value === "object" && typeof value.signature === "string" ? value.signature : "";
+        const redacted = typeof value === "object" && typeof value.redactedContent === "string" ? value.redactedContent : "";
+        if (content || signature) {
           state.hasReasoning = true;
           state.totalContentLength += content.length;
-          emitDelta(controller, { reasoning_content: content });
+          emitDelta(controller, {
+            ...(content ? { reasoning_content: content } : {}),
+            ...(signature ? { reasoning_signature: signature } : {})
+          });
+        }
+        if (redacted) {
+          state.hasReasoning = true;
+          emitDelta(controller, { redacted_thinking: redacted });
         }
       } else if (eventType === "codeEvent" && typeof event.payload?.content === "string") {
         state.hasCode = true;
@@ -1005,6 +1059,25 @@ export class KiroExecutor extends BaseExecutor {
           const merged = mergeStopReason(state.stopReason, reason);
           if (merged !== state.stopReason) state.terminalProvenance = "metadata_stop_reason";
           state.stopReason = merged;
+        }
+        const tu = metadata?.tokenUsage;
+        if (tu && typeof tu === "object") {
+          const uncached = Number(tu.uncachedInputTokens) || 0;
+          const cacheRead = Number(tu.cacheReadInputTokens) || 0;
+          const cacheCreate = Number(tu.cacheWriteInputTokens) || 0;
+          const output = Number(tu.outputTokens) || 0;
+          const total = Number(tu.totalTokens) || 0;
+          const prompt = (uncached + cacheRead + cacheCreate) || (total > output ? total - output : 0);
+          if (prompt || output) {
+            state.usage = {
+              ...(state.usage || {}),
+              prompt_tokens: prompt,
+              completion_tokens: output,
+              total_tokens: total || (prompt + output)
+            };
+            if (cacheRead > 0) state.usage.cache_read_input_tokens = cacheRead;
+            if (cacheCreate > 0) state.usage.cache_creation_input_tokens = cacheCreate;
+          }
         }
       } else if (eventType === "contextUsageEvent") {
         const percentage = Number(event.payload?.contextUsagePercentage);

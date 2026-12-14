@@ -150,6 +150,9 @@ function mergeUser(target, source) {
 
 function mergeAssistant(target, source) {
   appendText(target, source.content);
+  if (source.reasoningContent) {
+    target.reasoningContent = source.reasoningContent;
+  }
   if (Array.isArray(source.toolUses) && source.toolUses.length > 0) {
     target.toolUses = [...(target.toolUses || []), ...source.toolUses];
   }

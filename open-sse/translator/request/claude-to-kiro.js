@@ -48,6 +48,7 @@ function convertClaudeMessagesToKiro(messages, model) {
 
   let pendingUserContent = [];
   let pendingAssistantContent = [];
+  let pendingAssistantReasoning = null;
   let pendingToolResults = [];
   let pendingImages = [];
   let currentRole = null;
@@ -73,8 +74,13 @@ function convertClaudeMessagesToKiro(messages, model) {
       pendingImages = [];
     } else if (currentRole === ROLE.ASSISTANT) {
       const content = pendingAssistantContent.join("\n\n").trim() || "...";
-      history.push({ assistantResponseMessage: { content } });
+      const assistantMsg = { content };
+      if (pendingAssistantReasoning) {
+        assistantMsg.reasoningContent = pendingAssistantReasoning;
+      }
+      history.push({ assistantResponseMessage: assistantMsg });
       pendingAssistantContent = [];
+      pendingAssistantReasoning = null;
     }
   };
 
@@ -134,6 +140,22 @@ function convertClaudeMessagesToKiro(messages, model) {
         for (const block of msg.content) {
           if (block.type === CLAUDE_BLOCK.TEXT) {
             textContent += block.text;
+          } else if (
+            block.type === CLAUDE_BLOCK.THINKING &&
+            typeof block.thinking === "string" &&
+            block.thinking.length > 0 &&
+            typeof block.signature === "string" &&
+            block.signature.trim().length > 0
+          ) {
+            pendingAssistantReasoning = {
+              reasoningText: { text: block.thinking, signature: block.signature.trim() },
+            };
+          } else if (
+            block.type === CLAUDE_BLOCK.REDACTED_THINKING &&
+            typeof block.data === "string" &&
+            block.data.trim().length > 0
+          ) {
+            pendingAssistantReasoning = { redactedContent: block.data.trim() };
           } else if (block.type === CLAUDE_BLOCK.TOOL_USE) {
             toolUses.push({
               toolUseId: block.id,
@@ -289,7 +311,7 @@ export function claudeToKiroRequest(model, body, stream, credentials) {
     modelId: upstreamModel,
     systemPrompt,
     contentPrefix,
-    currentContentPrefix: currentTimeContext,
+    currentContentPrefix: "",
     history,
     currentMessage,
   });
