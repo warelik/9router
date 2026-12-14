@@ -45,6 +45,29 @@ const KIRO_EVENT_TYPES = new Set([
   "meteringEvent",
   "metricsEvent"
 ]);
+// Kiro reports credits, not cache tokens. Measured 2026-12-14: an uncached
+// input token costs 6.146e-6 credits at a 1.0x rate, a cache read costs
+// `cacheRead` of that, and an estimated output token about 20x. Models absent
+// here get no estimate.
+const KIRO_CREDITS_PER_TOKEN = 6.146e-6;
+const KIRO_OUTPUT_TOKEN_WEIGHT = 20;
+const KIRO_CACHE_PRICING = {
+  "claude-sonnet-5.5": { rate: 1.3, cacheRead: 0.2718 },
+  "claude-opus-5.5": { rate: 2.0, cacheRead: 0.2718 }
+};
+
+/** Cache-read tokens implied by the credits Kiro charged for a turn, or 0. */
+export function estimateKiroCacheRead(usage, upstreamModel) {
+  const pricing = KIRO_CACHE_PRICING[upstreamModel];
+  const credits = Number(usage?.kiro_credits);
+  const prompt = Number(usage?.prompt_tokens) || 0;
+  if (!pricing || !Number.isFinite(credits) || prompt <= 0 || usage.cache_read_input_tokens !== undefined) return 0;
+  const billed = credits / (KIRO_CREDITS_PER_TOKEN * pricing.rate);
+  const output = Number(usage.completion_tokens) || 0;
+  const read = (prompt + KIRO_OUTPUT_TOKEN_WEIGHT * output - billed) / (1 - pricing.cacheRead);
+  return Math.max(0, Math.min(prompt, Math.round(read)));
+}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const REPAIR_INSTRUCTIONS = Object.freeze({
@@ -1304,6 +1327,8 @@ export class KiroExecutor extends BaseExecutor {
           total_tokens: prompt + completion
         };
       }
+      const cacheRead = estimateKiroCacheRead(state.usage, capabilityModel);
+      if (cacheRead > 0) state.usage = { ...state.usage, cache_read_input_tokens: cacheRead };
       const finishReason = truncatedAfterOutput
         ? "length"
         : state.hasToolCalls

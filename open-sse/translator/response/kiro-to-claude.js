@@ -74,6 +74,19 @@ function convertFinishReason(reason) {
   }
 }
 
+// The executor's prompt_tokens include cached tokens (Chat semantics); Claude's
+// input_tokens exclude cache reads and writes. Both cache spellings are accepted:
+// the executor emits the flat form, passthrough responses the nested details form.
+function claudeUsage(promptTokens, outputTokens, usage) {
+  const cacheRead = usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens;
+  const cacheCreation = usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_tokens;
+  const cached = (typeof cacheRead === "number" ? cacheRead : 0) + (typeof cacheCreation === "number" ? cacheCreation : 0);
+  const out = { input_tokens: Math.max(0, promptTokens - cached), output_tokens: outputTokens };
+  if (typeof cacheRead === "number") out.cache_read_input_tokens = cacheRead;
+  if (typeof cacheCreation === "number") out.cache_creation_input_tokens = cacheCreation;
+  return out;
+}
+
 /**
  * Convert one OpenAI-format chunk (from KiroExecutor) into Claude SSE events.
  * Returns an array of Claude events, or null when the chunk yields nothing.
@@ -114,16 +127,7 @@ export function kiroToClaudeResponse(chunk, state) {
       typeof data.usage.completion_tokens === "number"
         ? data.usage.completion_tokens
         : 0;
-    state.usage = { input_tokens: promptTokens, output_tokens: outputTokens };
-    // Claude clients read cache_read/cache_creation to price a turn and to size
-    // their prompt cache. Both spellings are accepted because the Kiro executor
-    // emits the Chat shape and passthrough responses use the nested details form.
-    const cacheRead = data.usage.cache_read_input_tokens
-      ?? data.usage.prompt_tokens_details?.cached_tokens;
-    const cacheCreation = data.usage.cache_creation_input_tokens
-      ?? data.usage.prompt_tokens_details?.cache_creation_tokens;
-    if (typeof cacheRead === "number") state.usage.cache_read_input_tokens = cacheRead;
-    if (typeof cacheCreation === "number") state.usage.cache_creation_input_tokens = cacheCreation;
+    state.usage = claudeUsage(promptTokens, outputTokens, data.usage);
   }
 
   // First chunk → emit message_start.
@@ -324,17 +328,7 @@ export function kiroToClaudeNonStreaming(data) {
     content,
     model: data?.model || "kiro",
     stop_reason: convertFinishReason(choice?.finish_reason || "stop"),
-    usage: {
-      input_tokens: usage.prompt_tokens || 0,
-      output_tokens: usage.completion_tokens || 0,
-      // Same cache preservation as the streaming path above.
-      ...(typeof (usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens) === "number"
-        ? { cache_read_input_tokens: usage.cache_read_input_tokens ?? usage.prompt_tokens_details.cached_tokens }
-        : {}),
-      ...(typeof (usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_tokens) === "number"
-        ? { cache_creation_input_tokens: usage.cache_creation_input_tokens ?? usage.prompt_tokens_details.cache_creation_tokens }
-        : {}),
-    },
+    usage: claudeUsage(usage.prompt_tokens || 0, usage.completion_tokens || 0, usage),
   };
 }
 
