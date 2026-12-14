@@ -149,9 +149,11 @@ export function kiroToClaudeResponse(chunk, state) {
     });
   }
 
-  // Reasoning / thinking content (Kiro reasoningContentEvent → reasoning_content).
+  // Reasoning / thinking content (Kiro reasoningContentEvent → reasoning_content + signature / redacted_thinking).
   const reasoningContent = delta.reasoning_content || delta.reasoning;
-  if (reasoningContent) {
+  const reasoningSignature = typeof delta.reasoning_signature === "string" ? delta.reasoning_signature : "";
+  const redactedThinking = typeof delta.redacted_thinking === "string" ? delta.redacted_thinking : "";
+  if (reasoningContent || reasoningSignature) {
     stopTextBlock(state, results);
     if (!state.thinkingBlockStarted) {
       state.thinkingBlockIndex = state.nextBlockIndex++;
@@ -162,11 +164,31 @@ export function kiroToClaudeResponse(chunk, state) {
         content_block: { type: "thinking", thinking: "" },
       });
     }
+    if (reasoningContent) {
+      emitBlock(state, results, {
+        type: "content_block_delta",
+        index: state.thinkingBlockIndex,
+        delta: { type: "thinking_delta", thinking: reasoningContent },
+      });
+    }
+    if (reasoningSignature) {
+      emitBlock(state, results, {
+        type: "content_block_delta",
+        index: state.thinkingBlockIndex,
+        delta: { type: "signature_delta", signature: reasoningSignature },
+      });
+    }
+  }
+  if (redactedThinking) {
+    stopThinkingBlock(state, results);
+    stopTextBlock(state, results);
+    const index = state.nextBlockIndex++;
     emitBlock(state, results, {
-      type: "content_block_delta",
-      index: state.thinkingBlockIndex,
-      delta: { type: "thinking_delta", thinking: reasoningContent },
+      type: "content_block_start",
+      index,
+      content_block: { type: "redacted_thinking", data: redactedThinking },
     });
+    emitBlock(state, results, { type: "content_block_stop", index });
   }
 
   // Regular text content.
