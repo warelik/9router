@@ -1,7 +1,7 @@
-From 9f40ad32f9e3fbb6679483928bab132cdf99415e Mon Sep 17 00:00:00 2001
+From a9e27506033a7b4b55ecf44a82801b80403fb33b Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH] Preserve Claude and Kiro transport and signatures
+Subject: [PATCH 04/26] Preserve Claude and Kiro transport and signatures
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:

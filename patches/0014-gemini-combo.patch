@@ -1,7 +1,7 @@
-From eaf7a34e40adadec6fdebab4061694cf371ff0f1 Mon Sep 17 00:00:00 2001
+From 54bfcc4dbc3ca94b5e5806a533f9ab6157978328 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 27 Nov 2026 20:21:39 +0000
-Subject: [PATCH] Preserve native Gemini combo responses and nested model
+Subject: [PATCH 14/26] Preserve native Gemini combo responses and nested model
  identity
 
 ---
@@ -15,7 +15,7 @@ Subject: [PATCH] Preserve native Gemini combo responses and nested model
  7 files changed, 247 insertions(+), 79 deletions(-)
 
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index fb07f01d..485c3da3 100644
+index 3f19939e..ee46e8d8 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -13,7 +13,7 @@ import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModel
@@ -371,18 +371,18 @@ index 571d03df..6825fca1 100644
    return projection?.masks?.some(value => {
      const mask = String(value ?? "").trim();
 diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
-index c82db061..04290da1 100644
+index f48ebc6c..a4ecd6e2 100644
 --- a/src/sse/handlers/chat.js
 +++ b/src/sse/handlers/chat.js
-@@ -31,6 +31,7 @@ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
- import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
- import { extractClientApiKey, getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
+@@ -33,6 +33,7 @@ import { extractClientApiKey, getKeyAccessContext, enforceKeyAccess, filterAdapt
  import { resolveSmartChoice } from "../services/systemoneRouter.js";
+ import { detectClientTool } from "open-sse/utils/clientDetector.js";
+ import { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } from "@/shared/constants/cliTools.js";
 +import { getNativeGeminiResponseProjection } from "open-sse/utils/streamHelpers.js";
  
- const GEMINI_ERROR_STATUS = Object.freeze({
-   400: "INVALID_ARGUMENT",
-@@ -264,7 +265,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+ function getClaudeCompactModel({ headers, endpoint }, body) {
+   const model = headers?.[CLAUDE_COMPACT_HEADER];
+@@ -291,7 +292,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
              cleanRawReq = { ...clientRawRequest, body: cleanBody };
            }
@@ -391,7 +391,7 @@ index c82db061..04290da1 100644
          },
          log,
          comboName,
-@@ -279,15 +280,17 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+@@ -306,15 +307,17 @@ export async function handleChat(request, clientRawRequest = null, options = {})
      return responseErrorForClient(await handleComboChat({
        body,
        models: augmentedModels,
@@ -411,7 +411,7 @@ index c82db061..04290da1 100644
          ),
          adapterAdded
        ),
-@@ -319,6 +322,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+@@ -346,6 +349,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
      return handleComboChat({
        body,
        models: soloAugmented,
@@ -419,7 +419,7 @@ index c82db061..04290da1 100644
        handleSingleModel: withCapacityAdapterStripping(
          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, options),
          adapterAdded
-@@ -335,14 +339,15 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+@@ -362,14 +366,15 @@ export async function handleChat(request, clientRawRequest = null, options = {})
  /**
   * Handle single model chat request
   */
@@ -437,7 +437,7 @@ index c82db061..04290da1 100644
        const chatSettings = await getSettings();
        // Check for combo-specific strategy first, fallback to global
        const comboStrategies = chatSettings.comboStrategies || {};
-@@ -367,7 +372,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -394,7 +399,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
                const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
                cleanRawReq = { ...clientRawRequest, body: cleanBody };
              }
@@ -446,7 +446,7 @@ index c82db061..04290da1 100644
            },
            log,
            comboName,
-@@ -384,15 +389,17 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -411,15 +416,17 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
        return responseErrorForClient(await handleComboChat({
          body,
          models: augmentedModels,
@@ -466,7 +466,7 @@ index c82db061..04290da1 100644
            ),
            adapterAdded
          ),
-@@ -418,7 +425,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -445,7 +452,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
      return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Invalid model format", options);
    }
  
@@ -477,7 +477,7 @@ index c82db061..04290da1 100644
    // Routing shown in the unified "▶" line (client model → provider/model)
  
 diff --git a/tests/unit/gemini-native-combo-effort.test.js b/tests/unit/gemini-native-combo-effort.test.js
-index 680f2667..037edb3c 100644
+index db98c127..150edecd 100644
 --- a/tests/unit/gemini-native-combo-effort.test.js
 +++ b/tests/unit/gemini-native-combo-effort.test.js
 @@ -9,6 +9,11 @@ import path from "node:path";
@@ -505,7 +505,7 @@ index 680f2667..037edb3c 100644
      ],
      nodes: [],
      aliases: {},
-@@ -168,6 +177,9 @@ function loadRouteHarness({ flashImpl } = {}) {
+@@ -170,6 +179,9 @@ function loadRouteHarness({ flashImpl } = {}) {
      PROVIDER_MODELS: { gemini: [], "gemini-tts-models": [] },
      HTTP_STATUS: { BAD_REQUEST: 400, UNAUTHORIZED: 401, NOT_FOUND: 404, SERVER_ERROR: 500, SERVICE_UNAVAILABLE: 503 },
      ACCOUNT_WAIT_DEADLINE_MS: 0,
@@ -515,7 +515,7 @@ index 680f2667..037edb3c 100644
      FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
      DEFAULT_HEADROOM_URL: "http://unused.test",
      getTargetFormat, supportsNativeGemini, resolveSessionIdentity,
-@@ -190,11 +202,11 @@ function loadRouteHarness({ flashImpl } = {}) {
+@@ -196,11 +208,11 @@ function loadRouteHarness({ flashImpl } = {}) {
    return { context, services, flashCalls };
  }
  
@@ -530,7 +530,7 @@ index 680f2667..037edb3c 100644
      body: JSON.stringify(body),
    });
    return context.POST(request, { params: Promise.resolve({ path: comboWithAction.split("/") }) });
-@@ -387,4 +399,128 @@ describe("native Gemini combo routing end-to-end", () => {
+@@ -393,4 +405,128 @@ describe("native Gemini combo routing end-to-end", () => {
      expect(body.error.message).toContain("No active credentials");
      expect(services.handleChatCore).toHaveBeenCalled();
    });

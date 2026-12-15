@@ -1,7 +1,7 @@
-From 1fc9dc827229950b52f7e9a6614ae7bf41e59278 Mon Sep 17 00:00:00 2001
+From 95b442bccfd31519e0ffbd28b1bd7cec2737ff23 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Thu, 10 Dec 2026 18:15:54 +0000
-Subject: [PATCH] Honor Google retry hints in upstream errors
+Subject: [PATCH 24/26] Honor Google retry hints in upstream errors
 
 AIStudio and other Gemini-wire providers already return a machine-readable
 google.rpc.RetryInfo retryDelay in 429 bodies. Use it as the account reset

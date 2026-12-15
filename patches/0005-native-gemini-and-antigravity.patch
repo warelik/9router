@@ -1,7 +1,8 @@
-From c532b8838812ac19622ebb379baa7b4139c7baa6 Mon Sep 17 00:00:00 2001
+From 606a2b76d7c0ba78048d0bd181282a197f9fbac9 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH] Preserve native Gemini, Antigravity, and AIStudio routes
+Subject: [PATCH 05/26] Preserve native Gemini, Antigravity, and AIStudio
+ routes
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -22,7 +23,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  open-sse/executors/zed.js                     |   38 +-
  open-sse/handlers/chatCore.js                 |   81 +-
  .../handlers/chatCore/nonStreamingHandler.js  |  126 ++-
- .../handlers/chatCore/streamingHandler.js     |  120 +-
+ .../handlers/chatCore/streamingHandler.js     |  122 +-
  open-sse/providers/registry/aistudio.js       |   38 +
  open-sse/providers/registry/index.js          |    2 +
  open-sse/services/aistudioModels.js           |   30 +
@@ -38,7 +39,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  open-sse/utils/antigravityNative.js           |  505 +++++++++
  open-sse/utils/proxyFetch.js                  |    2 +
  open-sse/utils/sessionManager.js              |   16 +
- open-sse/utils/stream.js                      |  426 ++++++-
+ open-sse/utils/stream.js                      |  415 ++++++-
  open-sse/utils/streamHandler.js               |   60 +-
  open-sse/utils/streamHelpers.js               |   50 +-
  open-sse/utils/usageTracking.js               |    2 +-
@@ -50,7 +51,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  src/app/api/v1alpha/models/[...path]/route.js |    2 +
  src/app/api/v1beta/models/[...path]/route.js  |  188 +--
  src/dashboardGuard.js                         |    8 +-
- src/sse/handlers/chat.js                      |  148 ++-
+ src/sse/handlers/chat.js                      |  150 ++-
  src/sse/services/keyAccess.js                 |    5 +-
  .../__snapshots__/golden-request.test.js.snap |    4 +-
  .../bugs-gemini-cursor-commandcode.test.js    |    7 +-
@@ -59,9 +60,9 @@ The historical migration source and cutoff are recorded in patches/source.json.
  tests/unit/aistudio-discovery.test.js         |  239 ++++
  .../aistudio-native-response-format.test.js   |  191 ++++
  tests/unit/aistudio-provider.test.js          |   78 ++
- ...igravity-native-disabled-functions.test.js |  381 +++++++
- tests/unit/antigravity-native-gemini.test.js  |  738 ++++++++++++
- .../antigravity-native-json-output.test.js    |  608 ++++++++++
+ ...igravity-native-disabled-functions.test.js |  387 +++++++
+ tests/unit/antigravity-native-gemini.test.js  |  744 ++++++++++++
+ .../antigravity-native-json-output.test.js    |  614 ++++++++++
  .../antigravity-native-sdk-heartbeat.test.js  |   38 +
  tests/unit/chat-to-gemini-contract.test.js    |  935 +++++++++++++++
  ...eam-translator-history-regressions.test.js |  153 +++
@@ -70,9 +71,9 @@ The historical migration source and cutoff are recorded in patches/source.json.
  tests/unit/gemini-native-api-version.test.js  |  203 ++++
  tests/unit/gemini-native-core.test.js         |  497 ++++++++
  tests/unit/gemini-native-endpoint.test.js     |   94 +-
- .../unit/gemini-native-entry-contract.test.js |  381 +++++++
+ .../unit/gemini-native-entry-contract.test.js |  387 +++++++
  tests/unit/gemini-native-proxy-abort.test.js  |   88 ++
- tests/unit/gemini-native-stream.test.js       | 1005 +++++++++++++++++
+ tests/unit/gemini-native-stream.test.js       | 1007 +++++++++++++++++
  .../gemini-nonstream-source-format.test.js    |   65 ++
  .../gemini-server-parts-isolation.test.js     |  130 +++
  tests/unit/gemini-tool-call-id-fifo.test.js   |  118 ++
@@ -80,7 +81,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  .../unit/native-public-gemini-rewrite.test.js |  133 +++
  .../unit/translated-chat-stream-done.test.js  |   57 +
  tests/unit/zed-completions-wire.test.js       |  227 ++++
- 66 files changed, 9246 insertions(+), 472 deletions(-)
+ 66 files changed, 9264 insertions(+), 473 deletions(-)
  create mode 100644 open-sse/providers/registry/aistudio.js
  create mode 100644 open-sse/services/aistudioModels.js
  create mode 100644 open-sse/utils/antigravityNative.js
@@ -108,7 +109,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  create mode 100644 tests/unit/translated-chat-stream-done.test.js
 
 diff --git a/next.config.mjs b/next.config.mjs
-index 05e6be59..a8a71d57 100644
+index 6667be6a..0230f7ae 100644
 --- a/next.config.mjs
 +++ b/next.config.mjs
 @@ -100,6 +100,14 @@ const nextConfig = {
@@ -539,7 +540,7 @@ index b88d2762..bfe3a2cc 100644
        response: wrapped,
        url: `${this.config?.llmBaseUrl || "https://cloud.zed.dev"}/completions`,
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 5cf79c8a..93cafd34 100644
+index 3167492d..49e25235 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -1,7 +1,7 @@
@@ -565,8 +566,8 @@ index 5cf79c8a..93cafd34 100644
    return body;
  }
  
--export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
-+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
+-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
++export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
 +  if (credentials) credentials._geminiServerPartsSessionId = null;
    const { provider, model } = modelInfo;
 +  if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
@@ -668,15 +669,15 @@ index 5cf79c8a..93cafd34 100644
      } catch (error) {
        if (error instanceof AntigravityInlineDataError) return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message);
        throw error;
-@@ -381,6 +418,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -390,6 +427,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
  
    const streamController = createStreamController({
 +    clientSignal,
-     onDisconnect: (reason) => {
-       trackPendingRequest(model, provider, connectionId, false);
-       if (onDisconnect) onDisconnect(reason);
-@@ -393,6 +431,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+     onDisconnect,
+     onFinish: trackDone,
+     onActivity: pending?.touch,
+@@ -400,6 +438,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
      connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
      connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
      connectionNoProxy: credentials?.providerSpecificData?.connectionNoProxy || "",
@@ -684,7 +685,7 @@ index 5cf79c8a..93cafd34 100644
      vercelRelayUrl: credentials?.providerSpecificData?.vercelRelayUrl || "",
      // Strict pools must never silently fall back to a direct connection —
      // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
-@@ -433,7 +472,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -440,7 +479,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
    let providerResponseFormat = targetFormat;
    try {
      const result = await executor.execute({
@@ -693,7 +694,7 @@ index 5cf79c8a..93cafd34 100644
        body: translatedBody,
        stream,
        clientRequestedStreaming,
-@@ -503,7 +542,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -510,7 +549,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
          }
          try {
            const retryResult = await executor.execute({
@@ -702,7 +703,7 @@ index 5cf79c8a..93cafd34 100644
              body: translatedBody,
              stream,
              clientRequestedStreaming,
-@@ -531,6 +570,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -538,6 +577,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
  
    // Provider returned error
    if (!providerResponse.ok) {
@@ -717,10 +718,10 @@ index 5cf79c8a..93cafd34 100644
 +        status: providerResponse.status, statusText: providerResponse.statusText, headers,
 +      });
 +    }
-     trackPendingRequest(model, provider, connectionId, false, true);
-     const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
+     const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor)
+       .finally(() => pending?.finish(true));
      appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
-@@ -551,10 +601,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -558,10 +608,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
        log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
      }
      reqLogger.logError(new Error(message), finalBody || translatedBody);
@@ -732,9 +733,9 @@ index 5cf79c8a..93cafd34 100644
 -  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };
 +  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, onRequestFailure, pxpipe: pxpipeSummary, reqTag, log, nativeResponseProjection };
    const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
-   const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
+   pending?.touch();
  
-@@ -569,7 +620,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -576,7 +627,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
  
    // True non-streaming response
    if (!stream) {
@@ -744,7 +745,7 @@ index 5cf79c8a..93cafd34 100644
      return result;
    }
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index 20c2dc9a..c3dbc3b0 100644
+index 779b65e5..3a38f613 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -1,19 +1,45 @@
@@ -891,13 +892,12 @@ index 20c2dc9a..c3dbc3b0 100644
      return result;
    }
  
-@@ -240,12 +299,19 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
- /**
-  * Handle non-streaming response from provider.
-  */
--export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log }) {
-+export async function handleNonStreamingResponse({ credentials, providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log, nativeResponseProjection }) {
-   trackDone();
+@@ -244,11 +303,18 @@ export async function handleNonStreamingResponse(options) {
+   return readNonStreamingResponse(options).finally(options.trackDone);
+ }
+ 
+-async function readNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, appendLog, pxpipe, reqTag, log }) {
++async function readNonStreamingResponse({ credentials, providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, appendLog, pxpipe, reqTag, log, nativeResponseProjection }) {
 +  const isNativeGeminiResponse = sourceFormat === FORMATS.GEMINI && targetFormat === FORMATS.GEMINI;
    const contentType = providerResponse.headers.get("content-type") || "";
    let responseBody;
@@ -912,7 +912,7 @@ index 20c2dc9a..c3dbc3b0 100644
      const sseText = await providerResponse.text();
      const parsed = parseSSEToOpenAIResponse(sseText, model);
      if (!parsed) {
-@@ -267,6 +333,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
+@@ -270,6 +336,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
      } catch (err) {
        appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
        console.error(`[ChatCore] Failed to parse JSON from ${provider}:`, err.message);
@@ -920,7 +920,7 @@ index 20c2dc9a..c3dbc3b0 100644
        return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
      }
    }
-@@ -277,6 +344,23 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
+@@ -280,6 +347,23 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    responseBody = unwrapClineEnvelope(responseBody, provider);
  
    reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
@@ -944,7 +944,7 @@ index 20c2dc9a..c3dbc3b0 100644
    if (onRequestSuccess) {
      Promise.resolve()
        .then(onRequestSuccess)
-@@ -294,7 +378,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
+@@ -297,7 +381,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
  
    const translatedResponse = needsTranslation(targetFormat, sourceFormat)
@@ -953,7 +953,7 @@ index 20c2dc9a..c3dbc3b0 100644
      : responseBody;
    const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
    // Responses-format translation produces a `object:"response"` body with no
-@@ -302,7 +386,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
+@@ -305,7 +389,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    const isResponsesResponse = sourceFormat === FORMATS.OPENAI_RESPONSES && translatedResponse?.object === "response";
  
    // Fix finish_reason for tool_calls: some providers return non-standard values (e.g. "other")
@@ -962,7 +962,7 @@ index 20c2dc9a..c3dbc3b0 100644
      const choice = translatedResponse.choices[0];
      const msg = choice.message;
      const hasToolCalls = Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0;
-@@ -312,27 +396,27 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
+@@ -315,27 +399,27 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    }
  
    // Ensure OpenAI-required fields
@@ -995,7 +995,7 @@ index 20c2dc9a..c3dbc3b0 100644
        if (choice?.message?.reasoning_content && choice.message.content) {
          delete choice.message.reasoning_content;
 diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
-index ad79f48a..d827b12b 100644
+index d28f098b..7ec3025e 100644
 --- a/open-sse/handlers/chatCore/streamingHandler.js
 +++ b/open-sse/handlers/chatCore/streamingHandler.js
 @@ -3,7 +3,7 @@ import { needsTranslation } from "../../translator/index.js";
@@ -1011,34 +1011,39 @@ index ad79f48a..d827b12b 100644
  /**
   * Determine which SSE transform stream to use based on provider/format.
   */
--function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, apiKey, credentials }) {
-+function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, onNativeResponseSuccess, apiKey, credentials, nativeJson, nativeResponseProjection }) {
+-function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, onTerminal, apiKey, credentials }) {
++function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, onTerminal, onNativeResponseSuccess, apiKey, credentials, nativeJson, nativeResponseProjection }) {
    const isDroidCLI = userAgent?.toLowerCase().includes("droid") || userAgent?.toLowerCase().includes("codex-cli");
    // Responses-API providers (e.g. codex) emit Responses SSE → translate into client format
    const isResponsesProvider = PROVIDERS[provider]?.format === FORMATS.OPENAI_RESPONSES;
-@@ -36,27 +36,23 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent,
+@@ -32,31 +32,27 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent,
+ 
+   if (needsCodexTranslation) {
+     const codexTarget = CODEX_SOURCE_TO_TARGET[sourceFormat] || FORMATS.OPENAI;
+-    return createSSETransformStreamWithLogger(FORMATS.OPENAI_RESPONSES, codexTarget, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, credentials, onTerminal);
++    return createSSETransformStreamWithLogger(FORMATS.OPENAI_RESPONSES, codexTarget, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, credentials, null, null, false, onTerminal);
    }
  
    if (needsTranslation(targetFormat, sourceFormat)) {
--    return createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, credentials);
+-    return createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, credentials, onTerminal);
 +    return createSSETransformStreamWithLogger(
 +      targetFormat, sourceFormat, provider, reqLogger, toolNameMap, model, connectionId,
 +      body, onStreamComplete, apiKey, customToolNames, credentials,
-+      nativeResponseProjection, onNativeResponseSuccess, nativeJson,
++      nativeResponseProjection, onNativeResponseSuccess, nativeJson, onTerminal,
 +    );
    }
  
    // The passthrough path has no format translation, so the fingerprint's tool
    // rename map (read -> read_client) has to be handed over explicitly —
    // otherwise the client receives a call to a tool it never declared (#4986).
--  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap);
-+  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, sourceFormat, nativeJson, nativeResponseProjection, onNativeResponseSuccess);
+-  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, onTerminal);
++  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, sourceFormat, nativeJson, nativeResponseProjection, onNativeResponseSuccess, onTerminal);
  }
  
  /**
   * Handle streaming response — pipe provider SSE through transform stream to client.
   */
--export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, reqTag, log, credentials }) {
+-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onTerminal, streamDetailId, pxpipe, reqTag, log, credentials }) {
 -  if (onRequestSuccess) {
 -    Promise.resolve()
 -      .then(onRequestSuccess)
@@ -1047,7 +1052,7 @@ index ad79f48a..d827b12b 100644
 -      });
 -  }
 -
-+export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, reqTag, log, credentials, nativeResponseProjection }) {
++export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onTerminal, streamDetailId, pxpipe, reqTag, log, credentials, nativeResponseProjection }) {
    // When upstream returns HTML/text instead of SSE (e.g. Cloudflare 5xx error
    // page), piping it through the SSE transform stream causes Next.js
    // "failed to pipe response" and crashes the chat router. Read the body,
@@ -1080,7 +1085,7 @@ index ad79f48a..d827b12b 100644
      };
    }
  
--  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, apiKey, credentials });
+-  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, onTerminal, apiKey, credentials });
 -
 -  // Terminal bytes when the stream aborts after HTTP 200 was already sent, so the
 -  // client sees a real error instead of a silently truncated stream.
@@ -1130,7 +1135,7 @@ index ad79f48a..d827b12b 100644
 +      console.error("[RequestDetail] Failed to complete streaming request:", err?.message || err);
 +    });
 +  };
-+  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: completeStream, onNativeResponseSuccess: deferNativeGeminiSuccess ? reportRequestSuccess : null, apiKey, credentials, nativeJson: nativeGeminiJson, nativeResponseProjection });
++  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: completeStream, onTerminal, onNativeResponseSuccess: deferNativeGeminiSuccess ? reportRequestSuccess : null, apiKey, credentials, nativeJson: nativeGeminiJson, nativeResponseProjection });
 +
 +  // Terminal bytes when the stream aborts after HTTP 200 was already sent, so the
 +  // client sees a real error instead of a silently truncated stream.
@@ -3143,7 +3148,7 @@ index 4f701b88..8fb60815 100644
      return resolveSessionIdentity(opts).sessionId;
  }
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 5f44ecff..0ee8d622 100644
+index 1e0b8e50..64104c90 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -1,15 +1,20 @@
@@ -3153,7 +3158,7 @@ index 5f44ecff..0ee8d622 100644
  import { PROVIDERS } from "../config/providers.js";
 +import { HTTP_STATUS, NATIVE_GEMINI_FINISH_REASON_FIELDS, NATIVE_GEMINI_CANDIDATE_MASK_PREFIXES, NATIVE_GEMINI_FORMATS } from "../config/runtimeConfig.js";
  import { liftReasoningAliases } from "../translator/concerns/reasoning.js";
- import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb.js";
+ import { appendRequestLog } from "@/lib/usageDb.js";
  import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, logUsage, addBufferToUsage, filterUsageForFormat, COLORS } from "./usageTracking.js";
 -import { parseSSELine, hasValuableContent, fixInvalidId, formatSSE, ensureStreamToolCallIds } from "./streamHelpers.js";
 +import {
@@ -3169,9 +3174,9 @@ index 5f44ecff..0ee8d622 100644
  
  export { COLORS, formatSSE };
  export { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER };
-@@ -30,6 +35,53 @@ const STREAM_MODE = {
- // forever when the upstream stalls with no usage trailer and no [DONE].
+@@ -31,6 +36,53 @@ const STREAM_MODE = {
  const PENDING_COMPLETION_FLUSH_MS = 3000;
+ const CLAUDE_MESSAGE_STOP = "message_stop";
  
 +// Google response filtering uses fields/$fields or X-Goog-FieldMask. Empty
 +// masks mean all fields; slash paths and parenthesized selectors are supported:
@@ -3223,7 +3228,7 @@ index 5f44ecff..0ee8d622 100644
  /**
   * Create unified SSE transform stream
   * @param {object} options
-@@ -48,7 +100,7 @@ export function createSSEStream(options = {}) {
+@@ -49,7 +101,7 @@ export function createSSEStream(options = {}) {
    const {
      mode = STREAM_MODE.TRANSLATE,
      targetFormat,
@@ -3232,9 +3237,9 @@ index 5f44ecff..0ee8d622 100644
      provider = null,
      reqLogger = null,
      toolNameMap = null,
-@@ -58,11 +110,29 @@ export function createSSEStream(options = {}) {
-     body = null,
+@@ -60,11 +112,29 @@ export function createSSEStream(options = {}) {
      onStreamComplete = null,
+     onTerminal = null,
      apiKey = null,
 -    credentials = null
 +    credentials = null,
@@ -3263,7 +3268,7 @@ index 5f44ecff..0ee8d622 100644
  
    // Tool-call ids already sent to the client, keyed by the tool-call index.
    // A late fragment that opens a NEW index without an id must not reach the
-@@ -74,7 +144,7 @@ export function createSSEStream(options = {}) {
+@@ -76,7 +146,7 @@ export function createSSEStream(options = {}) {
    const decoder = new TextDecoder("utf-8", { fatal: false });
  
    const state = mode === STREAM_MODE.TRANSLATE
@@ -3272,17 +3277,11 @@ index 5f44ecff..0ee8d622 100644
          // Which upstream format this stream came from. A response translator can be
          // reached either directly (target === its registered source) or as the second
          // hop of a pivot, and on the terminal null chunk the pivot drops it — so a
-@@ -97,7 +167,106 @@ export function createSSEStream(options = {}) {
+@@ -99,7 +169,100 @@ export function createSSEStream(options = {}) {
    let openAIResponsesDoneSent = false;
    let streamDoneSent = false;  // track duplicate [DONE] across transform + flush
    let finalized = false;
 +  let finalizationPromise = null;
-+  let pendingRequestCleared = false;
-+  const clearPendingRequest = () => {
-+    if (pendingRequestCleared) return;
-+    pendingRequestCleared = true;
-+    trackPendingRequest(model, provider, connectionId, false);
-+  };
    let completionFlushTimer = null;
 +  const nativeGeminiCandidates = new Map();
 +  let nativeGeminiFailureSeen = false;
@@ -3379,7 +3378,7 @@ index 5f44ecff..0ee8d622 100644
  
    // Lane quirk: upstream streams thinking under the OpenRouter aliases
    // (`reasoning` / `reasoning_details[]`) instead of reasoning_content — OpenCode
-@@ -107,31 +276,43 @@ export function createSSEStream(options = {}) {
+@@ -109,32 +272,44 @@ export function createSSEStream(options = {}) {
  
    // Usage/logging tail, callable from transform() as well as flush(): a client that
    // closes right after the terminal event cancels the reader, and flush() never runs.
@@ -3389,6 +3388,7 @@ index 5f44ecff..0ee8d622 100644
 -    if (finalized) return;
 +    if (finalized) return finalizationPromise;
      finalized = true;
+     onTerminal?.();
  
      const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
      let finalUsage = isPassthrough ? usage : state?.usage;
@@ -3431,7 +3431,7 @@ index 5f44ecff..0ee8d622 100644
    };
  
    // Emit the deferred response.completed now — at [DONE], or when the watchdog
-@@ -148,17 +329,58 @@ export function createSSEStream(options = {}) {
+@@ -151,17 +326,58 @@ export function createSSEStream(options = {}) {
      finalizeStream();
    };
  
@@ -3492,7 +3492,7 @@ index 5f44ecff..0ee8d622 100644
          const trimmed = line.trim();
          if (isDebugEnabled && trimmed) {
            sseLineCount++;
-@@ -471,15 +693,126 @@ export function createSSEStream(options = {}) {
+@@ -485,14 +701,125 @@ export function createSSEStream(options = {}) {
        }
      },
  
@@ -3500,8 +3500,6 @@ index 5f44ecff..0ee8d622 100644
 +    async flush(controller) {
        const evtSummary = Object.entries(eventTypeCounts).map(([k, v]) => `${k}=${v}`).join(",") || "none";
        dbg("SSE", `flush | provider=${provider} | model=${model} | recvLines=${sseLineCount} | emitted=${sseEmittedCount} | events=[${evtSummary}]`);
--      trackPendingRequest(model, provider, connectionId, false);
-+      clearPendingRequest();
        try {
          const remaining = decoder.decode();
 -        if (remaining) buffer += remaining;
@@ -3622,7 +3620,7 @@ index 5f44ecff..0ee8d622 100644
            // An unterminated trailing "data: [DONE]" is the upstream sentinel: don't
            // forward it raw (it would glue onto the properly framed one appended
            // below, #5592).
-@@ -490,6 +823,8 @@ export function createSSEStream(options = {}) {
+@@ -503,6 +830,8 @@ export function createSSEStream(options = {}) {
              if (buffer.startsWith("data:") && !buffer.startsWith("data: ")) {
                output = "data: " + buffer.slice(5);
              }
@@ -3631,7 +3629,7 @@ index 5f44ecff..0ee8d622 100644
              reqLogger?.appendConvertedChunk?.(output);
              controller.enqueue(sharedEncoder.encode(output));
            }
-@@ -498,15 +833,15 @@ export function createSSEStream(options = {}) {
+@@ -511,15 +840,15 @@ export function createSSEStream(options = {}) {
            // Some clients (e.g. OpenClaw) expect the OpenAI-style sentinel:
            //   data: [DONE]\n\n
            // Without it they can hang until timeout and trigger failover.
@@ -3651,7 +3649,7 @@ index 5f44ecff..0ee8d622 100644
            return;
          }
  
-@@ -541,6 +876,7 @@ export function createSSEStream(options = {}) {
+@@ -554,6 +883,7 @@ export function createSSEStream(options = {}) {
                  const output = formatSSE(item, sourceFormat);
                  reqLogger?.appendConvertedChunk?.(output);
                  controller.enqueue(sharedEncoder.encode(output));
@@ -3659,7 +3657,7 @@ index 5f44ecff..0ee8d622 100644
                }
              }
            }
-@@ -561,6 +897,7 @@ export function createSSEStream(options = {}) {
+@@ -574,6 +904,7 @@ export function createSSEStream(options = {}) {
              const output = formatSSE(item, sourceFormat);
              reqLogger?.appendConvertedChunk?.(output);
              controller.enqueue(sharedEncoder.encode(output));
@@ -3667,7 +3665,7 @@ index 5f44ecff..0ee8d622 100644
            }
          }
  
-@@ -581,16 +918,44 @@ export function createSSEStream(options = {}) {
+@@ -594,16 +925,41 @@ export function createSSEStream(options = {}) {
            streamDoneSent = true;
          }
  
@@ -3702,22 +3700,19 @@ index 5f44ecff..0ee8d622 100644
    });
 +  if (nativeGeminiPassthrough || observeNativeGeminiTransform || transformNativeGeminiJson) {
 +    // Transport aborts skip flush; share its accounting and awaited completion.
-+    resultStream.finalizeNativeResponse = interruption => {
-+      if (!finalized) clearPendingRequest();
-+      return finalizeStream(interruption);
-+    };
++    resultStream.finalizeNativeResponse = interruption => finalizeStream(interruption);
 +  }
 +  return resultStream;
  }
  
--export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null) {
-+export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, nativeResponseProjection = null, onNativeResponseSuccess = null, nativeJson = false) {
+-export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, onTerminal = null) {
++export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, nativeResponseProjection = null, onNativeResponseSuccess = null, nativeJson = false, onTerminal = null) {
    return createSSEStream({
      mode: STREAM_MODE.TRANSLATE,
      targetFormat,
-@@ -604,13 +969,20 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
-     body,
+@@ -618,13 +974,20 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
      onStreamComplete,
+     onTerminal,
      apiKey,
 -    credentials
 +    credentials,
@@ -3727,8 +3722,8 @@ index 5f44ecff..0ee8d622 100644
    });
  }
  
--export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null) {
-+export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, sourceFormat = FORMATS.OPENAI, nativeJson = false, nativeResponseProjection = null, onNativeResponseSuccess = null) {
+-export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, onTerminal = null) {
++export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, sourceFormat = FORMATS.OPENAI, nativeJson = false, nativeResponseProjection = null, onNativeResponseSuccess = null, onTerminal = null) {
    return createSSEStream({
      mode: STREAM_MODE.PASSTHROUGH,
 +    sourceFormat,
@@ -3739,15 +3734,15 @@ index 5f44ecff..0ee8d622 100644
      reqLogger,
      toolNameMap,
 diff --git a/open-sse/utils/streamHandler.js b/open-sse/utils/streamHandler.js
-index fce01706..35f2cb68 100644
+index 1643a8d0..ab004097 100644
 --- a/open-sse/utils/streamHandler.js
 +++ b/open-sse/utils/streamHandler.js
 @@ -15,11 +15,23 @@ function getTimeString() {
   * @param {string} options.provider - Provider name
   * @param {string} options.model - Model name
   */
--export function createStreamController({ onDisconnect, onError, log, provider, model, reqTag = "" } = {}) {
-+export function createStreamController({ onDisconnect, onError, log, provider, model, clientSignal, reqTag = "" } = {}) {
+-export function createStreamController({ onDisconnect, onError, onFinish, onActivity, log, provider, model, reqTag = "" } = {}) {
++export function createStreamController({ onDisconnect, onError, onFinish, onActivity, log, provider, model, clientSignal, reqTag = "" } = {}) {
    const abortController = new AbortController();
    const startTime = Date.now();
    let disconnected = false;
@@ -3767,10 +3762,10 @@ index fce01706..35f2cb68 100644
  
    // Only abnormal terminations are logged; normal completion is covered by "📊 done".
    // isError uses errorLine (always shown, ignores LOG_LEVEL) so failures survive quiet levels.
-@@ -35,11 +47,14 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
-     startTime,
+@@ -36,12 +48,15 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
  
      isConnected: () => !disconnected,
+     onActivity,
 +    isClientDisconnected: () => clientDisconnected,
  
      // Call when client disconnects
@@ -3778,27 +3773,28 @@ index fce01706..35f2cb68 100644
        if (disconnected) return;
 +      clientDisconnected = true;
        disconnected = true;
+       onFinish?.();
 +      detachClientAbort();
  
        // Debug-only: Responses API has no [DONE] sentinel, so codex/droid close the
        // socket on every completed request. "📊 done" is the authoritative outcome line.
-@@ -57,6 +72,7 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
-     handleComplete: () => {
+@@ -60,6 +75,7 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
        if (disconnected) return;
        disconnected = true;
+       onFinish?.();
 +      detachClientAbort();
  
        if (abortTimeout) {
          clearTimeout(abortTimeout);
-@@ -68,6 +84,7 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
-     handleError: (error) => {
+@@ -72,6 +88,7 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
        if (disconnected) return;
        disconnected = true;
+       onFinish?.();
 +      detachClientAbort();
  
        if (abortTimeout) {
          clearTimeout(abortTimeout);
-@@ -98,11 +115,16 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
+@@ -102,11 +119,16 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
   *
   * @param {function} [onAbortTerminal] - Receives a human-readable abort
   * message and returns terminal SSE bytes to emit downstream.
@@ -3816,7 +3812,7 @@ index fce01706..35f2cb68 100644
  
    // Emit a synthesized terminal payload (e.g. Responses response.failed + [DONE]) once
    const emitTerminal = (controller) => {
-@@ -117,6 +139,15 @@ export function createDisconnectAwareStream(transformStream, streamController, o
+@@ -121,6 +143,15 @@ export function createDisconnectAwareStream(transformStream, streamController, o
    return new ReadableStream({
      async pull(controller) {
        if (!streamController.isConnected()) {
@@ -3832,15 +3828,15 @@ index fce01706..35f2cb68 100644
          emitTerminal(controller);
          controller.close();
          return;
-@@ -139,6 +170,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
-         if (!isControllerClosed) streamController.handleError(error);
+@@ -144,6 +175,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
+         else streamController.handleError(error);
          reader.cancel().catch(() => {});
          writer.abort().catch(() => {});
 +        await interrupted(error, streamController.isClientDisconnected?.() === true);
  
          // Treat network resets / socket hang up / abort as graceful close
          const msg = error?.message || "";
-@@ -158,7 +190,12 @@ export function createDisconnectAwareStream(transformStream, streamController, o
+@@ -163,7 +195,12 @@ export function createDisconnectAwareStream(transformStream, streamController, o
          // Graceful close on network/abort, or when a structured terminal is available
          // (Responses passthrough prefers response.failed + [DONE] over a raw transport error)
          try {
@@ -3854,7 +3850,7 @@ index fce01706..35f2cb68 100644
              emitTerminal(controller);
              controller.close();
            } else {
-@@ -168,10 +205,10 @@ export function createDisconnectAwareStream(transformStream, streamController, o
+@@ -173,10 +210,10 @@ export function createDisconnectAwareStream(transformStream, streamController, o
        }
      },
  
@@ -3868,7 +3864,7 @@ index fce01706..35f2cb68 100644
      }
    });
  }
-@@ -191,8 +228,10 @@ export function createDisconnectAwareStream(transformStream, streamController, o
+@@ -196,8 +233,10 @@ export function createDisconnectAwareStream(transformStream, streamController, o
   * @param {Response} providerResponse - Response from provider
   * @param {TransformStream} transformStream - Transform stream for SSE
   * @param {object} streamController - Stream controller from createStreamController
@@ -3880,7 +3876,7 @@ index fce01706..35f2cb68 100644
    let stallTimer = null;
    let chunkCount = 0;
    let totalBytes = 0;
-@@ -221,6 +260,7 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
+@@ -226,6 +265,7 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
      signal: streamController.signal,
      startTime: streamController.startTime,
      isConnected: () => streamController.isConnected(),
@@ -3888,7 +3884,7 @@ index fce01706..35f2cb68 100644
      handleComplete: () => { dbg(tag, `complete | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleComplete(); },
      handleError: (e) => { dbg(tag, `error: ${e?.message} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleError(e); },
      handleDisconnect: (r) => { dbg(tag, `disconnect: ${r} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleDisconnect(r); },
-@@ -254,7 +294,9 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
+@@ -260,7 +300,9 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
    return createDisconnectAwareStream(
      { readable: transformedBody, writable: { getWriter: () => ({ abort: () => Promise.resolve() }) } },
      wrappedController,
@@ -4432,7 +4428,7 @@ index 5b817750..2c65331a 100644
  
  async function hasValidApiKey(request) {
 diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
-index 5b11a1c8..7833f007 100644
+index 38645f89..02635145 100644
 --- a/src/sse/handlers/chat.js
 +++ b/src/sse/handlers/chat.js
 @@ -1,4 +1,6 @@
@@ -4442,13 +4438,18 @@ index 5b11a1c8..7833f007 100644
  
  import {
    getProviderCredentials,
-@@ -27,21 +29,78 @@ import * as log from "../utils/logger.js";
+@@ -27,7 +29,7 @@ import * as log from "../utils/logger.js";
  import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
  import { getProjectIdForConnection } from "open-sse/services/projectId.js";
  import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 -import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 +import { extractClientApiKey, getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
  import { resolveSmartChoice } from "../services/systemoneRouter.js";
+ import { detectClientTool } from "open-sse/utils/clientDetector.js";
+ import { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } from "@/shared/constants/cliTools.js";
+@@ -43,18 +45,75 @@ function getClaudeCompactModel({ headers, endpoint }, body) {
+   return model.trim();
+ }
  
 +const GEMINI_ERROR_STATUS = Object.freeze({
 +  400: "INVALID_ARGUMENT",
@@ -4524,7 +4525,7 @@ index 5b11a1c8..7833f007 100644
    }
  
    // Build clientRawRequest for logging (if not provided)
-@@ -76,21 +135,53 @@ export async function handleChat(request, clientRawRequest = null) {
+@@ -96,41 +155,73 @@ export async function handleChat(request, clientRawRequest = null) {
  
    // Enforce API key if enabled in settings
    const settings = await getSettings();
@@ -4574,19 +4575,27 @@ index 5b11a1c8..7833f007 100644
 +  }
 +  options = { ...options, serverPartsTenant };
 +
-   if (!modelStr) {
+   if (!originalModel) {
      log.warn("CHAT", "Missing model");
 -    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
 +    return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Missing model", options);
    }
  
-   // Per-key access control: a restricted key may call only its listed combos and
-@@ -98,12 +189,12 @@ export async function handleChat(request, clientRawRequest = null) {
-   // and any credential lookup; an allowed combo grants the members it routes to.
+   // Both targets must be authorized before bypass, combo expansion or credential lookup.
    const keyAccess = await getKeyAccessContext(request);
-   const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
+   const keyAccessDenied = await enforceKeyAccess(keyAccess, originalModel);
 -  if (keyAccessDenied) return keyAccessDenied;
 +  if (keyAccessDenied) return responseErrorForClient(keyAccessDenied, options, "Request not allowed");
+ 
+   const { model: modelStr, contextMarker } = compactModel
+     ? stripModelContextMarker(compactModel)
+     : { model: originalModel, contextMarker: originalMarker };
+   if (modelStr !== originalModel) {
+     const compactDenied = await enforceKeyAccess(keyAccess, modelStr);
+-    if (compactDenied) return compactDenied;
++    if (compactDenied) return responseErrorForClient(compactDenied, options, "Request not allowed");
+     body.model = modelStr;
+   }
  
    // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
    const userAgent = request?.headers?.get("user-agent") || "";
@@ -4596,7 +4605,7 @@ index 5b11a1c8..7833f007 100644
  
    const requiredCapabilities = detectRequiredCapabilities(body);
  
-@@ -128,7 +219,7 @@ export async function handleChat(request, clientRawRequest = null) {
+@@ -155,7 +246,7 @@ export async function handleChat(request, clientRawRequest = null) {
              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
              cleanRawReq = { ...clientRawRequest, body: cleanBody };
            }
@@ -4605,7 +4614,7 @@ index 5b11a1c8..7833f007 100644
          },
          log,
          comboName: modelStr,
-@@ -176,7 +267,7 @@ export async function handleChat(request, clientRawRequest = null) {
+@@ -203,7 +294,7 @@ export async function handleChat(request, clientRawRequest = null) {
        body,
        models: soloAugmented,
        handleSingleModel: withCapacityAdapterStripping(
@@ -4614,7 +4623,7 @@ index 5b11a1c8..7833f007 100644
          adapterAdded
        ),
        log,
-@@ -185,13 +276,13 @@ export async function handleChat(request, clientRawRequest = null) {
+@@ -212,13 +303,13 @@ export async function handleChat(request, clientRawRequest = null) {
      });
    }
  
@@ -4630,7 +4639,7 @@ index 5b11a1c8..7833f007 100644
    const modelInfo = await getModelInfo(modelStr);
  
    // If provider is null, this might be a combo name - check and handle
-@@ -221,7 +312,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -248,7 +339,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
                const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
                cleanRawReq = { ...clientRawRequest, body: cleanBody };
              }
@@ -4639,7 +4648,7 @@ index 5b11a1c8..7833f007 100644
            },
            log,
            comboName: modelStr,
-@@ -261,7 +352,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -288,7 +379,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
        });
      }
      log.warn("CHAT", "Invalid model format", { model: modelStr });
@@ -4648,7 +4657,7 @@ index 5b11a1c8..7833f007 100644
    }
  
    const { provider, model } = modelInfo;
-@@ -276,24 +367,27 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -303,24 +394,27 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
    let lastError = null;
    let lastStatus = null;
    let lastHeaders = null;
@@ -4679,7 +4688,7 @@ index 5b11a1c8..7833f007 100644
      }
  
      // Account selection shown in the unified "▶" line (acc:...)
-@@ -343,8 +437,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -373,8 +467,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
        providerThinking,
        // Per-provider user overrides (custom headers / connect timeout) from settings
        providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
@@ -4691,7 +4700,7 @@ index 5b11a1c8..7833f007 100644
        onCredentialsRefreshed: async (newCreds) => {
          await updateProviderCredentials(credentials.connectionId, {
            ...newCreds,
-@@ -356,10 +452,23 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -386,10 +482,23 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
          await clearAccountError(credentials.connectionId, credentials, model);
          // "Consecutive" strikes: a success clears the breaker for this pair.
          clearAntigravityStrikes(credentials.connectionId, model);
@@ -4715,7 +4724,7 @@ index 5b11a1c8..7833f007 100644
  
      // A request-scoped Claude failure (model-level 429, entitlement refusal,
      // transport error) belongs to this request. Rotating accounts or cooling
-@@ -392,9 +501,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -422,9 +531,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
        lastError = result.error;
        lastStatus = result.status;
        lastHeaders = upstreamResponseHeaders(result.response?.headers);
@@ -4728,7 +4737,7 @@ index 5b11a1c8..7833f007 100644
    }
  }
 diff --git a/src/sse/services/keyAccess.js b/src/sse/services/keyAccess.js
-index 99d3f489..b95e057c 100644
+index b4feebbc..ef677b3c 100644
 --- a/src/sse/services/keyAccess.js
 +++ b/src/sse/services/keyAccess.js
 @@ -46,7 +46,7 @@ const canonicalModel = (provider, model) => lower(`${provider}/${model}`);
@@ -5380,10 +5389,10 @@ index 00000000..a443db61
 +});
 diff --git a/tests/unit/antigravity-native-disabled-functions.test.js b/tests/unit/antigravity-native-disabled-functions.test.js
 new file mode 100644
-index 00000000..d22374eb
+index 00000000..f6b0b072
 --- /dev/null
 +++ b/tests/unit/antigravity-native-disabled-functions.test.js
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,387 @@
 +// Native Gemini disabled-function structured-output controls through the
 +// public route, real chat core, and real Antigravity executor.
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -5428,6 +5437,8 @@ index 00000000..d22374eb
 +const { getTargetFormat, supportsNativeGemini } = await import("../../open-sse/services/provider.js");
 +const { resolveSessionIdentity } = await import("../../open-sse/utils/sessionManager.js");
 +const { ANTIGRAVITY_HEADERS } = await import("../../open-sse/config/appConstants.js");
++const { detectClientTool } = await import("../../open-sse/utils/clientDetector.js");
++const { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } = await import("../../src/shared/constants/cliTools.js");
 +
 +const root = fileURLToPath(new URL("../../", import.meta.url));
 +const MODEL = "gemini-3.8-flash-high";
@@ -5597,6 +5608,10 @@ index 00000000..d22374eb
 +    upstreamResponseHeaders: services.upstreamResponseHeaders,
 +    updateProviderCredentials: services.updateProviderCredentials,
 +    unavailableResponse: services.unavailableResponse,
++    detectClientTool,
++    CLAUDE_COMPACT_HEADER,
++    CLAUDE_COMPACT_TRIGGERS,
++    isValidClaudeCompactModel,
 +  };
 +  // Production crypto is real; these remote fixtures have no trusted local/CLI principal.
 +  Object.assign(context, { createHash, isLocalRequest: () => false, hasValidCliToken: async () => false });
@@ -5767,10 +5782,10 @@ index 00000000..d22374eb
 +});
 diff --git a/tests/unit/antigravity-native-gemini.test.js b/tests/unit/antigravity-native-gemini.test.js
 new file mode 100644
-index 00000000..e631c1d5
+index 00000000..5ead2d10
 --- /dev/null
 +++ b/tests/unit/antigravity-native-gemini.test.js
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,744 @@
 +// Native Gemini → Antigravity regression coverage. The provider network and
 +// accounting boundaries are replaced; the real chat core and Antigravity
 +// executor own request/response adaptation.
@@ -5816,6 +5831,8 @@ index 00000000..e631c1d5
 +const { FORMATS } = await import("../../open-sse/translator/formats.js");
 +const { getTargetFormat, supportsNativeGemini } = await import("../../open-sse/services/provider.js");
 +const { resolveSessionIdentity } = await import("../../open-sse/utils/sessionManager.js");
++const { detectClientTool } = await import("../../open-sse/utils/clientDetector.js");
++const { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } = await import("../../src/shared/constants/cliTools.js");
 +const { ANTIGRAVITY_HEADERS } = await import("../../open-sse/config/appConstants.js");
 +const { AntigravityExecutor } = await import("../../open-sse/executors/antigravity.js");
 +
@@ -6013,6 +6030,10 @@ index 00000000..e631c1d5
 +    upstreamResponseHeaders: services.upstreamResponseHeaders,
 +    updateProviderCredentials: services.updateProviderCredentials,
 +    unavailableResponse: services.unavailableResponse,
++    detectClientTool,
++    CLAUDE_COMPACT_HEADER,
++    CLAUDE_COMPACT_TRIGGERS,
++    isValidClaudeCompactModel,
 +  };
 +  // Production crypto is real; these remote fixtures have no trusted local/CLI principal.
 +  Object.assign(context, { createHash, isLocalRequest: () => false, hasValidCliToken: async () => false });
@@ -6511,10 +6532,10 @@ index 00000000..e631c1d5
 +});
 diff --git a/tests/unit/antigravity-native-json-output.test.js b/tests/unit/antigravity-native-json-output.test.js
 new file mode 100644
-index 00000000..44a7339a
+index 00000000..3e9d619d
 --- /dev/null
 +++ b/tests/unit/antigravity-native-json-output.test.js
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,614 @@
 +// Native Gemini JSON-output regression coverage through the public route, real
 +// chat core, and real Antigravity executor. Only the upstream network boundary
 +// and accounting services are mocked.
@@ -6560,6 +6581,8 @@ index 00000000..44a7339a
 +const { getTargetFormat, supportsNativeGemini } = await import("../../open-sse/services/provider.js");
 +const { resolveSessionIdentity } = await import("../../open-sse/utils/sessionManager.js");
 +const { ANTIGRAVITY_HEADERS } = await import("../../open-sse/config/appConstants.js");
++const { detectClientTool } = await import("../../open-sse/utils/clientDetector.js");
++const { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } = await import("../../src/shared/constants/cliTools.js");
 +
 +const root = fileURLToPath(new URL("../../", import.meta.url));
 +const MODEL = "gemini-3.8-flash-high";
@@ -6689,6 +6712,10 @@ index 00000000..44a7339a
 +    upstreamResponseHeaders: services.upstreamResponseHeaders,
 +    updateProviderCredentials: services.updateProviderCredentials,
 +    unavailableResponse: services.unavailableResponse,
++    detectClientTool,
++    CLAUDE_COMPACT_HEADER,
++    CLAUDE_COMPACT_TRIGGERS,
++    isValidClaudeCompactModel,
 +  };
 +  // Production crypto is real; these remote fixtures have no trusted local/CLI principal.
 +  Object.assign(context, { createHash, isLocalRequest: () => false, hasValidCliToken: async () => false });
@@ -9372,10 +9399,10 @@ index 83a8716c..9a487101 100644
        params: Promise.resolve({ path: ["openai", "gpt-4o-mini-tts:generateContent"] }),
 diff --git a/tests/unit/gemini-native-entry-contract.test.js b/tests/unit/gemini-native-entry-contract.test.js
 new file mode 100644
-index 00000000..7cc7aba6
+index 00000000..be9651ba
 --- /dev/null
 +++ b/tests/unit/gemini-native-entry-contract.test.js
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,387 @@
 +import { beforeEach, describe, expect, it, vi } from "vitest";
 +import fs from "node:fs";
 +import path from "node:path";
@@ -9383,6 +9410,8 @@ index 00000000..7cc7aba6
 +import { createHash } from "node:crypto";
 +import { fileURLToPath } from "node:url";
 +import { resolveSessionIdentity } from "../../open-sse/utils/sessionManager.js";
++import { detectClientTool } from "../../open-sse/utils/clientDetector.js";
++import { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } from "../../src/shared/constants/cliTools.js";
 +
 +// Real endpoint + handler control flow. Only imported service boundaries are
 +// replaced; no database, external fetch, model, or provider account is contacted.
@@ -9461,6 +9490,10 @@ index 00000000..7cc7aba6
 +    updateProviderCredentials: async () => {},
 +    errorResponse: (status, message, headers) => Response.json({ error: { message } }, { status, headers }),
 +    unavailableResponse: (status, message) => Response.json({ error: { message } }, { status }),
++    detectClientTool,
++    CLAUDE_COMPACT_HEADER,
++    CLAUDE_COMPACT_TRIGGERS,
++    isValidClaudeCompactModel,
 +  };
 +  // Production crypto is real; these remote fixtures have no trusted local/CLI principal.
 +  Object.assign(context, { createHash, isLocalRequest: () => false, hasValidCliToken: async () => false });
@@ -9853,10 +9886,10 @@ index 00000000..580d7b0a
 +});
 diff --git a/tests/unit/gemini-native-stream.test.js b/tests/unit/gemini-native-stream.test.js
 new file mode 100644
-index 00000000..35a17d9e
+index 00000000..79af4d21
 --- /dev/null
 +++ b/tests/unit/gemini-native-stream.test.js
-@@ -0,0 +1,1005 @@
+@@ -0,0 +1,1007 @@
 +import { describe, expect, it, vi } from "vitest";
 +import { GEMINI_FINISH } from "../../open-sse/translator/schema/index.js";
 +
@@ -9874,7 +9907,7 @@ index 00000000..35a17d9e
 +const { buildStreamErrorBytes } = await import("../../open-sse/utils/streamHelpers.js");
 +const { createStreamController, pipeWithDisconnect } = await import("../../open-sse/utils/streamHandler.js");
 +const { handleStreamingResponse, buildOnStreamComplete } = await import("../../open-sse/handlers/chatCore/streamingHandler.js");
-+const { saveRequestDetail, appendRequestLog, trackPendingRequest } = await import("@/lib/usageDb.js");
++const { saveRequestDetail, appendRequestLog } = await import("@/lib/usageDb.js");
 +const { STREAM_STALL_TIMEOUT_MS } = await import("../../open-sse/config/runtimeConfig.js");
 +const { PROVIDERS } = await import("../../open-sse/config/providers.js");
 +const { FORMATS } = await import("../../open-sse/translator/formats.js");
@@ -9965,6 +9998,7 @@ index 00000000..35a17d9e
 +      if (termination === "stall") vi.useFakeTimers();
 +      try {
 +        const failed = vi.fn();
++        const onTerminal = vi.fn();
 +        const controller = createStreamController({ provider: "aistudio", model: "gemini-native-test", log: { errorLine: vi.fn() } });
 +        let upstream;
 +        const body = new ReadableStream({ start(value) {
@@ -9975,7 +10009,7 @@ index 00000000..35a17d9e
 +          body: {}, stream: true, requestStartTime: Date.now(), onRequestFailure: failed };
 +        const callbacks = buildOnStreamComplete(shared);
 +        const result = await handleStreamingResponse({
-+          ...shared, ...callbacks,
++          ...shared, ...callbacks, onTerminal,
 +          providerResponse: new Response(body, { headers: { "content-type": nativeJson ? "application/json" : "text/event-stream" } }),
 +          sourceFormat: FORMATS.GEMINI, targetFormat: FORMATS.GEMINI, streamController: controller,
 +        });
@@ -9990,7 +10024,7 @@ index 00000000..35a17d9e
 +        const details = saveRequestDetail.mock.calls.map(([detail]) => detail)
 +          .filter(detail => detail.id === callbacks.streamDetailId);
 +        expect(details.map(detail => detail.status)).toEqual(["pending", "error"]);
-+        expect(trackPendingRequest).toHaveBeenCalledOnce();
++        expect(onTerminal).toHaveBeenCalledOnce();
 +      } finally {
 +        if (termination === "stall") vi.useRealTimers();
 +      }
@@ -10002,12 +10036,13 @@ index 00000000..35a17d9e
 +    vi.useFakeTimers();
 +    try {
 +      const failed = vi.fn();
++      const onTerminal = vi.fn();
 +      const shared = { provider: "aistudio", model: "gemini-native-test", connectionId: "account",
 +        body: {}, stream: true, requestStartTime: Date.now(), onRequestFailure: failed };
 +      const callbacks = buildOnStreamComplete(shared);
 +      const controller = createStreamController({ provider: "aistudio", model: "gemini-native-test" });
 +      const result = await handleStreamingResponse({
-+        ...shared, ...callbacks,
++        ...shared, ...callbacks, onTerminal,
 +        providerResponse: new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } }),
 +        sourceFormat: FORMATS.GEMINI, targetFormat: FORMATS.GEMINI, streamController: controller,
 +      });
@@ -10018,7 +10053,7 @@ index 00000000..35a17d9e
 +        .filter(detail => detail.id === callbacks.streamDetailId);
 +      expect(details.map(detail => detail.status)).toEqual(["pending", "error"]);
 +      expect(appendRequestLog).toHaveBeenCalledWith(expect.objectContaining({ status: "499 ERROR" }));
-+      expect(trackPendingRequest).toHaveBeenCalledOnce();
++      expect(onTerminal).toHaveBeenCalledOnce();
 +      await vi.advanceTimersByTimeAsync(501);
 +    } finally {
 +      vi.useRealTimers();

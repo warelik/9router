@@ -1,7 +1,7 @@
-From df94e985665f0eec09248131097536f87d7877b8 Mon Sep 17 00:00:00 2001
+From 94522041d386a3670c8b17ac992f193138ab0597 Mon Sep 17 00:00:00 2001
 From: 9Router downstream <9router@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 20:07:25 +0000
-Subject: [PATCH] Preserve Muse top-level and namespace tool identity
+Subject: [PATCH 13/26] Preserve Muse top-level and namespace tool identity
 
 ---
  open-sse/translator/index.js         |  3 +-
@@ -112,7 +112,7 @@ index e2460925..c8e8e91e 100644
    for (const [key, descriptor] of toolNameMap) {
      if (descriptor && typeof descriptor === "object" && descriptor.name === item.name) {
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 2b099d2f..3e151236 100644
+index 776b9ec8..00c38a1e 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -438,6 +438,8 @@ export function createSSEStream(options = {}) {

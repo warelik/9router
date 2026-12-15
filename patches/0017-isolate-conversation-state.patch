@@ -1,7 +1,7 @@
-From d2f1f8ac87979b06d2f8e954bc33ab877c7da071 Mon Sep 17 00:00:00 2001
+From 1e9683f49b0af7919f84491ca2f994588a5a473c Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:29:39 +0000
-Subject: [PATCH] Isolate conversation and combo request state
+Subject: [PATCH 17/26] Isolate conversation and combo request state
 
 ---
  open-sse/executors/antigravity.js             |   6 +-
@@ -55,20 +55,20 @@ index 23142f8d..be86e0ef 100644
          firstFunctionCallSeen = true;
          if (callSig) {
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 097eb4dd..84708d3a 100644
+index 1cc94e84..319ff2b8 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -68,7 +68,7 @@ export function stripContinuityFields(body) {
    return body;
  }
  
--export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
-+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
+-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
++export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
    if (credentials) credentials._geminiServerPartsSessionId = null;
    const { provider, model } = modelInfo;
    if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index ebde4067..5edd8da8 100644
+index cb2bc00c..cdab16d2 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -165,20 +165,21 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
@@ -680,10 +680,10 @@ index f8931800..8f13479d 100644
        sessionStart: clone(sessionStart),
        sessionStartFingerprint,
 diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
-index 04290da1..601db67f 100644
+index a4ecd6e2..b2f005f3 100644
 --- a/src/sse/handlers/chat.js
 +++ b/src/sse/handlers/chat.js
-@@ -299,6 +299,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+@@ -326,6 +326,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
        comboStrategy,
        comboStickyLimit,
        sessionId,
@@ -691,7 +691,7 @@ index 04290da1..601db67f 100644
        smartPolicy: comboCfg.smartPolicy || "smart",
        sessionSticky: comboCfg.sessionSticky !== false,
        confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
-@@ -408,6 +409,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -435,6 +436,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
          comboStrategy,
          comboStickyLimit,
          sessionId: nestedSessionId,

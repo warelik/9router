@@ -1,8 +1,8 @@
-From 9f12d438b5c162c79329d0a6262120196e4cfae4 Mon Sep 17 00:00:00 2001
+From fda5d504f73dc273f231af8304b0a059bedabc3f Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Mon, 14 Dec 2026 09:58:26 +0000
-Subject: [PATCH] Preserve Kiro signed reasoning replay, metadata usage, and
- cache prefix
+Subject: [PATCH 25/26] Preserve Kiro signed reasoning replay, metadata usage,
+ and cache prefix
 
 ---
  open-sse/executors/kiro.js                    |  77 ++-

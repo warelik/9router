@@ -1,7 +1,7 @@
-From 154a8dc675603c3d9e65ee9110a40f6ffc0f1cfc Mon Sep 17 00:00:00 2001
+From 85c8374e238c68cca128a00c7e5f1aa339032966 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH] Normalize FormData at the proxy transport boundary
+Subject: [PATCH 08/26] Normalize FormData at the proxy transport boundary
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:

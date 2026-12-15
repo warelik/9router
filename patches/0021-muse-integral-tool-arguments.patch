@@ -1,7 +1,7 @@
-From 3c328feebfe6f71b424c260920d0de6c4f526cf5 Mon Sep 17 00:00:00 2001
+From 592bc87ab6a959544fddfc3040c88418c0f509c5 Mon Sep 17 00:00:00 2001
 From: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 08:40:18 +0000
-Subject: [PATCH] Canonicalize Muse integral tool arguments
+Subject: [PATCH 21/26] Canonicalize Muse integral tool arguments
 
 Meta Responses streams spell integral values for schema type "number" as 30000.0. JSON treats that as the same number as 30000, but strict Rust/serde integer decoders reject the float lexical form.
 
@@ -15,7 +15,7 @@ Canonicalize only complete zero fractions in complete Muse function arguments, p
  5 files changed, 164 insertions(+), 12 deletions(-)
 
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index 5edd8da8..4472f1ee 100644
+index cdab16d2..d7207cde 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -14,7 +14,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
@@ -27,7 +27,7 @@ index 5edd8da8..4472f1ee 100644
  import { ROLE, RESPONSES_ITEM, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
  import { storeGeminiTurnSignature, storeGeminiThoughtSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
  import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
-@@ -379,9 +379,10 @@ export async function handleNonStreamingResponse({ credentials, providerResponse
+@@ -382,9 +382,10 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
    if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
  
@@ -41,7 +41,7 @@ index 5edd8da8..4472f1ee 100644
    // Responses-format translation produces a `object:"response"` body with no
    // `choices`; skip the Chat-Completions-specific post-processing below for it.
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index f3668038..02eda1f4 100644
+index 21542cba..65728191 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -1,6 +1,6 @@
@@ -52,7 +52,7 @@ index f3668038..02eda1f4 100644
  import { createErrorResult } from "../../utils/error.js";
  import { HTTP_STATUS } from "../../config/runtimeConfig.js";
  import { ResponsesJsonIdleTimeoutError } from "../../utils/responsesJsonIdleTimeout.js";
-@@ -209,7 +209,8 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
+@@ -213,7 +213,8 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
    const isCodexResponsesApi = isResponsesProvider(provider) || targetFormat === FORMATS.OPENAI_RESPONSES;
    if (isCodexResponsesApi) {
      try {
@@ -153,7 +153,7 @@ index 0f44de36..ce6c3977 100644
  export function isMuseCustomToolCall(item, customToolNames) {
    if (item?.type !== RESPONSES_ITEM.FUNCTION_CALL || typeof item.name !== "string") return false;
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 3e151236..85650a87 100644
+index 00c38a1e..fe3722ff 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -11,7 +11,7 @@ import {
@@ -165,14 +165,14 @@ index 3e151236..85650a87 100644
  import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
  import { dbg, isDebugEnabled } from "./debugLog.js";
  
-@@ -423,6 +423,7 @@ export function createSSEStream(options = {}) {
+@@ -420,6 +420,7 @@ export function createSSEStream(options = {}) {
            let injectedUsage = false;
            let responsesTerminal = false;
            let customConverted = false;
 +          let museArgumentsNormalized = false;
  
            // Upstream already sent the sentinel; flush() must not append a second one.
-           if (trimmed.startsWith("data:") && trimmed.slice(5).trim() === "[DONE]") streamDoneSent = true;
+           if (trimmed.startsWith("data:") && trimmed.slice(5).trim() === "[DONE]") {
 @@ -438,7 +439,14 @@ export function createSSEStream(options = {}) {
                // chunk reaches the client.
                const toolCallIdFixed = ensureStreamToolCallIds(parsed, seenToolCallIds);
@@ -189,7 +189,7 @@ index 3e151236..85650a87 100644
  
                // Converted Muse custom calls: argument deltas are buffered
                // (event dropped together with its held `event:` line), and a
-@@ -564,7 +572,7 @@ export function createSSEStream(options = {}) {
+@@ -565,7 +573,7 @@ export function createSSEStream(options = {}) {
                  parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
                  output = `data: ${JSON.stringify(parsed)}\n`;
                  injectedUsage = true;
@@ -198,7 +198,7 @@ index 3e151236..85650a87 100644
                  output = `data: ${JSON.stringify(parsed)}\n`;
                  injectedUsage = true;
                }
-@@ -601,8 +609,9 @@ export function createSSEStream(options = {}) {
+@@ -602,8 +610,9 @@ export function createSSEStream(options = {}) {
          // Translate mode
          if (!trimmed) continue;
  

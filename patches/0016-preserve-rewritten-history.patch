@@ -1,7 +1,7 @@
-From b28fb23655e6968669bdf68b26ba1ef3d5a470d4 Mon Sep 17 00:00:00 2001
+From 3969dd74d3a2f90222b59079b80f1dc8b0cd98df Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:10:49 +0000
-Subject: [PATCH] Preserve rewritten history and request-local compaction
+Subject: [PATCH 16/26] Preserve rewritten history and request-local compaction
 
 ---
  open-sse/executors/base.js                    |   2 +-
@@ -542,7 +542,7 @@ index 87d64574..6a16af18 100644
      return { response: finalResponse, url: PPLX_SSE_ENDPOINT, headers, transformedBody: pplxBody };
    }
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 485c3da3..097eb4dd 100644
+index ee46e8d8..1cc94e84 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -3,6 +3,7 @@ import { translateRequest } from "../translator/index.js";

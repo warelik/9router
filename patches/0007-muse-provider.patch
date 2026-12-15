@@ -1,7 +1,8 @@
-From 72430bd51952b848d6824ae6656ded9580cb96a1 Mon Sep 17 00:00:00 2001
+From 79aaa35a8802974fce3b429c95c80d0483be4ed9 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH] Adapt Muse transport, retry recovery, tools, and pricing
+Subject: [PATCH 07/26] Adapt Muse transport, retry recovery, tools, and
+ pricing
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -418,7 +419,7 @@ index 00000000..2bec85ca
 +
 +export default MuseExecutor;
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 93cafd34..ec3094f3 100644
+index 49e25235..d6da1056 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -37,6 +37,7 @@ import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
@@ -447,7 +448,7 @@ index 93cafd34..ec3094f3 100644
    // A source-format-matched endpoint keeps the request lossless. Prefer it
    // over a model-level targetFormat, which is only the fallback for clients
    // whose wire format has no supported transport (for example MiniMax-M3:
-@@ -277,7 +284,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -276,7 +283,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
      }
      toolNameMap = translatedBody._toolNameMap;
      delete translatedBody._toolNameMap;
@@ -457,7 +458,7 @@ index 93cafd34..ec3094f3 100644
      translatedBody.model = stripThinkingSuffix(upstreamModel);
      stripContinuityFields(translatedBody);
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index c3dbc3b0..ebde4067 100644
+index 3a38f613..cb2bc00c 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -14,6 +14,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
@@ -468,7 +469,7 @@ index c3dbc3b0..ebde4067 100644
  import { ROLE, RESPONSES_ITEM, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
  import { storeGeminiTurnSignature, storeGeminiThoughtSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
  import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
-@@ -447,7 +448,7 @@ export async function handleNonStreamingResponse({ credentials, providerResponse
+@@ -450,7 +451,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
  
    return {
      success: true,
@@ -478,7 +479,7 @@ index c3dbc3b0..ebde4067 100644
      })
    };
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index 27118be6..f27cadce 100644
+index 31d0223f..79adcefb 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -1,5 +1,6 @@
@@ -488,7 +489,7 @@ index 27118be6..f27cadce 100644
  import { createErrorResult } from "../../utils/error.js";
  import { HTTP_STATUS } from "../../config/runtimeConfig.js";
  import { ResponsesJsonIdleTimeoutError } from "../../utils/responsesJsonIdleTimeout.js";
-@@ -234,7 +235,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
+@@ -238,7 +239,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
  
        // Client is Responses API → return as-is
        if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
@@ -498,17 +499,17 @@ index 27118be6..f27cadce 100644
  
        // Build client-format response.
 diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
-index d827b12b..2ab5e94a 100644
+index 7ec3025e..acbfd0f0 100644
 --- a/open-sse/handlers/chatCore/streamingHandler.js
 +++ b/open-sse/handlers/chatCore/streamingHandler.js
 @@ -46,7 +46,9 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent,
    // The passthrough path has no format translation, so the fingerprint's tool
    // rename map (read -> read_client) has to be handed over explicitly —
    // otherwise the client receives a call to a tool it never declared (#4986).
--  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, sourceFormat, nativeJson, nativeResponseProjection, onNativeResponseSuccess);
+-  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, sourceFormat, nativeJson, nativeResponseProjection, onNativeResponseSuccess, onTerminal);
 +  // Muse custom tools were sent upstream as functions; the passthrough needs
 +  // their wire names to present the calls back as custom_tool_call items.
-+  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, sourceFormat, nativeJson, nativeResponseProjection, onNativeResponseSuccess, provider === "muse" ? customToolNames : null);
++  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, sourceFormat, nativeJson, nativeResponseProjection, onNativeResponseSuccess, onTerminal, provider === "muse" ? customToolNames : null);
  }
  
  /**
@@ -1098,7 +1099,7 @@ index 00000000..e2460925
 +  }
 +}
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 0ee8d622..257dd3ba 100644
+index 64104c90..2b2a80ca 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -11,6 +11,7 @@ import {
@@ -1109,7 +1110,7 @@ index 0ee8d622..257dd3ba 100644
  import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
  import { dbg, isDebugEnabled } from "./debugLog.js";
  
-@@ -140,6 +141,18 @@ export function createSSEStream(options = {}) {
+@@ -142,6 +143,18 @@ export function createSSEStream(options = {}) {
    // tool_call without a string id (#4992).
    const seenToolCallIds = new Map();
  
@@ -1128,7 +1129,7 @@ index 0ee8d622..257dd3ba 100644
    // Per-stream decoder with stream:true to correctly handle multi-byte chars split across chunks
    const decoder = new TextDecoder("utf-8", { fatal: false });
  
-@@ -397,9 +410,19 @@ export function createSSEStream(options = {}) {
+@@ -394,9 +407,19 @@ export function createSSEStream(options = {}) {
  
          // Passthrough mode: normalize and forward
          if (mode === STREAM_MODE.PASSTHROUGH) {
@@ -1147,7 +1148,7 @@ index 0ee8d622..257dd3ba 100644
 +          let customConverted = false;
  
            // Upstream already sent the sentinel; flush() must not append a second one.
-           if (trimmed.startsWith("data:") && trimmed.slice(5).trim() === "[DONE]") streamDoneSent = true;
+           if (trimmed.startsWith("data:") && trimmed.slice(5).trim() === "[DONE]") {
 @@ -415,12 +438,39 @@ export function createSSEStream(options = {}) {
                // chunk reaches the client.
                const toolCallIdFixed = ensureStreamToolCallIds(parsed, seenToolCallIds);
@@ -1196,7 +1197,7 @@ index 0ee8d622..257dd3ba 100644
                  continue;
                }
  
-@@ -512,7 +563,7 @@ export function createSSEStream(options = {}) {
+@@ -513,7 +564,7 @@ export function createSSEStream(options = {}) {
                  parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
                  output = `data: ${JSON.stringify(parsed)}\n`;
                  injectedUsage = true;
@@ -1205,7 +1206,7 @@ index 0ee8d622..257dd3ba 100644
                  output = `data: ${JSON.stringify(parsed)}\n`;
                  injectedUsage = true;
                }
-@@ -520,6 +571,7 @@ export function createSSEStream(options = {}) {
+@@ -521,6 +572,7 @@ export function createSSEStream(options = {}) {
                // Skip non-JSON data lines silently — don't forward garbage to clients.
                // Upstream providers sometimes return plain-text errors (HTML, rate-limit
                // messages) in the SSE stream that would break downstream JSON decoders.
@@ -1213,7 +1214,7 @@ index 0ee8d622..257dd3ba 100644
                continue;
              }
            }
-@@ -532,6 +584,12 @@ export function createSSEStream(options = {}) {
+@@ -533,6 +585,12 @@ export function createSSEStream(options = {}) {
              }
            }
  
@@ -1226,7 +1227,7 @@ index 0ee8d622..257dd3ba 100644
            reqLogger?.appendConvertedChunk?.(output);
            controller.enqueue(sharedEncoder.encode(output));
            // Responses clients (codex CLI) close on response.completed instead of [DONE]
-@@ -825,6 +883,10 @@ export function createSSEStream(options = {}) {
+@@ -832,6 +890,10 @@ export function createSSEStream(options = {}) {
              }
              output = restoreSseEvent([output], toolNameMap);
              if (!output.endsWith("\n")) output += "\n\n";
@@ -1237,16 +1238,16 @@ index 0ee8d622..257dd3ba 100644
              reqLogger?.appendConvertedChunk?.(output);
              controller.enqueue(sharedEncoder.encode(output));
            }
-@@ -976,7 +1038,7 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
+@@ -981,7 +1043,7 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
    });
  }
  
--export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, sourceFormat = FORMATS.OPENAI, nativeJson = false, nativeResponseProjection = null, onNativeResponseSuccess = null) {
-+export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, sourceFormat = FORMATS.OPENAI, nativeJson = false, nativeResponseProjection = null, onNativeResponseSuccess = null, customToolNames = null) {
+-export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, sourceFormat = FORMATS.OPENAI, nativeJson = false, nativeResponseProjection = null, onNativeResponseSuccess = null, onTerminal = null) {
++export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, sourceFormat = FORMATS.OPENAI, nativeJson = false, nativeResponseProjection = null, onNativeResponseSuccess = null, onTerminal = null, customToolNames = null) {
    return createSSEStream({
      mode: STREAM_MODE.PASSTHROUGH,
      sourceFormat,
-@@ -986,6 +1048,7 @@ export function createPassthroughStreamWithLogger(provider = null, reqLogger = n
+@@ -991,6 +1053,7 @@ export function createPassthroughStreamWithLogger(provider = null, reqLogger = n
      provider,
      reqLogger,
      toolNameMap,

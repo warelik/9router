@@ -1,7 +1,7 @@
-From cc46827113278965c8b89d967fd2abbfe3424342 Mon Sep 17 00:00:00 2001
+From f0789131714bada660046853c821e1b57c39696e Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH] Register local Gemini and Antigravity bridges
+Subject: [PATCH 09/26] Register local Gemini and Antigravity bridges
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -32,7 +32,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  create mode 100644 tests/unit/gemini-web2api-provider.test.js
 
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index ec3094f3..fb07f01d 100644
+index d6da1056..3f19939e 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -227,8 +227,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred

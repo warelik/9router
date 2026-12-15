@@ -1,7 +1,7 @@
-From b908d6c4be02406b3ead9101a1a21798126c50c2 Mon Sep 17 00:00:00 2001
+From d29d57c4424e3066da888a8f418a2cb813f704a5 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Mon, 14 Dec 2026 18:44:11 +0000
-Subject: [PATCH] Derive Kiro cache reads from charged credits
+Subject: [PATCH 26/26] Derive Kiro cache reads from charged credits
 
 Kiro reports credits but no cache tokens. Estimate cache_read_input_tokens for calibrated models from the measured credit rates, and keep Claude input_tokens exclusive of cached tokens.
 ---
@@ -244,6 +244,3 @@ index 94908b5f..4ced4e24 100644
        output_tokens: 4,
        cache_read_input_tokens: 80
      });
--- 
-2.55.0
-

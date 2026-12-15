@@ -1,7 +1,7 @@
-From 6e2e0e357fe1bade9088b6e90a0ac403f66962a5 Mon Sep 17 00:00:00 2001
+From a9d3d50703f3a321925950d34090578164232461 Mon Sep 17 00:00:00 2001
 From: 9Router downstream <9router@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 20:02:53 +0000
-Subject: [PATCH] Frame Muse custom tool events separately
+Subject: [PATCH 12/26] Frame Muse custom tool events separately
 
 ---
  open-sse/utils/stream.js             |  2 +-
@@ -9,7 +9,7 @@ Subject: [PATCH] Frame Muse custom tool events separately
  2 files changed, 8 insertions(+), 4 deletions(-)
 
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 257dd3ba..2b099d2f 100644
+index 2b2a80ca..776b9ec8 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -452,7 +452,7 @@ export function createSSEStream(options = {}) {

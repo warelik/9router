@@ -1,7 +1,7 @@
-From faba6f2bbc57d4ab6bdfda6907d978b84647809d Mon Sep 17 00:00:00 2001
+From 86f5882d1db52b03dda297786202ebe381875733 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 4 Dec 2026 11:31:39 +0000
-Subject: [PATCH] Fix plain Gemini Web replies after submission
+Subject: [PATCH 18/26] Fix plain Gemini Web replies after submission
 
 ---
  open-sse/executors/gemini-web.js              | 20 ------

@@ -1,7 +1,7 @@
-From 2452a3b884bb35ab816fe99e045bc044886015e3 Mon Sep 17 00:00:00 2001
+From f06ac7072b3d0d6021f8ac1f3f0ed99d36c0493e Mon Sep 17 00:00:00 2001
 From: warelik <warelik@gmail.com>
 Date: Fri, 27 Nov 2026 20:03:43 +0000
-Subject: [PATCH] fix(antigravity): preserve translated execute lifecycle
+Subject: [PATCH 11/26] fix(antigravity): preserve translated execute lifecycle
 
 ---
  open-sse/executors/antigravity.js     | 22 +++++++++-------------

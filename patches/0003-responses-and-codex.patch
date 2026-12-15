@@ -1,7 +1,7 @@
-From 0a772525bd6b50780f8db862e33ad6aaa508138e Mon Sep 17 00:00:00 2001
+From ac4eddd61b77645c88ea04658e82927e57ae39a0 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH] Preserve Responses transport and Codex collaboration
+Subject: [PATCH 03/26] Preserve Responses transport and Codex collaboration
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
@@ -388,7 +388,7 @@ index 346d82c3..d401bc01 100644
  
    applyNousAttribution(model, body, stream, credentials) {
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index f74dccb9..5cf79c8a 100644
+index 26a9c3f3..3167492d 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -3,6 +3,8 @@ import { translateRequest } from "../translator/index.js";
@@ -435,7 +435,7 @@ index f74dccb9..5cf79c8a 100644
    log?.debug?.("FORMAT", `${sourceFormat} → ${targetFormat} | stream=${stream}`);
  
    // Native passthrough: CLI tool and provider are the same ecosystem
-@@ -232,6 +244,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -231,6 +243,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
      delete translatedBody._customToolNames;
      translatedBody.model = stripThinkingSuffix(upstreamModel);
      stripContinuityFields(translatedBody);
@@ -458,7 +458,7 @@ index f74dccb9..5cf79c8a 100644
  
    // Tool normalization: MCP-equivalent built-in dedup (Claude clients) + same-name
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index 38c1b980..20c2dc9a 100644
+index 0f43c0a6..779b65e5 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -12,7 +12,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
@@ -498,7 +498,7 @@ index 38c1b980..20c2dc9a 100644
    };
  }
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index aee180b6..27118be6 100644
+index 1ecc489b..31d0223f 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -9,6 +9,7 @@ import { PROVIDERS } from "../../config/providers.js";
@@ -509,7 +509,7 @@ index aee180b6..27118be6 100644
  
  // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
  const isResponsesProvider = (p) => PROVIDERS[p]?.format === FORMATS.OPENAI_RESPONSES;
-@@ -233,7 +234,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
+@@ -237,7 +238,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
  
        // Client is Responses API → return as-is
        if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
@@ -518,7 +518,7 @@ index aee180b6..27118be6 100644
        }
  
        // Build client-format response.
-@@ -293,7 +294,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
+@@ -297,7 +298,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
          finalResp = openAICompletionToClaudeMessage(finalResp);
        }
  
@@ -527,7 +527,7 @@ index aee180b6..27118be6 100644
      } catch (err) {
        console.error("[ChatCore] Responses API SSE→JSON failed:", err);
        if (err instanceof ResponsesJsonIdleTimeoutError) {
-@@ -377,7 +378,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
+@@ -381,7 +382,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
          ? openAICompletionToClaudeMessage(parsed)
          : parsed;
  
@@ -1498,10 +1498,10 @@ index eaacdcd0..6a1e94c2 100644
  
  const sharedEncoder = new TextEncoder();
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 22e606d6..5f44ecff 100644
+index 8eef715b..1e0b8e50 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
-@@ -407,7 +407,7 @@ export function createSSEStream(options = {}) {
+@@ -417,7 +417,7 @@ export function createSSEStream(options = {}) {
  
          // Responses same-format passthrough: re-emit with original event framing
          if (keepsOpenAIResponsesFormat && openAIResponsesEventName) {

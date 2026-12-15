@@ -1,7 +1,7 @@
-From da13c17ba36458055d65c7f02c9dcfc1e5454587 Mon Sep 17 00:00:00 2001
+From 8828050e1bfd1946cbd02ed26e362474d7116ef7 Mon Sep 17 00:00:00 2001
 From: downstream <downstream@local>
 Date: Fri, 27 Nov 2026 20:00:00 +0000
-Subject: [PATCH] Share protocol schema and runtime configuration
+Subject: [PATCH 02/26] Share protocol schema and runtime configuration
 
 Regroup existing application changes without changing the final tree.
 Previous carriers in overlay a97b678d:
