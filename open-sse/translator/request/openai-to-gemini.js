@@ -1,7 +1,7 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { openaiToClaudeRequestForAntigravity } from "./openai-to-claude.js";
-import { geminiTurnScope, getGeminiServerPartsSync, findGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
+import { geminiTurnScope, getGeminiServerPartsSync, findGeminiServerPartsForTurn, findGeminiTurnSignature, getGeminiThoughtSignatureSync } from "../../services/thoughtSignatureStore.js";
 import { safeParseJSON } from "../concerns/json.js";
 function generateUUID() {
   return crypto.randomUUID();
@@ -213,14 +213,21 @@ function openaiToGeminiBase(model, body, stream, serverPartsSessionId = null) {
           ? { role: GEMINI_ROLE.USER, parts: turnInstructionParts }
           : null;
         const turnScope = geminiTurnScope(normalizeGeminiContents(result.contents, model, { synthesizeTerminalToolResponse: false }), turnSystem);
+        const turnSig = msg.tool_calls?.length ? null : findGeminiTurnSignature({
+          reasoning: msg.reasoning_content, content: text, scope: turnScope, sessionId: serverPartsSessionId,
+        }, model);
         // Server-side tool parts (googleSearch toolCall/toolResponse) that preceded the
         // text of this turn must go back verbatim or Gemini 3 rejects the request.
         const serverTurnParts = findGeminiServerPartsForTurn({ reasoning: msg.reasoning_content, content: text, scope: turnScope, sessionId: serverPartsSessionId }, model);
 
         if (serverTurnParts) parts.push(...serverTurnParts);
-        if (text) {
-          parts.push({ text });
+        const visibleParts = convertOpenAIContentToParts(content);
+        if (turnSig) {
+          const textPart = visibleParts.find(part => Object.hasOwn(part, "text"));
+          if (textPart) textPart.thoughtSignature = turnSig;
+          else parts.push({ text: "", thoughtSignature: turnSig });
         }
+        parts.push(...visibleParts);
 
         if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
           for (const tc of msg.tool_calls) {
@@ -231,10 +238,14 @@ function openaiToGeminiBase(model, body, stream, serverPartsSessionId = null) {
             const args = tryParseJSON(rawArgs || "{}");
             const call = { name: tc.function?.name, args: rawArgs ? args : null };
             const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope, call) : null;
+            const callSignature = tc.id && serverPartsSessionId ? getGeminiThoughtSignatureSync(
+              tc.id, JSON.stringify([serverPartsSessionId, turnScope]), model, call,
+            ) : null;
             if (serverParts) parts.push(...serverParts);
             const emitId = toolCallIdUniquifier.next(tc.id);
 
             const part = {
+              ...(callSignature && { thoughtSignature: callSignature }),
               functionCall: {
                 id: emitId,
                 name: sanitizeGeminiFunctionName(tc.function.name),

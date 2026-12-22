@@ -5,40 +5,51 @@
  */
 
 import { readResponsesJsonChunk } from "../utils/responsesJsonIdleTimeout.js";
+import { RESPONSES_EVENT, RESPONSES_STATUS } from "../translator/schema/index.js";
 
 /**
  * Process a single SSE message and update state accordingly.
  */
 function processSSEMessage(msg, state) {
-  if (!msg.trim()) return;
+  if (state.terminal || !msg.trim()) return;
 
   const eventMatch = msg.match(/^event:\s*(.+)$/m);
-  const dataMatch = msg.match(/^data:\s*(.+)$/m);
-  if (!eventMatch || !dataMatch) return;
-
-  const eventType = eventMatch[1].trim();
-  const dataStr = dataMatch[1].trim();
-  if (dataStr === "[DONE]") return;
+  const dataStr = [...msg.matchAll(/^data:[ \t]?(.*)$/gm)].map(match => match[1]).join("\n").trim();
+  if (!dataStr) return;
+  if (dataStr === "[DONE]") {
+    state.terminal = true;
+    return;
+  }
 
   let parsed;
   try { parsed = JSON.parse(dataStr); }
   catch { return; }
+  if (!parsed || typeof parsed !== "object") return;
 
-  if (eventType === "response.created") {
-    state.responseId = parsed.response?.id || state.responseId;
-    state.created = parsed.response?.created_at || state.created;
-  } else if (eventType === "response.output_item.done") {
-    state.items.set(parsed.output_index ?? 0, parsed.item);
-  } else if (eventType === "response.completed" || eventType === "response.done") {
-    state.status = "completed";
-    if (parsed.response?.usage) {
-      state.usage.input_tokens = parsed.response.usage.input_tokens || 0;
-      state.usage.output_tokens = parsed.response.usage.output_tokens || 0;
-      state.usage.total_tokens = parsed.response.usage.total_tokens || 0;
-    }
-  } else if (eventType === "response.failed") {
-    state.status = "failed";
+  const eventType = eventMatch?.[1].trim() || parsed.type;
+  const response = parsed.response ?? (parsed.object === "response" ? parsed : null);
+  const status = response?.status ?? parsed.status;
+  const error = response?.error || parsed.error;
+
+  if (response) {
+    state.responseId = response.id || state.responseId;
+    state.created = response.created_at ?? state.created;
   }
+  if (eventType === RESPONSES_EVENT.OUTPUT_ITEM_DONE && parsed.item) {
+    state.items.set(parsed.output_index ?? 0, parsed.item);
+  }
+  if (error || eventType === "error" || eventType === RESPONSES_EVENT.FAILED || status === RESPONSES_STATUS.FAILED) {
+    state.status = RESPONSES_STATUS.FAILED;
+    state.error = error || parsed;
+  } else if (eventType === RESPONSES_EVENT.INCOMPLETE || status === RESPONSES_STATUS.INCOMPLETE) {
+    state.status = RESPONSES_STATUS.INCOMPLETE;
+  } else if (eventType === RESPONSES_EVENT.COMPLETED || eventType === "response.done" || status === RESPONSES_STATUS.COMPLETED) {
+    state.status = RESPONSES_STATUS.COMPLETED;
+  } else {
+    return;
+  }
+  state.terminal = true;
+  state.response = response;
 }
 
 const EMPTY_RESPONSE = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
@@ -50,7 +61,7 @@ const EMPTY_RESPONSE = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
  */
 export async function convertResponsesStreamToJson(stream) {
   if (!stream || typeof stream.getReader !== "function") {
-    return { id: `resp_${Date.now()}`, object: "response", created_at: Math.floor(Date.now() / 1000), status: "failed", output: [], usage: { ...EMPTY_RESPONSE } };
+    return { id: `resp_${Date.now()}`, object: "response", created_at: Math.floor(Date.now() / 1000), status: RESPONSES_STATUS.FAILED, output: [], usage: { ...EMPTY_RESPONSE } };
   }
 
   const reader = stream.getReader();
@@ -61,7 +72,6 @@ export async function convertResponsesStreamToJson(stream) {
     responseId: "",
     created: Math.floor(Date.now() / 1000),
     status: "in_progress",
-    usage: { ...EMPTY_RESPONSE },
     items: new Map()
   };
 
@@ -71,15 +81,21 @@ export async function convertResponsesStreamToJson(stream) {
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });
-      const messages = buffer.split("\n\n");
+      const messages = buffer.split(/\r?\n\r?\n/);
       buffer = messages.pop() || "";
 
       for (const msg of messages) {
         processSSEMessage(msg, state);
+        if (state.terminal) break;
+      }
+      if (state.terminal) {
+        reader.cancel().catch(() => {});
+        break;
       }
     }
 
     // Flush remaining buffer (last event may not end with \n\n)
+    buffer += decoder.decode();
     if (buffer.trim()) {
       processSSEMessage(buffer, state);
     }
@@ -95,11 +111,13 @@ export async function convertResponsesStreamToJson(stream) {
   }
 
   return {
+    ...state.response,
     id: state.responseId || `resp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     object: "response",
     created_at: state.created,
-    status: state.status || "completed",
-    output,
-    usage: state.usage
+    status: state.status,
+    output: Array.isArray(state.response?.output) && state.response.output.length ? state.response.output : output,
+    usage: { ...EMPTY_RESPONSE, ...state.response?.usage },
+    ...(state.error ? { error: state.error } : {}),
   };
 }

@@ -353,13 +353,14 @@ function extractCustomToolInput(value) {
 }
 
 function responsesToolCall(callId, name, args, customToolNames, toolNameMap) {
-  const identity = toolNameMap?.get(RESPONSES_NAMESPACES)?.get(name);
-  const custom = identity ? identity.type === RESPONSES_TOOL.CUSTOM : customToolNames?.has(name);
+  const resolved = resolveToolName(name, toolNameMap);
+  const identity = toolNameMap?.get(RESPONSES_NAMESPACES)?.get(resolved.name) ?? resolved.descriptor;
+  const custom = identity ? identity.type === RESPONSES_TOOL.CUSTOM : customToolNames?.has(name) || customToolNames?.has(resolved.name);
   return {
     type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
     id: `${custom ? "ctc" : "fc"}_${callId}`,
     call_id: callId,
-    name: identity?.name ?? name,
+    name: identity?.name ?? resolved.name,
     ...(identity && { namespace: identity.namespace }),
     ...(custom
       ? { input: extractCustomToolInput(args) }
@@ -372,8 +373,7 @@ export function responsesToolCalls(calls, customToolNames, toolNameMap) {
   const custom = Array.isArray(customToolNames) ? new Set(customToolNames) : customToolNames;
   return calls.map(call => {
     const fn = call.function || {};
-    const name = toolNameMap?.get(fn.name) || fn.name || "";
-    return responsesToolCall(call.id || "", name, fn.arguments, custom, toolNameMap);
+    return responsesToolCall(call.id || "", fn.name || "", fn.arguments, custom, toolNameMap);
   });
 }
 
@@ -384,12 +384,12 @@ function startToolCall(state, emit, idx) {
   const item = responsesToolCall(callId, name, "", state.customToolNames, state.toolNameMap);
   state.funcItemAdded[idx] = item.type;
   emit("response.output_item.added", {
-    type: "response.output_item.added", output_index: Number(idx), item,
+    type: "response.output_item.added", output_index: outputSlot(state, "call", idx), item,
   });
   if (state.funcArgsBuf[idx] && item.type === RESPONSES_ITEM.FUNCTION_CALL) {
     emit("response.function_call_arguments.delta", {
       type: "response.function_call_arguments.delta", item_id: item.id,
-      output_index: Number(idx), delta: state.funcArgsBuf[idx],
+      output_index: outputSlot(state, "call", idx), delta: state.funcArgsBuf[idx],
     });
   }
 }

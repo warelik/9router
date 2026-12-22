@@ -1,12 +1,8 @@
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
+import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { refreshGoogleAiPlanToken, GOOGLE_AI_PLAN_PROVIDER } from "../services/googleAiPlanAuth.js";
-import {
-  DEFAULT_THINKING_AG_SIGNATURE,
-  DEFAULT_THINKING_GEMINI_CLI_SIGNATURE,
-  DEFAULT_THINKING_VERTEX_SIGNATURE,
-  GEMINI_IMPORTED_HISTORY as SKIP_THOUGHT_SIGNATURE,
-} from "../config/defaultThinkingSignature.js";
+import { isRealSignature, packSignature, SKIP_THOUGHT_SIGNATURE, unpackSignature } from "../utils/googleAiPlanSignature.js";
 
 /**
  * GoogleAiPlanExecutor — Google AI Ultra plan on the Gemini Interactions API
@@ -21,17 +17,7 @@ import {
  * x-goog-user-project or a DPoP proof (DPoP belongs to the token endpoint only).
  */
 
-// Translator fallbacks, not real signatures from this model — never replay them
-const PLACEHOLDER_SIGNATURES = new Set([
-  DEFAULT_THINKING_AG_SIGNATURE,
-  DEFAULT_THINKING_GEMINI_CLI_SIGNATURE,
-  DEFAULT_THINKING_VERTEX_SIGNATURE,
-]);
-// A call's replay signature packs the thought signatures that preceded it plus its own:
-// "gaip1:<thought,thought>:<own>". OpenAI/Claude clients keep only per-call signatures,
-// so this is how the signed thought steps survive to the next turn.
-const PACKED_SIGNATURE_PREFIX = "gaip1:";
-const FORBIDDEN_HEADERS = new Set(["x-goog-api-key", "x-goog-user-project", "dpop", "authorization"]);
+const FORBIDDEN_HEADERS = new Set(["x-goog-api-key", "x-goog-user-project", "dpop", "authorization", "x-9router-account-wait-ms"]);
 // Transient 403 while Google provisions a new plan user (about a minute): wait and retry
 const PERMISSION_PROPAGATION_DELAYS_MS = [2000, 4000, 8000, 15000];
 // Stop holding the stream for an upfront error after this long without output
@@ -71,25 +57,6 @@ const UNSUPPORTED_LOCATION = /\blocation is not supported\b|\bnot available in y
 const UNSUPPORTED_FOR_PLAN = /not supported for per-user quota|(?:isn't|aren't) supported for this request/i;
 const PLAN_NAME = "Google AI Ultra plan";
 
-function isRealSignature(sig) {
-  return typeof sig === "string" && sig.length > 0 && sig !== SKIP_THOUGHT_SIGNATURE
-    && !PLACEHOLDER_SIGNATURES.has(sig) && !sig.startsWith(PACKED_SIGNATURE_PREFIX);
-}
-
-function packSignature(thoughts, own) {
-  if (!thoughts.length && !own) return SKIP_THOUGHT_SIGNATURE;
-  return `${PACKED_SIGNATURE_PREFIX}${thoughts.join(",")}:${own || ""}`;
-}
-
-// → { thoughts: string[], own?: string } from a call part's thoughtSignature
-function unpackSignature(sig) {
-  if (typeof sig !== "string" || !sig.startsWith(PACKED_SIGNATURE_PREFIX)) {
-    return { thoughts: [], own: isRealSignature(sig) ? sig : undefined };
-  }
-  const [thoughtList = "", own = ""] = sig.slice(PACKED_SIGNATURE_PREFIX.length).split(":");
-  return { thoughts: thoughtList.split(",").filter(isRealSignature), own: isRealSignature(own) ? own : undefined };
-}
-
 // Gemini inline/file part → Interactions media content (image | audio | video | document)
 function mediaContent(mime, source) {
   const mimeType = mime || "application/octet-stream";
@@ -116,6 +83,13 @@ function functionResultValue(response) {
 function contentsToSteps(contents) {
   const steps = [];
   let callSeq = 0;
+  const explicitIds = new Set((contents || []).flatMap(content => (Array.isArray(content?.parts) ? content.parts : [])
+    .flatMap(part => [part?.functionCall?.id, part?.functionResponse?.id])).filter(Boolean));
+  const nextCallId = () => {
+    let id;
+    do { id = `call_${++callSeq}`; } while (explicitIds.has(id));
+    return id;
+  };
   // functionResponse without an id answers the oldest unanswered call of that name
   const unansweredByName = new Map();
 
@@ -123,28 +97,30 @@ function contentsToSteps(contents) {
     const parts = Array.isArray(content?.parts) ? content.parts : [];
     if (content?.role === "model") {
       // Signed thoughts lead the turn (thought → output → call), as Interactions emitted them
-      const thoughts = [];
+      const thoughts = new Map();
+      const addThought = (signature, summary) => {
+        if (!thoughts.has(signature) || summary) {
+          thoughts.set(signature, { type: "thought", signature, ...(summary ? { summary } : {}) });
+        }
+      };
       const rest = [];
       for (const part of parts) {
         const sig = part.thoughtSignature || part.thought_signature;
         if (part.functionCall) {
           const { thoughts: packed, own } = unpackSignature(sig);
-          for (const t of packed) thoughts.push({ type: "thought", signature: t });
+          for (const t of packed) addThought(t);
           rest.push({ call: part.functionCall, own });
           continue;
         }
-        if (part.thought === true || (!part.text && sig)) {
-          // An unsigned thought cannot replay: Gemini validates the signature, not the summary
-          if (!isRealSignature(sig)) continue;
+        if (isRealSignature(sig)) {
           const summary = part.thought === true && part.text ? [{ type: "text", text: part.text }] : undefined;
-          thoughts.push({ type: "thought", signature: sig, ...(summary ? { summary } : {}) });
-          continue;
+          addThought(sig, summary);
         }
-        if (typeof part.text === "string" && part.text.trim()) rest.push({ text: part.text });
+        if (part.thought !== true && typeof part.text === "string" && part.text.trim()) rest.push({ text: part.text });
       }
 
-      steps.push(...thoughts);
-      let signed = thoughts.length > 0;
+      steps.push(...thoughts.values());
+      let signed = thoughts.size > 0;
       for (const item of rest) {
         if (item.text !== undefined) {
           const last = steps[steps.length - 1];
@@ -153,15 +129,14 @@ function contentsToSteps(contents) {
           continue;
         }
         const fc = item.call;
-        const id = fc.id || `call_${++callSeq}`;
+        const id = fc.id || nextCallId();
         const signature = item.own ?? (signed ? undefined : SKIP_THOUGHT_SIGNATURE);
         if (item.own) signed = true;
-        steps.push({ type: "function_call", id, name: fc.name, arguments: fc.args || {}, ...(signature ? { signature } : {}) });
-        if (!fc.id) {
-          const queue = unansweredByName.get(fc.name) || [];
-          queue.push(id);
-          unansweredByName.set(fc.name, queue);
-        }
+        const step = { type: "function_call", id, name: fc.name, arguments: fc.args || {}, ...(signature ? { signature } : {}) };
+        steps.push(step);
+        const queue = unansweredByName.get(fc.name) || [];
+        queue.push({ step, synthetic: !fc.id });
+        unansweredByName.set(fc.name, queue);
       }
       continue;
     }
@@ -176,8 +151,12 @@ function contentsToSteps(contents) {
       if (part.functionResponse) {
         flushUser();
         const fr = part.functionResponse;
-        let callId = fr.id;
-        if (!callId) callId = unansweredByName.get(fr.name)?.shift() || `call_${++callSeq}`;
+        const queue = unansweredByName.get(fr.name);
+        let index = fr.id ? (queue?.findIndex(entry => entry.step.id === fr.id) ?? -1) : 0;
+        if (fr.id && index < 0) index = queue?.findIndex(entry => entry.synthetic) ?? -1;
+        const matched = index >= 0 ? queue?.splice(index, 1)[0] : undefined;
+        if (fr.id && matched?.synthetic) matched.step.id = fr.id;
+        const callId = fr.id || matched?.step.id || nextCallId();
         steps.push({ type: "function_result", call_id: callId, name: fr.name, result: functionResultValue(fr.response), is_error: false });
         continue;
       }
@@ -198,6 +177,26 @@ function contentsToSteps(contents) {
   return steps;
 }
 
+const COUNT_FIELDS = new Set(["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"]);
+const SCHEMA_MAPS = new Set(["properties", "$defs", "definitions", "patternProperties"]);
+const SCHEMA_CHILDREN = new Set(["items", "not", "contains", "additionalProperties", "anyOf", "oneOf", "allOf", "prefixItems"]);
+
+function interactionSchema(schema) {
+  if (!schema || typeof schema !== "object") return schema;
+  if (Array.isArray(schema)) return schema.map(interactionSchema);
+  const out = { ...schema };
+  for (const [key, value] of Object.entries(schema)) {
+    if (COUNT_FIELDS.has(key) && typeof value === "string" && /^\d+$/.test(value) && Number.isSafeInteger(Number(value))) {
+      out[key] = Number(value);
+    } else if (SCHEMA_MAPS.has(key) && value && typeof value === "object" && !Array.isArray(value)) {
+      out[key] = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, interactionSchema(child)]));
+    } else if (SCHEMA_CHILDREN.has(key)) {
+      out[key] = interactionSchema(value);
+    }
+  }
+  return out;
+}
+
 function toolsToInteractions(tools) {
   const out = [];
   for (const tool of tools || []) {
@@ -206,7 +205,7 @@ function toolsToInteractions(tools) {
         type: "function",
         name: fn.name,
         description: fn.description || "",
-        parameters: fn.parameters || fn.parametersJsonSchema || { type: "object", properties: {} },
+        parameters: interactionSchema(fn.parameters || fn.parametersJsonSchema || { type: "object", properties: {} }),
       });
     }
   }
@@ -260,9 +259,9 @@ function parseJsonObject(text) {
   if (!text) return {};
   try {
     const parsed = JSON.parse(text);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -302,8 +301,10 @@ export class InteractionsToGemini {
     if (type === "thought") entry = { kind: "thought", signature: step.signature || null };
     else if (type === "model_output") entry = { kind: "text" };
     else if (type === "function_call") {
-      const hasArgs = step.arguments && typeof step.arguments === "object" && Object.keys(step.arguments).length > 0;
-      entry = { kind: "call", id: step.id, name: step.name || "", args: hasArgs ? JSON.stringify(step.arguments) : "", signature: step.signature || null };
+      const args = step.arguments;
+      const initialArgs = args === undefined || (args?.constructor === Object && Object.keys(args).length === 0)
+        ? "" : typeof args === "string" ? args : JSON.stringify(args);
+      entry = { kind: "call", id: step.id, name: step.name, args: initialArgs, signature: step.signature };
     }
     if (entry) this.open.set(index, entry);
     return entry;
@@ -313,13 +314,18 @@ export class InteractionsToGemini {
     const entry = this.open.get(index);
     if (!entry) return;
     this.open.delete(index);
-    if (entry.kind === "thought" && entry.signature) {
+    if (entry.kind === "thought" && isRealSignature(entry.signature)) {
       this.pendingThoughts.push(entry.signature);
     } else if (entry.kind === "call") {
-      // The Gemini translator stores this per call id; packing keeps the thoughts replayable
+      const args = parseJsonObject(entry.args);
+      if (typeof entry.name !== "string" || !entry.name.trim() || !args) {
+        this.error = { code: 502, message: "Invalid Google AI plan function call" };
+        return;
+      }
+      const signature = packSignature(this.pendingThoughts, entry.signature);
       const part = {
-        functionCall: { ...(entry.id ? { id: entry.id } : {}), name: entry.name, args: parseJsonObject(entry.args) },
-        thoughtSignature: packSignature(this.pendingThoughts, entry.signature),
+        functionCall: { ...(entry.id ? { id: entry.id } : {}), name: entry.name, args },
+        ...(signature ? { thoughtSignature: signature } : {}),
       };
       this.pendingThoughts = [];
       this.emit(out, part);
@@ -327,12 +333,15 @@ export class InteractionsToGemini {
   }
 
   closeAll(out) {
-    for (const index of [...this.open.keys()].sort((a, b) => a - b)) this.closeStep(index, out);
+    for (const index of [...this.open.keys()].sort((a, b) => a - b)) {
+      this.closeStep(index, out);
+      if (this.error) break;
+    }
   }
 
   push(event) {
     const out = [];
-    if (!event || typeof event !== "object") return out;
+    if (!event || typeof event !== "object" || this.error || this.completed) return out;
     switch (event.event_type) {
       case "step.start": {
         if (event.index === undefined || !event.step || this.open.has(event.index)) break;
@@ -371,7 +380,6 @@ export class InteractionsToGemini {
         if (event.index !== undefined) this.closeStep(event.index, out);
         break;
       case "interaction.completed": {
-        this.closeAll(out);
         const interaction = event.interaction || {};
         const finishReason = FINISH_REASON[interaction.status];
         if (!finishReason) {
@@ -383,6 +391,8 @@ export class InteractionsToGemini {
           };
           break;
         }
+        this.closeAll(out);
+        if (this.error) break;
         // Thoughts with no call after them stay replayable for Gemini-native clients
         for (const sig of this.pendingThoughts) this.emit(out, { thoughtSignature: sig });
         this.pendingThoughts = [];
@@ -400,7 +410,6 @@ export class InteractionsToGemini {
         break;
       }
       case "error":
-        this.closeAll(out);
         this.error = event.error || { message: "Google AI plan stream error" };
         break;
       default:
@@ -420,7 +429,7 @@ export class InteractionsToGemini {
       if (isText && lastIsText && !!last.thought === !!part.thought) last.text += part.text;
       else merged.push({ ...part });
     }
-    return this.chunk(merged, { finishReason: this.finishReason || "STOP", usageMetadata: this.usageMetadata });
+    return this.chunk(merged, { finishReason: this.finishReason, usageMetadata: this.usageMetadata });
   }
 }
 
@@ -438,28 +447,31 @@ async function* readSseEvents(body) {
         break;
       }
       buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        const event = parseSseLine(line);
+      const records = buffer.split(/\r?\n\r?\n/);
+      buffer = records.pop() || "";
+      for (const record of records) {
+        const event = parseSseRecord(record);
         if (event) yield event;
       }
     }
-    const event = parseSseLine(buffer + decoder.decode());
+    const event = parseSseRecord(buffer + decoder.decode());
     if (event) yield event;
   } finally {
     // Stopped early (completed/error/client cancel): close the upstream body instead of leaving it open
-    if (!finished) await reader.cancel().catch(() => {});
+    if (!finished) reader.cancel().catch(() => {});
     try { reader.releaseLock(); } catch { /* already released */ }
   }
 }
 
-function parseSseLine(line) {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith("data:")) return null;
-  const payload = trimmed.slice(5).trim();
-  if (!payload || payload === "[DONE]") return null;
-  try { return JSON.parse(payload); } catch { return null; }
+function parseSseRecord(record) {
+  const payload = [...record.matchAll(/^data:[ \t]?(.*)$/gm)].map(match => match[1]).join("\n").trim();
+  if (!payload) return null;
+  try {
+    const event = JSON.parse(payload);
+    if (event && typeof event.event_type === "string") return event;
+    if (event?.error) return { event_type: "error", error: event.error };
+  } catch { /* malformed provider data */ }
+  return { event_type: "error", error: { code: HTTP_STATUS.BAD_GATEWAY, message: "Invalid Google AI plan stream event" } };
 }
 
 function errorStatus(error) {
@@ -478,6 +490,7 @@ async function toGeminiJsonResponse(response, model) {
   for await (const event of readSseEvents(response.body)) {
     folder.push(event);
     if (folder.error) return errorResponse(folder.error);
+    if (folder.completed) break;
   }
   if (!folder.completed) return errorResponse({ code: 502, message: "Google AI plan stream ended before the interaction completed" });
   return new Response(JSON.stringify(folder.toJson()), { status: 200, headers: { "Content-Type": "application/json" } });
@@ -502,7 +515,7 @@ async function toGeminiSseResponse(response, model) {
     // Slow first output (long thinking): stream anyway; the pending read is consumed below
     if (result === timedOut) break;
     pendingNext = null;
-    if (result.done) break;
+    if (result.done) return errorResponse({ code: 502, message: "Google AI plan stream ended before the interaction completed" });
     head.push(...folder.push(result.value));
     if (folder.error) {
       await events.return?.();
@@ -530,11 +543,14 @@ async function toGeminiSseResponse(response, model) {
           controller.error(new Error("Google AI plan stream ended before the interaction completed"));
           return;
         }
-        for (const chunk of folder.push(value)) controller.enqueue(encode(chunk));
+        const chunks = folder.push(value);
         if (folder.error) {
-          controller.error(new Error(`Google AI plan stream error: ${folder.error.message || "unknown"}`));
+          controller.enqueue(encode({ error: { ...folder.error, code: errorStatus(folder.error) } }));
+          controller.close();
           await events.return?.();
+          return;
         }
+        for (const chunk of chunks) controller.enqueue(encode(chunk));
       } catch (err) {
         controller.error(err);
         await events.return?.();
@@ -614,19 +630,25 @@ export class GoogleAiPlanExecutor extends BaseExecutor {
       }
       : opts.providerOverrides;
     const result = await super.execute({ ...opts, providerOverrides: safeOverrides });
-    if (!result?.response?.ok || !result.response.body) return result;
+    if (!result?.response?.ok) return result;
+    if (!result.response.body) {
+      result.response = errorResponse({ code: 502, message: "Google AI plan stream ended before the interaction completed" });
+      return result;
+    }
     result.response = opts.stream === false
       ? await toGeminiJsonResponse(result.response, opts.model)
       : await toGeminiSseResponse(result.response, opts.model);
     return result;
   }
 
-  // Only the provisioning 403 is retried (with backoff); every other 403 vetoes the retry
+  // Only the provisioning 403 is retried; leave longer cooldowns to the caller.
   async computeRetryDelay(response, attempt) {
-    if (response.status !== 403) return null;
+    const retryAfter = retryDelayMs(null, response.headers);
+    if (response.status !== HTTP_STATUS.FORBIDDEN) return retryAfter > 0 ? false : null;
     const text = await response.clone().text().catch(() => "");
     if (!PERMISSION_PROPAGATION.test(text)) return false;
-    return PERMISSION_PROPAGATION_DELAYS_MS[attempt - 1] ?? false;
+    const backoff = PERMISSION_PROPAGATION_DELAYS_MS[attempt - 1];
+    return backoff !== undefined && !(retryAfter > backoff) ? backoff : false;
   }
 
   async refreshCredentials(credentials, log) {

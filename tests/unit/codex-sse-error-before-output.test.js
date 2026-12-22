@@ -141,8 +141,9 @@ describe("Codex SSE error events before user output", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(result.ok).toBe(true);
-    expect(log.info.mock.calls.some(c => String(c[1]).includes("codex/gpt-5.6-sol succeeded"))).toBe(true);
-    expect(log.info.mock.calls.some(c => String(c[1]).includes("codex/gpt-5.5 succeeded"))).toBe(false);
+    const messages = log.info.mock.calls.map(([, message]) => String(message));
+    expect(messages.filter(message => message.includes(" selected"))).toEqual(["Model codex/gpt-5.6-sol selected"]);
+    expect(messages.some(message => /codex\/gpt-5\.(5|6-sol) succeeded/.test(message))).toBe(false);
     await expect(result.text()).resolves.toBe(okSse);
   });
 });

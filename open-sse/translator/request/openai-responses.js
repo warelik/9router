@@ -20,76 +20,7 @@ import { RESPONSES_NAMESPACES, RESPONSES_TOOL } from "../schema/blocks.js";
 
 const MAX_TOOL_NAME_LEN = 128;
 const DEFAULT_NAMESPACE = "functions";
-const READABLE_NAME_LENGTH = 28;
-const DIGEST_LENGTH = 24;
 const validName = name => typeof name === "string" && name.trim().length > 0;
-
-function prepareTools(tools, choice) {
-  const namespaces = new Map();
-  const names = new Map();
-  const aliases = new Map();
-  const reserved = new Set(tools.filter(t => t?.type !== RESPONSES_TOOL.NAMESPACE)
-    .map(t => t?.function?.name || t?.name).filter(validName));
-
-  // History can reuse a stable alias without declaring the old tool on the current turn.
-  function flattenName(namespace, name) {
-    if (!validName(namespace)) return aliases.get(name) || name;
-    const key = JSON.stringify([namespace, name]);
-    if (names.has(key)) return names.get(key);
-    const label = name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, READABLE_NAME_LENGTH);
-    let attempt = 0;
-    let alias;
-    do {
-      const hash = createHash("sha256").update(`${key}:${attempt++}`).digest("hex").slice(0, DIGEST_LENGTH);
-      alias = `ns_${label}_${hash}`;
-    } while (reserved.has(alias));
-    reserved.add(alias);
-    names.set(key, alias);
-    return alias;
-  }
-
-  function remember(spelling, alias) {
-    aliases.set(spelling, aliases.has(spelling) ? null : alias);
-  }
-
-  const flattenedTools = [];
-  for (const group of tools) {
-    if (group?.type !== RESPONSES_TOOL.NAMESPACE) {
-      flattenedTools.push(group);
-      continue;
-    }
-    if (!validName(group.name) || !Array.isArray(group.tools)) continue;
-    for (const tool of group.tools) {
-      if (![RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(tool?.type) || !validName(tool.name)) continue;
-      const name = flattenName(group.name, tool.name);
-      const previous = namespaces.get(name);
-      if (previous && previous.type !== tool.type) return null;
-      if (previous) continue;
-      namespaces.set(name, { namespace: group.name, name: tool.name, type: tool.type });
-      remember(`${group.name}.${tool.name}`, name);
-      remember(tool.name, group.name === DEFAULT_NAMESPACE ? name : null);
-      flattenedTools.push({
-        type: tool.type, name, parameters: tool.parameters, strict: tool.strict, format: tool.format,
-        description: [`Namespace: ${group.name}.`, group.description, tool.description].filter(Boolean).join("\n\n"),
-      });
-    }
-  }
-  // Only accept unambiguous spellings echoed by the provider.
-  for (const [spelling, alias] of aliases) {
-    if (!alias || reserved.has(spelling)) aliases.delete(spelling);
-    else namespaces.set(spelling, namespaces.get(alias));
-  }
-
-  let toolChoice;
-  if ([RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(choice?.type)) {
-    const requested = choice.name || choice.function?.name;
-    if (!validName(requested)) return null;
-    const name = flattenName(choice.namespace, requested);
-    if ((choice.namespace || namespaces.has(name)) && namespaces.get(name)?.type !== choice.type) return null;
-    toolChoice = { type: OPENAI_BLOCK.FUNCTION, function: { name } };
-  }
-  return { flattenedTools, namespaces, flattenName, toolChoice };
-}
 
 /**
  * Convert OpenAI Responses API request to OpenAI Chat Completions format
@@ -145,8 +76,10 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
   };
 
 
+  const additionalTools = [];
   for (const item of inputItems) {
     if (item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS && Array.isArray(item.tools)) {
+      additionalTools.push(...item.tools);
       for (const tool of item.tools) reserveToolName(tool);
     }
     else if ((item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL)
@@ -177,6 +110,7 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
 
   for (const rawItem of inputItems) {
     const item = normalizeResponsesAgentMessage(rawItem, { dropOpaqueContent: true });
+    if (!item || typeof item !== "object") continue;
     // Determine item type - Droid CLI sends role-based items without 'type' field
     // Fallback: if no type but has role property, treat as message
     const itemType = item.type || (item.role ? RESPONSES_ITEM.MESSAGE : null);
@@ -231,10 +165,6 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
       const namespace = typeof item.namespace === "string" && item.namespace.trim() ? item.namespace.trim() : null;
       const type = itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL ? RESPONSES_TOOL.CUSTOM : RESPONSES_TOOL.FUNCTION;
       const callName = namespace ? aliasFor(namespace, item.name, type) : item.name;
-      if (namespace) {
-        namespaceToolMap.set(callName, { name: item.name, namespace, type });
-      }
-      if (type === RESPONSES_TOOL.CUSTOM) customToolNames.add(callName);
       const toolInput = itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL
         ? { input: typeof item.input === "string" ? item.input : JSON.stringify(item.input ?? "") }
         : item.arguments;
@@ -298,11 +228,28 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
   // Filter them out to avoid sending nameless functionDeclarations to downstream providers
   // such as Gemini, which strictly validates function names.
   const responseTools = [];
+  const declared = new Map();
+  const groupedTypes = new Map();
+  const replyNames = new Map();
+  const recordReply = (spelling, descriptor) => {
+    if (!reservedNames.has(spelling)) {
+      replyNames.set(spelling, replyNames.has(spelling) ? null : descriptor);
+    }
+  };
   for (const tool of [...(Array.isArray(body.tools) ? body.tools : []), ...additionalTools]) {
     if (tool && typeof tool === "object" && !Array.isArray(tool) && tool.type === RESPONSES_TOOL.NAMESPACE) {
       if (typeof tool.name === "string" && tool.name.trim() && Array.isArray(tool.tools)) {
         for (const child of tool.tools) {
-          if (child?.type === RESPONSES_TOOL.FUNCTION || child?.type === RESPONSES_TOOL.CUSTOM) responseTools.push({ child, ns: tool });
+          if (!validName(child?.name) || ![RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(child.type)) continue;
+          const namespace = tool.name.trim();
+          const key = JSON.stringify([namespace, child.name]);
+          const other = groupedTypes.get(key);
+          if (other && other.group !== tool && !other.types.has(child.type)) return null;
+          const types = other?.types ?? new Set();
+          groupedTypes.set(key, { group: other?.group ?? tool, types });
+          if (types.has(child.type)) continue;
+          types.add(child.type);
+          responseTools.push({ child, ns: tool });
         }
       }
       continue;
@@ -322,7 +269,12 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
           return null;
         }
         // Already in Chat Completions format: { type: "function", function: { name, ... } }
-        if (tool.function && !ns) return tool;
+        if (tool.function && !ns) {
+          if (!validName(tool.function.name) || declared.has(tool.function.name)) return null;
+          declared.set(tool.function.name, RESPONSES_TOOL.FUNCTION);
+          return tool;
+        }
+        if (tool.type && ![RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(tool.type)) return null;
         // Responses API function/custom tool: { type, name, description, parameters|format }.
         // Chat Completions has no freeform custom-tool declaration, so expose custom
         // tools as functions with one raw `input` string while retaining their names
@@ -331,7 +283,16 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
         if (!name || typeof name !== "string" || name.trim() === "") return null;
         const type = tool.type === RESPONSES_TOOL.CUSTOM ? RESPONSES_TOOL.CUSTOM : RESPONSES_TOOL.FUNCTION;
         const wireName = ns ? aliasFor(ns.name.trim(), name, type) : name;
-        if (ns) namespaceToolMap.set(wireName, { name, namespace: ns.name.trim(), type });
+        if (declared.has(wireName)) return null;
+        declared.set(wireName, type);
+        if (ns) {
+          const namespace = ns.name.trim();
+          const descriptor = { name, namespace, type, ...(tool.format !== undefined && { format: tool.format }) };
+          namespaceToolMap.set(wireName, descriptor);
+          recordReply(`${namespace}.${name}`, descriptor);
+          if (namespace === DEFAULT_NAMESPACE) recordReply(name, descriptor);
+          else if (!reservedNames.has(name)) replyNames.set(name, null);
+        }
         const label = ns ? `[${ns.name.trim()}.${name}]` : "";
         const nsDescription = ns ? String(ns.description || "") : "";
         if (type === RESPONSES_TOOL.CUSTOM) {
@@ -371,38 +332,21 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
       .filter(Boolean);
   }
 
-  if (result.tool_choice && typeof result.tool_choice === "object" && !Array.isArray(result.tool_choice)
-    && (result.tool_choice.type === RESPONSES_TOOL.FUNCTION || result.tool_choice.type === RESPONSES_TOOL.CUSTOM)
-    && typeof result.tool_choice.name === "string") {
-    const choice = result.tool_choice;
-    const choiceNs = typeof choice.namespace === "string" && choice.namespace.trim() ? choice.namespace.trim() : null;
-    const choiceType = choice.type === RESPONSES_TOOL.CUSTOM ? RESPONSES_TOOL.CUSTOM : RESPONSES_TOOL.FUNCTION;
-    const choiceName = choiceNs ? aliasFor(choiceNs, choice.name, choiceType) : choice.name;
-    if (choiceNs) {
-      const existing = namespaceToolMap.get(choiceName);
-      if (choiceType === RESPONSES_TOOL.CUSTOM) {
-        const declaration = responseTools.find(({ child, ns }) =>
-          child?.type === RESPONSES_TOOL.CUSTOM && ns?.name?.trim() === choiceNs && child.name === choice.name);
-        const descriptor = existing?.type === RESPONSES_TOOL.CUSTOM
-          ? existing
-          : { name: choice.name, namespace: choiceNs, type: RESPONSES_TOOL.CUSTOM };
-        const format = declaration?.child.format ?? choice.format;
-        if (format !== undefined) {
-          namespaceToolMap.set(choiceName, { ...descriptor, format });
-        } else if (!existing) {
-          namespaceToolMap.set(choiceName, descriptor);
-        }
-      } else if (!existing) {
-        namespaceToolMap.set(choiceName, { name: choice.name, namespace: choiceNs, type: RESPONSES_TOOL.FUNCTION });
-      }
-    }
-    if (choiceType === RESPONSES_TOOL.CUSTOM) customToolNames.add(choiceName);
+  const choice = result.tool_choice;
+  if ([RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(choice?.type)) {
+    const name = choice.name || choice.function?.name;
+    if (!validName(name)) return null;
+    const namespace = validName(choice.namespace) ? choice.namespace.trim() : null;
+    const choiceName = namespace ? aliasCache.get(JSON.stringify([namespace, name, choice.type])) : name;
+    if (declared.get(choiceName) !== choice.type) return null;
     result.tool_choice = { type: OPENAI_BLOCK.FUNCTION, function: { name: choiceName } };
   }
   if (customToolNames.size > 0) result._customToolNames = [...customToolNames];
   if (namespaceToolMap.size > 0) {
     result._toolNameMap = new Map(namespaceToolMap);
-    result._toolNameMap.set(RESPONSES_NAMESPACES, namespaceToolMap);
+    const namespaces = new Map(namespaceToolMap);
+    for (const [name, descriptor] of replyNames) if (descriptor) namespaces.set(name, descriptor);
+    result._toolNameMap.set(RESPONSES_NAMESPACES, namespaces);
   }
 
   // Cleanup Responses API specific fields

@@ -66,4 +66,26 @@ describe("ollama ndjson upstream through the streaming guard", async () => {
     );
     expect(res.success).toBe(false);
   });
+
+  it("bounds an unexpected HTML body to one prefix even if the upstream stays open", async () => {
+    LOG.errorLine.mockClear();
+    const cancel = vi.fn(() => new Promise(() => {}));
+    const upstream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`<html><title>  Upstream\r\nunavailable  </title>${"x".repeat(9_000)}private page body`));
+      },
+      cancel,
+    });
+    const result = await run(new Response(upstream, { headers: {
+      "Content-Type": "text/html", "Content-Encoding": "gzip", "Content-Length": "10000", "Retry-After": "3",
+    } }), { provider: "openai" });
+    expect(result).toMatchObject({ success: false, status: 502, error: "Upstream unavailable" });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(upstream.locked).toBe(false);
+    expect(result.response.headers.get("Content-Length")).toBeNull();
+    expect(result.response.headers.get("Content-Encoding")).toBeNull();
+    expect(result.response.headers.get("Retry-After")).toBe("3");
+    await expect(result.response.json()).resolves.toEqual({ error: { message: "[502]: Upstream unavailable" } });
+    expect(LOG.errorLine.mock.calls.flat().join(" ")).not.toMatch(/Upstream unavailable|private page body/);
+  });
 });

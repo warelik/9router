@@ -401,7 +401,7 @@ export function normalizeClaudePassthrough(body, model = "", provider = null, bi
     body.messages = ensureTrailingUserTurn(body.messages, originalLastRole);
   }
 
-  return body;
+  return binding ? body : addDefaultThinking(body, provider || "claude");
 }
 
 // Newer Claude models reject a body that ends on an assistant turn ("does not
@@ -788,5 +788,5 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
     body = applyCloaking(body, apiKey, sid);
   }
 
-  return body;
+  return binding ? body : addDefaultThinking(body, provider);
 }

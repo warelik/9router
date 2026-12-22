@@ -2,7 +2,7 @@
 // deadline/abort signal to the real combo and the combo's per-member hold must reach
 // single-model account selection. Otherwise an exhausted first member falls through
 // to the next model immediately, exactly as if ACCOUNT_WAIT_DEADLINE_MS were unset.
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 process.env.COMBO_MODEL_WAIT_MS = "1000";
 
@@ -55,10 +55,10 @@ const role = 'data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant"}
 const content = (text) => `data: {"id":"x","choices":[{"index":0,"delta":{"content":"${text}"},"finish_reason":null}]}\n\n`;
 const done = "data: [DONE]\n\n";
 
-function post(body) {
+function post(body, headers = {}) {
   return new Request("http://localhost/v1/chat/completions", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
   });
 }
@@ -71,6 +71,7 @@ beforeEach(() => {
     response: sse([role, content(`from-${modelInfo.model}`), done]),
   }));
 });
+afterEach(() => vi.useRealTimers());
 
 describe("production combo account waiting", () => {
   it("waits for the first member's account instead of falling through to the next member", async () => {
@@ -253,5 +254,82 @@ describe("production combo account waiting", () => {
     expect(result.status).toBe(503);
     expect(Date.now() - started).toBeLessThan(500);
     expect(mocks.handleChatCore).not.toHaveBeenCalled();
+  });
+
+  it("caps account waiting with a short hint and never forwards the header", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    mocks.getProviderCredentials.mockImplementation(async (_provider, _exclude, model) => model === "model-a"
+      ? { allRateLimited: true, retryAfter: new Date(now + 750).toISOString(), lastErrorCode: 429, lastError: "busy" }
+      : { connectionId: "conn-b", connectionName: "account-b" });
+    const response = await handleChat(post(
+      { model: "Main", stream: true, messages: [{ role: "user", content: "hi" }] },
+      { "X-9Router-Account-Wait-Ms": "50" },
+    ));
+    expect(Date.now()).toBe(now);
+    await expect(response.text()).resolves.toContain("from-model-b");
+    expect(mocks.handleChatCore.mock.calls[0][0].clientRawRequest.headers).not.toHaveProperty("x-9router-account-wait-ms");
+  });
+
+  it.each([0, 25])("does not extend an explicit wait of %d ms and preserves the native retry header", async holdMs => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    mocks.getProviderCredentials.mockResolvedValue({
+      allRateLimited: true, retryAfter: new Date(now + 60_000).toISOString(), lastErrorCode: 429, lastError: "busy",
+    });
+    const response = await handleChat(post(
+      { model: "Main", contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+      { "x-9router-account-wait-ms": "99999999" },
+    ), null, { holdUntil: holdMs ? now + holdMs : null, sourceFormatOverride: "gemini" });
+    expect(Date.now()).toBe(now);
+    expect(response.status).toBe(holdMs ? 502 : 503);
+    expect(response.headers.get("Retry-After")).toBe("60");
+    await expect(response.json()).resolves.toMatchObject({ error: { code: response.status, status: "UNAVAILABLE" } });
+    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not reschedule a permanent lock while another member recovers", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    let attemptedBusy = false;
+    mocks.getProviderCredentials.mockImplementation(async (_provider, _exclude, model) => {
+      if (model === "model-a") {
+        return { allRateLimited: true, retryAfter: new Date(now + 500).toISOString(), lastErrorCode: 401, lastError: "invalid api key" };
+      }
+      return { connectionId: "conn-b", connectionName: "account-b" };
+    });
+    mocks.handleChatCore.mockImplementation(async () => {
+      if (attemptedBusy) return { success: true, response: sse([content("recovered"), done]) };
+      attemptedBusy = true;
+      return { success: false, status: 503, error: "busy", nativeResponse: true,
+        response: Response.json({ error: { message: "busy", code: 503, status: "UNAVAILABLE" } }, {
+          status: 503, headers: { "Retry-After": "1" },
+        }),
+      };
+    });
+    const pending = handleChat(post({ model: "Main", stream: true, contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+      null, { holdUntil: now + 1600, sourceFormatOverride: "gemini" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const response = await pending;
+    expect(response.status).toBe(200);
+    await expect(response.text()).resolves.toContain("recovered");
+    expect(mocks.getProviderCredentials.mock.calls.map(([, , model]) => model)).toEqual(["model-a", "model-b", "model-b"]);
+  });
+
+  it("does not poll a sole busy account before a known unlock more than 2 seconds away", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    const unlock = now + 5_000;
+    mocks.getProviderCredentials.mockImplementation(async () => Date.now() < unlock
+      ? { allRateLimited: true, retryAfter: new Date(unlock).toISOString(), lastErrorCode: 429, lastError: "busy" }
+      : { connectionId: "conn-a", connectionName: "account-a" });
+    const pending = handleChat(post({ model: "openai/model-a", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      null, { holdUntil: now + 6_000 });
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    const response = await pending;
+    await expect(response.text()).resolves.toContain("from-model-a");
+    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(2);
   });
 });

@@ -5,6 +5,8 @@ import { supportsLiveCatalog } from "@/shared/utils/selectableModels";
 import { withModelCapabilities, discoverConnectionModels } from "@/lib/modelCatalog/discovery";
 import { getProviderCatalog } from "@/lib/modelCatalog/sync";
 
+const CONNECTION_SCOPED_CATALOGS = new Set(["aistudio", "gemini-web2api", "antigravity2api"]);
+
 /**
  * GET /api/providers/[id]/models - Get models list from provider
  */
@@ -95,7 +97,7 @@ async function listModels({ params }, forceRefresh) {
       });
     }
 
-    const result = supportsLiveCatalog(connection)
+    const result = supportsLiveCatalog(connection) && (forceRefresh || !CONNECTION_SCOPED_CATALOGS.has(connection.provider))
       ? await getProviderCatalog(connection.provider, forceRefresh)
       : await discoverConnectionModels(connection);
     if (result.error) return NextResponse.json({ error: result.error }, { status: result.status || 502 });
