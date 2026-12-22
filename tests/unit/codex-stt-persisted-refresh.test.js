@@ -1,8 +1,26 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
 const mocks = vi.hoisted(() => ({ update: vi.fn(), latest: vi.fn(), fetch: vi.fn(), refresh: vi.fn(), httpsRequest: vi.fn() }));
 vi.mock("node:https", () => ({ default: { request: mocks.httpsRequest } }));
+// The OAuth fixture already contains mono 24 kHz PCM16. Only emulate the external decoder.
+vi.mock("node:child_process", async (original) => ({
+  ...await original(),
+  spawn: vi.fn((command, args) => {
+    expect(command).toBe("ffmpeg");
+    const input = readFileSync(args[args.indexOf("-i") + 1]);
+    expect(input.subarray(0, 4).toString()).toBe("RIFF");
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    queueMicrotask(() => {
+      child.stdout.emit("data", input.subarray(44));
+      child.emit("close", 0);
+    });
+    return child;
+  }),
+}));
 const credentials = {
   connectionId: "offline-connection", authType: "oauth", accessToken: "offline-old-token", refreshToken: "offline-refresh",
   expiresAt: "2000-01-01T00:00:00.000Z", providerSpecificData: { workspaceId: "workspace", customMetadata: "preserve-me" },
@@ -42,6 +60,8 @@ beforeEach(() => {
 it("uses the real persisted refresh service before sending expired-account OAuth audio", async () => {
   const response = await POST(request());
   expect(response.status).toBe(200);
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(mocks.httpsRequest.mock.results[0].value.body.includes(Buffer.from("RIFF"))).toBe(true);
   expect(mocks.update).toHaveBeenCalledWith("offline-connection", expect.objectContaining({ accessToken: "offline-refreshed-token", refreshToken: "offline-rotated-refresh", providerSpecificData: { workspaceId: "workspace", customMetadata: "preserve-me", chatgptAccountId: "account" } }));
   expect(mocks.httpsRequest.mock.calls[0][1].headers.Authorization).toBe("Bearer offline-refreshed-token");
   expect(mocks.httpsRequest.mock.calls[0][1].headers["ChatGPT-Account-Id"]).toBe("workspace");
@@ -53,5 +73,17 @@ it("rejects invalid refreshed tokens before contacting transcription upstream", 
   expect(response.status).toBe(401);
   expect(await response.text()).not.toContain("credential");
   expect(mocks.refresh).toHaveBeenCalledTimes(1);
+  expect(mocks.httpsRequest).not.toHaveBeenCalled();
+});
+it("reports missing ffmpeg without sending upstream audio", async () => {
+  spawn.mockImplementationOnce(() => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    queueMicrotask(() => child.emit("error", Object.assign(new Error(), { code: "ENOENT" })));
+    return child;
+  });
+  const response = await POST(request());
+  expect(response.status).toBe(503);
+  expect(await response.text()).toContain("ffmpeg");
   expect(mocks.httpsRequest).not.toHaveBeenCalled();
 });
