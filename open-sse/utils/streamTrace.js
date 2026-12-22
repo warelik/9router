@@ -10,7 +10,7 @@ const CAUSES = new Set([
   "client_signal", "downstream_cancel", "read_timeout", "upstream_disconnect",
   "network", "timeout", "upstream_http", "unknown",
 ]);
-const ROUTES = new Set(["relay", "proxy", "default"]);
+const ROUTES = new Set(["relay", "proxy", "default", "warp"]);
 const id = () => randomUUID().replaceAll("-", "");
 const hash = value => typeof value === "string" && value ? createHash("sha256").update(value).digest("hex").slice(0, 16) : undefined;
 const number = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -28,6 +28,7 @@ export function sanitizeStreamTrace(record) {
     accountFingerprint: fingerprint(record.accountFingerprint),
     providerRequestFingerprint: fingerprint(record.providerRequestFingerprint),
     transport: ROUTES.has(record.transport) ? record.transport : "default",
+    primaryCause: record.primaryCause === "connect_failed" ? record.primaryCause : undefined,
     headersMs: number(record.headersMs),
     firstEventMs: number(record.firstEventMs),
     lastEventMs: number(record.lastEventMs),
@@ -66,6 +67,11 @@ export function createStreamTrace({ traceId, requestStartTime = Date.now(), conn
     Promise.resolve().then(() => save(sanitizeStreamTrace(record))).catch(() => {});
   };
   return {
+    route(route) {
+      if (finished || !ROUTES.has(route)) return;
+      record.transport = route;
+      if (route === "warp") record.primaryCause = "connect_failed";
+    },
     headers(response) {
       record.headersMs ??= elapsed();
       record.upstreamStatus = response.status;

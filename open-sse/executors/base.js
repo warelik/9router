@@ -145,7 +145,9 @@ export class BaseExecutor {
       const connectCtrl = new AbortController();
       const timeoutMs = this.config?.timeoutMs || FETCH_CONNECT_TIMEOUT_MS;
       const connectTimer = setTimeout(() => {
-        connectCtrl.abort(new Error(`Upstream did not send response headers within ${timeoutMs} ms`));
+        const error = new Error(`Upstream did not send response headers within ${timeoutMs} ms`);
+        if (this.provider === "muse") error.name = "TimeoutError";
+        connectCtrl.abort(error);
       }, timeoutMs);
       const mergedSignal = signal ? AbortSignal.any([signal, connectCtrl.signal]) : connectCtrl.signal;
 
