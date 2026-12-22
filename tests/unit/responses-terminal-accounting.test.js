@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildOnStreamComplete, handleStreamingResponse } from "../../open-sse/handlers/chatCore/streamingHandler.js";
 import { handleForcedSSEToJson } from "../../open-sse/handlers/chatCore/sseToJsonHandler.js";
 import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
+import { saveUsageStats } from "../../open-sse/handlers/chatCore/requestDetail.js";
+import { calculateCostFromTokens } from "../../open-sse/providers/pricing.js";
 import { handleComboChat, requestScopedResponse } from "../../open-sse/services/combo.js";
 import { createStreamController } from "../../open-sse/utils/streamHandler.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
@@ -25,7 +27,7 @@ async function run(userAgent, frames, { cancel = false } = {}) {
   const onRequestSuccess = vi.fn();
   const onRequestFailure = vi.fn();
   const log = { line: vi.fn(), errorLine: vi.fn() };
-  const options = { provider: "codex", model: "test", log, requestStartTime: Date.now(), body: { input: [] }, stream: true };
+  const options = { targetFormat: FORMATS.OPENAI_RESPONSES, provider: "codex", model: "test", log, requestStartTime: Date.now(), body: { input: [] }, stream: true };
   const completion = buildOnStreamComplete({ ...options, onRequestFailure });
   const notice = vi.fn(completion.onStreamComplete);
   const providerResponse = new Response(new ReadableStream({
@@ -64,6 +66,13 @@ async function run(userAgent, frames, { cancel = false } = {}) {
 
 beforeEach(() => vi.clearAllMocks());
 
+it.each([[FORMATS.GEMINI, 31, 95], [FORMATS.OPENAI, 28, 80]])("bills %s using the provider's output convention", (targetFormat, total, cost) => {
+  saveUsageStats({ targetFormat, provider: "test", model: "test", silent: true, tokens: { prompt_tokens: 20, cached_tokens: 12, completion_tokens: 8, reasoning_tokens: 3 } });
+  const { tokens } = saveRequestUsage.mock.calls[0][0];
+  expect(tokens.total_tokens).toBe(total);
+  expect(calculateCostFromTokens(tokens, { input: 2, cached: 1, output: 5, reasoning: 9 })).toBeCloseTo(cost / 1e6, 12);
+});
+
 describe.each([
   ["same-format translation", "test-client"],
   ["passthrough", "codex-cli"],
@@ -76,6 +85,15 @@ describe.each([
     expect(wire.match(/event: response.completed/g)).toHaveLength(1);
     expect(wire.match(/Checking this\./g)).toHaveLength(1);
     expect(wire.match(/Second chunk\./g)).toHaveLength(1);
+  });
+
+  it("charges only the non-reasoning portion at the output rate", async () => {
+    const usage = { input_tokens: 20, output_tokens: 8, total_tokens: 28, input_tokens_details: { cached_tokens: 12 }, output_tokens_details: { reasoning_tokens: 3 } };
+    await run(userAgent, [text, event("response.completed", { type: "response.completed", response: { id: "r", status: "completed", usage } })]);
+    expect(saveRequestUsage).toHaveBeenCalledOnce();
+    const { tokens } = saveRequestUsage.mock.calls[0][0];
+    expect(tokens).toMatchObject({ prompt_tokens: 20, cached_tokens: 12, completion_tokens: 8, reasoning_tokens: 3, total_tokens: 28 });
+    expect(calculateCostFromTokens(tokens, { input: 2, cached: 1, output: 5, reasoning: 9 })).toBeCloseTo(80 / 1e6, 12);
   });
 
   it.each([
@@ -250,7 +268,7 @@ describe("non-streaming Responses terminal accounting", () => {
       id: "r", object: "response", created_at: 1, status: "incomplete",
       incomplete_details: { reason: "max_output_tokens" },
       output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "partial" }] }],
-      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25, output_tokens_details: { reasoning_tokens: 2 } },
     };
     const options = nonStreamingContext(makeResponse(incomplete));
     const result = await handle(options);
@@ -263,6 +281,8 @@ describe("non-streaming Responses terminal accounting", () => {
     expect(saveRequestUsage).toHaveBeenCalledWith(expect.objectContaining({
       tokens: expect.objectContaining({ prompt_tokens: 20, completion_tokens: 5 }),
     }));
+    const { tokens } = saveRequestUsage.mock.calls[0][0];
+    expect(calculateCostFromTokens(tokens, { input: 2, output: 5, reasoning: 9 })).toBeCloseTo(73 / 1e6, 12);
     await expect(result.response.json()).resolves.toEqual(incomplete);
   });
 });

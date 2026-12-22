@@ -731,7 +731,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     }
 
     // Streaming response
-    const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
+    const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, targetFormat: providerResponseFormat });
     return await handleStreamingResponse({
       ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent,
       reqLogger, toolNameMap, customToolNames, streamController, streamDetailId, credentials,
