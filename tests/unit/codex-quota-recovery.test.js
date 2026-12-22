@@ -76,22 +76,68 @@ beforeEach(() => {
   mocks.resolveConnectionProxyConfig.mockResolvedValue({});
   mocks.getSettings.mockResolvedValue({ providerStrategies: {} });
   mocks.refreshAndUpdateCredentials.mockImplementation(async (connection) => ({ connection, refreshed: false }));
+  mocks.updateProviderConnection.mockResolvedValue({ id: "codex-1" });
 });
 
 describe("Codex usage lock recovery", () => {
   it("clears a stale lock when upstream reports the limit is gone", async () => {
     const locked = lockedConnection();
     mocks.getProviderConnections.mockResolvedValue([locked]);
+    mocks.resolveConnectionProxyConfig.mockResolvedValue({ strictProxy: true });
     mocks.getCodexUsage.mockResolvedValue({ limitReached: false, quotas: { session: { used: 10 } } });
 
     const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
 
     await expect(recoverCodexRateLimitLocks("codex", MODEL)).resolves.toBe(true);
-    expect(mocks.getCodexUsage).toHaveBeenCalledWith("token", expect.objectContaining({ strictProxy: false }));
+    expect(mocks.getCodexUsage).toHaveBeenCalledWith("token", expect.objectContaining({ strictProxy: true }));
     expect(mocks.updateProviderConnection).toHaveBeenCalledWith("codex-1", expect.objectContaining({
       testStatus: "active",
       [`modelLock_${MODEL}`]: null,
-    }));
+    }), null, locked);
+  });
+
+  it("skips both legacy route limits and mixed model route/billing locks", async () => {
+    const legacy = lockedConnection({ lastError: "route_rate_limit_exceeded" });
+    const mixed = lockedConnection({
+      id: "codex-mixed", modelLock_other: LOCK_UNTIL, "codexRouteUntil:modelLock_other": LOCK_UNTIL,
+    });
+    mocks.getProviderConnections.mockResolvedValue([legacy, mixed]);
+    const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
+    await expect(recoverCodexRateLimitLocks("codex", MODEL)).resolves.toBe(false);
+    expect(mocks.getCodexUsage).not.toHaveBeenCalled();
+    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  });
+
+  it("does not re-query for a synchronous usage probe when every Codex account has a non-quota lock", async () => {
+    mocks.getProviderConnections.mockResolvedValue([
+      lockedConnection({ lastError: "route_rate_limit_exceeded" }),
+      lockedConnection({
+        id: "codex-mixed-auth", modelLock_other: LOCK_UNTIL, "codexLockStatus:modelLock_other": 401,
+      }),
+    ]);
+    const { getProviderCredentials } = await import("@/sse/services/auth.js");
+    await expect(getProviderCredentials("codex", null, MODEL)).resolves.toMatchObject({ allRateLimited: true });
+    expect(mocks.getProviderConnections).toHaveBeenCalledTimes(1);
+    expect(mocks.getCodexUsage).not.toHaveBeenCalled();
+  });
+
+  it("does not report recovery when a rejection lands during the quota probe", async () => {
+    const before = lockedConnection();
+    const after = { ...before, errorCode: 429, lastErrorAt: new Date().toISOString(), modelLock_other: LOCK_UNTIL };
+    let releaseUsage;
+    const usageRead = new Promise(resolve => { releaseUsage = resolve; });
+    mocks.getProviderConnections.mockResolvedValue([before]);
+    mocks.getCodexUsage.mockReturnValue(usageRead);
+    const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
+    const pending = recoverCodexRateLimitLocks("codex", MODEL);
+    await vi.waitFor(() => expect(mocks.getCodexUsage).toHaveBeenCalledTimes(1));
+    mocks.getProviderConnections.mockResolvedValue([after]);
+    mocks.updateProviderConnection.mockResolvedValueOnce(null);
+    releaseUsage({ limitReached: false });
+    await expect(pending).resolves.toBe(false);
+    expect(mocks.updateProviderConnection).toHaveBeenCalledWith("codex-1", {
+      testStatus: "active", [`modelLock_${MODEL}`]: null,
+    }, null, before);
   });
 
   it("keeps the lock while upstream still reports the limit", async () => {
@@ -157,6 +203,6 @@ describe("Codex usage lock recovery", () => {
     expect(credentials).toMatchObject({ connectionId: "codex-1", availableAccountCount: 1 });
     expect(mocks.updateProviderConnection).toHaveBeenCalledWith("codex-1", expect.objectContaining({
       testStatus: "active",
-    }));
+    }), null, locked);
   });
 });

@@ -453,6 +453,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       requestedModel: requestedModel || model,
       ...(provider === "codex" && { reportReauth: true }),
     });
+    if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
     if (provider === "codex" && credentials?.codexReauthRequired && !credentials.connectionId) {
       return errorResponseForClient(HTTP_STATUS.UNAUTHORIZED, CODEX_REAUTH_MESSAGE, options);
     }
@@ -466,7 +467,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         && (!credentials.lastErrorCode || ACCOUNT_WAITABLE_STATUSES.has(Number(credentials.lastErrorCode)));
       const unlockInsideDeadline = !Number.isFinite(retryAfterMs) || retryAfterMs <= accountWaitDeadlineAt;
       const canWait = accountWaitDeadlineAt && now < accountWaitDeadlineAt && !request?.signal?.aborted
-        && unlockInsideDeadline && (lockedByWaitableError || hasRetryableExcludedAccount);
+        && unlockInsideDeadline && (lockedByWaitableError || (provider !== "codex" && hasRetryableExcludedAccount));
       if (canWait) {
         const targetMs = Number.isFinite(retryAfterMs) ? retryAfterMs : now + 1000;
         const waitMs = Math.min(Math.max(targetMs - now, 250), accountWaitDeadlineAt - now);
@@ -474,7 +475,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
           waitedForAccount = true;
           log.info("CHAT", `[${provider}/${model}] waiting ${Math.round(waitMs)}ms for a free account (${Math.round((accountWaitDeadlineAt - now) / 1000)}s left)`);
           await sleepAbortable(waitMs, request?.signal);
-          if (!request?.signal?.aborted && Date.now() < accountWaitDeadlineAt) {
+          if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
+          if (Date.now() < accountWaitDeadlineAt) {
             for (const id of retryableConnectionIds) excludeConnectionIds.delete(id);
             continue;
           }
@@ -482,10 +484,11 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       }
 
       if (lastNativeResponse) return lastNativeResponse;
-      const waitExpired = waitedForAccount && accountWaitDeadlineAt && Date.now() >= accountWaitDeadlineAt;
+      const waitExpired = (provider === "codex" || waitedForAccount) && accountWaitDeadlineAt && Date.now() >= accountWaitDeadlineAt;
       if (credentials?.allRateLimited) {
-        const errorMsg = lastError || credentials.lastError || "Unavailable";
-        const status = waitExpired ? HTTP_STATUS.BAD_GATEWAY : HTTP_STATUS.SERVICE_UNAVAILABLE;
+        const errorMsg = (provider === "codex" ? credentials.lastError || lastError : lastError || credentials.lastError) || "Unavailable";
+        const codex429 = provider === "codex" && Number(credentials.lastErrorCode) === HTTP_STATUS.RATE_LIMITED;
+        const status = waitExpired ? HTTP_STATUS.BAD_GATEWAY : codex429 ? HTTP_STATUS.RATE_LIMITED : HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
         const response = unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
         const projected = await responseErrorForClient(response, options);
@@ -527,6 +530,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     const { active, presets } = chatSettings.customPromptConfig || {};
     const promptPreset = chatSettings.customPromptEnabled && presets?.find(p => p.name === active);
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
+    if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },

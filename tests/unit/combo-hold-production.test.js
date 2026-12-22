@@ -55,11 +55,12 @@ const role = 'data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant"}
 const content = (text) => `data: {"id":"x","choices":[{"index":0,"delta":{"content":"${text}"},"finish_reason":null}]}\n\n`;
 const done = "data: [DONE]\n\n";
 
-function post(body, headers = {}) {
+function post(body, headers = {}, signal) {
   return new Request("http://localhost/v1/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
+    signal,
   });
 }
 
@@ -282,7 +283,7 @@ describe("production combo account waiting", () => {
       { "x-9router-account-wait-ms": "99999999" },
     ), null, { holdUntil: holdMs ? now + holdMs : null, sourceFormatOverride: "gemini" });
     expect(Date.now()).toBe(now);
-    expect(response.status).toBe(holdMs ? 502 : 503);
+    expect(response.status).toBe(503);
     expect(response.headers.get("Retry-After")).toBe("60");
     await expect(response.json()).resolves.toMatchObject({ error: { code: response.status, status: "UNAVAILABLE" } });
     expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(2);
@@ -331,5 +332,58 @@ describe("production combo account waiting", () => {
     const response = await pending;
     await expect(response.text()).resolves.toContain("from-model-a");
     expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves an out-of-window Codex 429 and Retry-After through a live budget", async () => {
+    const now = Date.now();
+    mocks.getProviderCredentials.mockResolvedValue({
+      allRateLimited: true, retryAfter: new Date(now + 3600_000).toISOString(), lastErrorCode: 429, lastError: "route_rate_limit_exceeded",
+    });
+    const response = await handleChat(post({ model: "codex/gpt-5.5", messages: [{ role: "user", content: "hi" }] }),
+      null, { holdUntil: now + 900 });
+    expect(response.status).toBe(429);
+    expect(Number(response.headers.get("Retry-After"))).toBeGreaterThan(3500);
+    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
+    expect(mocks.handleChatCore).not.toHaveBeenCalled();
+  });
+
+  it("does not convert a combo's out-of-window Codex 429 to 502 before its deadline", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    fx.combos.push({ id: "c2", name: "CodexOnly", models: ["codex/gpt-5.5"] });
+    try {
+      mocks.getProviderCredentials.mockResolvedValue({
+        allRateLimited: true, retryAfter: new Date(now + 60_000).toISOString(), lastErrorCode: 429, lastError: "route_rate_limit_exceeded",
+      });
+      const response = await handleChat(post({ model: "CodexOnly", messages: [{ role: "user", content: "hi" }] }),
+        null, { holdUntil: now + 900 });
+      expect(Date.now()).toBe(now);
+      expect(response.status).toBe(429);
+      expect(response.headers.get("Retry-After")).toBe("60");
+      expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
+      expect(mocks.handleChatCore).not.toHaveBeenCalled();
+    } finally {
+      fx.combos.pop();
+    }
+  });
+
+  it.each(["while sleeping", "during selection"])("does not dispatch on Codex cancellation %s", async phase => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const now = Date.now();
+    mocks.getProviderCredentials.mockImplementationOnce(async () => {
+      if (phase === "during selection") {
+        controller.abort("cancelled");
+        return { connectionId: "conn-a" };
+      }
+      return { allRateLimited: true, retryAfter: new Date(now + 5000).toISOString(), lastErrorCode: 429 };
+    });
+    const pending = handleChat(post({ model: "codex/gpt-5.5", messages: [{ role: "user", content: "hi" }] }, {}, controller.signal),
+      null, { holdUntil: now + 6000 });
+    await vi.advanceTimersByTimeAsync(100);
+    if (!controller.signal.aborted) controller.abort("cancelled");
+    await expect(pending).resolves.toMatchObject({ status: 499 });
+    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
+    expect(mocks.handleChatCore).not.toHaveBeenCalled();
   });
 });

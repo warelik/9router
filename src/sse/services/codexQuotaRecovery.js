@@ -14,7 +14,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { isModelLockActive, buildClearModelLocksUpdate } from "open-sse/services/accountFallback.js";
 import { getCodexUsage } from "open-sse/services/usage.js";
 import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
-import { isCodexAccessBlocked } from "./codexReauth.js";
+import { hasNonQuotaLock, isCodexAccessBlocked } from "./codexReauth.js";
 import * as log from "../utils/logger.js";
 
 // A genuinely limited account keeps failing requests, so cap the probes at one
@@ -28,7 +28,7 @@ function buildProxyOptions(config) {
     connectionProxyUrl: config.connectionProxyUrl || "",
     connectionNoProxy: config.connectionNoProxy || "",
     vercelRelayUrl: config.vercelRelayUrl || "",
-    strictProxy: false,
+    strictProxy: config.strictProxy === true,
   };
 }
 
@@ -44,17 +44,18 @@ async function probeConnection(conn) {
     } catch (refreshError) {
       log.debug("AUTH", `codex | refresh before usage probe failed: ${refreshError.message}`);
     }
-    if (!connection.accessToken || isCodexAccessBlocked(connection)) return false;
+    if (!connection.accessToken || isCodexAccessBlocked(connection) || hasNonQuotaLock(connection)) return false;
 
     const usage = await getCodexUsage(connection.accessToken, proxyOptions);
     // A non-OK usage response carries a message, not limitReached. Treat any
     // answer other than an explicit "not limited" as a reason to keep the lock.
     if (usage?.limitReached !== false) return false;
 
-    await updateProviderConnection(connection.id, {
+    const updated = await updateProviderConnection(connection.id, {
       testStatus: "active",
       ...buildClearModelLocksUpdate(connection),
-    });
+    }, null, conn);
+    if (!updated) return false;
     log.info("AUTH", `codex | upstream usage reset detected, cleared locks for ${connection.id?.slice(0, 8)}`);
     return true;
   } catch (error) {
@@ -80,7 +81,8 @@ export async function recoverCodexRateLimitLocks(providerId, model) {
     }
 
     const locked = connections.filter((conn) =>
-      !isCodexAccessBlocked(conn, now) && isModelLockActive(conn, model) && Number(conn.errorCode) === 429
+      !isCodexAccessBlocked(conn, now) && !hasNonQuotaLock(conn, now) &&
+      isModelLockActive(conn, model) && Number(conn.errorCode) === 429
     );
     if (locked.length === 0) return false;
 

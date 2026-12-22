@@ -104,7 +104,9 @@ describe("releaseRateLimitFromUsage", () => {
     mocks.getProviderConnectionById.mockResolvedValue(codex);
     // review window exhausted, normal limit free
     const usage = { limitReached: false, quotas: { review_weekly: { used: 100, total: 100 } } };
+    mocks.updateProviderConnection.mockResolvedValueOnce(codex);
     expect(await releaseRateLimitFromUsage("acc-1", usage, READ_STARTED)).toBe(true);
+    expect(mocks.updateProviderConnection).toHaveBeenCalledWith("acc-1", { "modelLock_gpt-5.5": null, ...CLEARED_STATUS }, null, codex);
     mocks.updateProviderConnection.mockClear();
     expect(await releaseRateLimitFromUsage("acc-1", { ...usage, limitReached: true }, READ_STARTED)).toBe(false);
   });

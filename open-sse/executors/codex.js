@@ -646,29 +646,32 @@ export class CodexExecutor extends BaseExecutor {
     return { matched: null, message: null, accountFallback: false, startupOverload: false, status: null, replacementBody };
   }
 
-  // Parse Codex usage_limit_reached to extract precise resetsAtMs; fallback to default otherwise
   parseError(response, bodyText) {
-    if (response.status === 429 && bodyText) {
-      try {
-        const json = JSON.parse(bodyText);
-        const err = json?.error;
-        if (err?.type === "usage_limit_reached") {
-          const now = Date.now();
-          let resetsAtMs = null;
-          if (typeof err.resets_at === "number" && err.resets_at > 0) {
-            const ms = err.resets_at * 1000;
-            if (ms > now) resetsAtMs = ms;
-          }
-          if (!resetsAtMs && typeof err.resets_in_seconds === "number" && err.resets_in_seconds > 0) {
-            resetsAtMs = now + err.resets_in_seconds * 1000;
-          }
-          if (resetsAtMs) {
-            return { status: 429, message: err.message || bodyText, resetsAtMs };
-          }
-        }
-      } catch { /* fall through to default */ }
-    }
-    return super.parseError(response, bodyText);
+    const fallback = super.parseError(response, bodyText);
+    if (response.status !== 429) return fallback;
+    const now = Date.now();
+    const valid = ms => Number.isFinite(ms) && ms > now && ms <= 8.64e15;
+    const header = response.headers?.get("retry-after")?.trim() || "";
+    const headerDate = Date.parse(header);
+    const headerReset = /^\d+$/.test(header)
+      ? now + Number(header) * 1000
+      : Number.isFinite(headerDate) && new Date(headerDate).toUTCString() === header ? headerDate : NaN;
+    let err;
+    try { err = JSON.parse(bodyText)?.error; } catch { /* Retry-After still applies. */ }
+    const routeLimited = err?.type === "route_rate_limit_exceeded" || err?.code === "route_rate_limit_exceeded";
+    const usageLimited = err?.type === "usage_limit_reached" || err?.code === "usage_limit_reached";
+    const absolute = typeof err?.resets_at === "number" ? err.resets_at * 1000 : NaN;
+    const relative = typeof err?.resets_in_seconds === "number" ? now + err.resets_in_seconds * 1000 : NaN;
+    const bodyReset = routeLimited || usageLimited ? (valid(absolute) ? absolute : relative) : NaN;
+    const resetsAtMs = Math.max(valid(headerReset) ? headerReset : 0, valid(bodyReset) ? bodyReset : 0);
+    const message = typeof err?.message === "string" && err.message ? err.message : fallback.message;
+    return {
+      ...fallback,
+      message: routeLimited && !/route_rate_limit_exceeded/i.test(message || "")
+        ? `route_rate_limit_exceeded: ${message || "Too many requests"}`
+        : message,
+      ...(resetsAtMs && { resetsAtMs }),
+    };
   }
 
   /**

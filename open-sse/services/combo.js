@@ -750,7 +750,7 @@ export async function handleComboChat({
   let status = allDisabled ? 503 : (lastStatus || (skippedEmptyStream ? 502 : 503));
   // The wait deadline was configured and has now expired: report the router's
   // own 502 rather than relaying an upstream 429/503 to the client.
-  if (holdDeadlineAt && (status === 429 || status === 503)) status = 502;
+  if (holdDeadlineAt && Date.now() >= holdDeadlineAt && (status === 429 || status === 503)) status = 502;
   const msg = lastError || lastEmptyError || "All combo models unavailable";
 
   const now = Date.now();
