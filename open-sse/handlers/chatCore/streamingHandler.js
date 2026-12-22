@@ -77,7 +77,7 @@ async function errorPrefix(body) {
 /**
  * Handle streaming response — pipe provider SSE through transform stream to client.
  */
-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onTerminal, streamDetailId, pxpipe, reqTag, log, credentials, nativeResponseProjection, streamTrace, stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS }) {
+export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onTerminal, streamDetailId, pxpipe, reqTag, log, credentials, nativeResponseProjection, streamTrace, preventReplay, stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS }) {
   // When upstream returns HTML/text instead of SSE (e.g. Cloudflare 5xx error
   // page), piping it through the SSE transform stream causes Next.js
   // "failed to pipe response" and crashes the chat router. Read a bounded prefix,
@@ -115,7 +115,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
         } : {}),
       } }), {
         status,
-        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', ...upstreamResponseHeaders(providerResponse.headers) },
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', ...upstreamResponseHeaders(providerResponse.headers), ...(preventReplay && { "x-should-retry": "false" }) },
       }),
     };
   }
@@ -184,6 +184,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     response: new Response(transformedBody, { headers: {
       ...SSE_HEADERS,
       ...upstreamResponseHeaders(providerResponse.headers),
+      ...(preventReplay && { "x-should-retry": "false" }),
       // Gemini streamGenerateContent also supports native JSON framing when
       // alt=sse is absent. Its transparent body must keep the upstream media type.
       ...(sourceFormat === FORMATS.GEMINI && targetFormat === FORMATS.GEMINI && upstreamContentType

@@ -10,7 +10,7 @@ import {
   isValidApiKey,
 } from "../services/auth.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
-import { getSettings } from "@/lib/localDb";
+import { getProxyPools, getSettings } from "@/lib/localDb";
 import { getCombos } from "@/lib/db/index.js";
 import { saveStreamTrace, streamTraceEnabled } from "@/lib/db/repos/streamTraceRepo.js";
 import { normalizeTraceId, OPERA_TRACE_HEADER } from "open-sse/utils/streamTrace.js";
@@ -28,7 +28,7 @@ import {
   createCapabilityRanker, CAPABILITY_TIER,
 } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
-import { HTTP_STATUS, ACCOUNT_WAIT_DEADLINE_MS } from "open-sse/config/runtimeConfig.js";
+import { HTTP_STATUS, ACCOUNT_WAIT_DEADLINE_MS, MUSE_WARP_PROXY } from "open-sse/config/runtimeConfig.js";
 import { ACCOUNT_WAITABLE_STATUSES } from "open-sse/config/errorConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
@@ -448,6 +448,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   let waitedForAccount = false;
 
   while (true) {
+    if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
       requestedModel: requestedModel || model,
       ...(provider === "codex" && { reportReauth: true }),
@@ -535,6 +536,11 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       clientRawRequest,
       traceId,
       saveStreamTrace: streamTraceEnabled() ? saveStreamTrace : undefined,
+      ...(provider === "muse" && refreshedCredentials.providerSpecificData?.museCloudflareRelay === true &&
+        refreshedCredentials.providerSpecificData.strictProxy === true && {
+          resolveMuseReserve: async () => (await getProxyPools()).find(p =>
+            p.type === "http" && p.isActive === true && p.strictProxy === true && p.proxyUrl === MUSE_WARP_PROXY && !p.noProxy)?.proxyUrl,
+        }),
       connectionId: credentials.connectionId,
       userAgent,
       apiKey,
@@ -607,6 +613,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     });
 
     if (result.success) return result.response;
+    if (result.response?.headers?.get("x-should-retry") === "false") return chatCoreErrorResponse(result, options);
     if (result.requestScoped) return requestScopedResponse(chatCoreErrorResponse(result, options));
     if (result.status === 499 || request?.signal?.aborted) return chatCoreErrorResponse(result, options);
     if (provider === "codex" && result.codexReauthRequired) {

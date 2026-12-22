@@ -316,6 +316,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
         connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
         vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
         strictProxy: resolvedProxy.strictProxy === true,
+        ...(providerId === "muse" && { museCloudflareRelay: resolvedProxy.source === "cloudflare" }),
       },
       connectionId: connection.id,
       // Eligible accounts left for this request. Executors use it to tell whether an

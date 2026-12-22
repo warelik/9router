@@ -18,6 +18,8 @@ export const HTTP_STATUS = {
   GATEWAY_TIMEOUT: 504
 };
 
+export const MUSE_WARP_PROXY = "socks5://127.0.0.1:18080";
+
 // Re-export error config (backward compat)
 export { ERROR_TYPES, DEFAULT_ERROR_MESSAGES, BACKOFF_CONFIG, COOLDOWN_MS } from "./errorConfig.js";
 

@@ -1,6 +1,7 @@
 import { Readable } from "stream";
 import {
   MEMORY_CONFIG,
+  MUSE_WARP_PROXY,
   FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
   STALE_SOCKET_ERROR_CODES,
   NON_STALE_SOCKET_ERROR_CODES,
@@ -12,6 +13,7 @@ import { dbg } from "./debugLog.js";
 import { ensureClaudeCliVersion, applyClaudeCliVersion } from "./claudeCliVersion.js";
 
 const CLAUDE_UA_PROBE = /claude-cli\/\d/;
+const MUSE_PRECONNECT_ERRORS = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"]);
 function hasClaudeCliHeader(headers) {
   if (!headers) return false;
   const values = headers instanceof Headers ? [...headers.values()] : Array.isArray(headers) ? headers.map((h) => h[1]) : Object.values(headers);
@@ -540,6 +542,31 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       "x-relay-target": `${parsed.protocol}//${parsed.host}`,
       "x-relay-path": `${parsed.pathname}${parsed.search}`,
     };
+    if (proxyOptions.resolveMuseReserve && proxyOptions.strictProxy === true) {
+      if (parsed.origin !== "https://api.meta.ai" || parsed.username || parsed.password ||
+          new URL(vercelRelayUrl).protocol !== "https:") throw new Error("Invalid Muse relay configuration");
+      const primaryHeaders = new Headers(options.headers);
+      primaryHeaders.delete("x-opera-trace");
+      primaryHeaders.delete("proxy-authorization");
+      primaryHeaders.set("x-relay-target", parsed.origin);
+      primaryHeaders.set("x-relay-path", `${parsed.pathname}${parsed.search}`);
+      proxyOptions.onMuseRoute?.("relay");
+      try {
+        return await rawFetch(vercelRelayUrl, { ...options, headers: primaryHeaders, redirect: "error" });
+      } catch (error) {
+        if (options.signal?.aborted || !MUSE_PRECONNECT_ERRORS.has(error?.cause?.code) || typeof options.body !== "string") throw error;
+        let reserve;
+        try { reserve = await proxyOptions.resolveMuseReserve(); } catch { throw error; }
+        if (reserve !== MUSE_WARP_PROXY || options.signal?.aborted) throw error;
+        const dispatcher = await getDispatcher(MUSE_WARP_PROXY);
+        if (options.signal?.aborted) throw error;
+        const headers = new Headers(primaryHeaders);
+        headers.delete("x-relay-target");
+        headers.delete("x-relay-path");
+        proxyOptions.onMuseRoute?.("warp");
+        return await rawFetch(url, { ...options, headers, redirect: "error", dispatcher });
+      }
+    }
     return await rawFetch(vercelRelayUrl, { ...options, headers: relayHeaders });
   }
 

@@ -61,7 +61,7 @@ export function stripContinuityFields(body) {
  * @param {object} options.credentials - Provider credentials
  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
  */
-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, traceId, saveStreamTrace, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, resolveMuseReserve, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, traceId, saveStreamTrace, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
   if (credentials) credentials._geminiServerPartsSessionId = null;
   const { provider, model } = modelInfo;
   if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
@@ -470,6 +470,15 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   const streamTrace = nativeResponses && stream && clientRequestedStreaming
     ? createStreamTrace({ traceId, requestStartTime, connectionId, proxyOptions, save: saveStreamTrace })
     : null;
+  const isMuse = provider === "muse";
+  const noRetry = { "x-should-retry": "false" };
+  if (isMuse && resolveMuseReserve) {
+    proxyOptions.resolveMuseReserve = resolveMuseReserve;
+    proxyOptions.onMuseRoute = route => {
+      streamTrace?.route(route);
+      if (!streamTrace && route === "warp") log?.info?.("PROXY", "MUSE | primary connect failed; using WARP reserve");
+    };
+  }
 
   if (proxyOptions.vercelRelayUrl) {
     const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
@@ -530,9 +539,10 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     }
     reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
   } catch (error) {
-    const cancelled = nativeResponses ? clientSignal?.aborted === true : error.name === "AbortError";
-    const timedOut = nativeResponses && !cancelled && error.name === "TimeoutError";
+    const cancelled = nativeResponses || isMuse ? clientSignal?.aborted === true : error?.name === "AbortError";
+    const timedOut = (nativeResponses || isMuse) && !cancelled && error?.name === "TimeoutError";
     const status = cancelled ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : timedOut ? HTTP_STATUS.GATEWAY_TIMEOUT : HTTP_STATUS.BAD_GATEWAY;
+    if (isMuse) streamController.handleComplete();
     streamTrace?.finish({ status, cause: cancelled ? "client_signal" : timedOut ? "timeout" : providerResponse ? "unknown" : "network" });
     pending?.finish(true);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${status}` }).catch(() => { });
@@ -555,7 +565,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     if (log?.errorLine) {
       log.errorLine(reqTag, "✗", `ERROR ${status} · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
     }
-    return createErrorResult(status, errMsg);
+    return createErrorResult(status, errMsg, undefined, isMuse ? noRetry : null);
   }
 
   let codexRefreshBlocked;
@@ -617,6 +627,8 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
 
   // Provider returned error
   if (!providerResponse.ok) {
+    const museTimeout = isMuse && providerResponse.status === 524;
+    const museTimeoutMessage = "Muse HTTP 524: upstream timeout; generation outcome unknown";
     streamTrace?.finish({ status: providerResponse.status, cause: "upstream_http" });
     let nativeErrorResponse = null;
     if (nativeGemini) {
@@ -629,8 +641,14 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
         status: providerResponse.status, statusText: providerResponse.statusText, headers,
       });
     }
-    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor)
-      .finally(() => pending?.finish(true));
+    if (museTimeout) providerResponse.body?.cancel().catch(() => {});
+    const { statusCode, message, resetsAtMs } = museTimeout
+      ? { statusCode: 524, message: museTimeoutMessage }
+      : await parseUpstreamError(providerResponse, executor).finally(() => pending?.finish(true));
+    if (museTimeout) {
+      pending?.finish(true);
+      streamController.handleComplete();
+    }
     if (nativeErrorResponse && provider === GOOGLE_AI_PLAN_PROVIDER) {
       const payload = await nativeErrorResponse.clone().json().catch(() => null);
       const upstreamError = (Array.isArray(payload) ? payload[0] : payload)?.error;
@@ -666,6 +684,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
       log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
     }
     reqLogger.logError(new Error(message), finalBody || translatedBody);
+    if (museTimeout) return createErrorResult(statusCode, museTimeoutMessage, undefined, noRetry);
     if (codexRefreshBlocked) {
       return { ...createErrorResult(statusCode, codexRefreshBlocked), codexReauthRequired: true };
     }
@@ -683,33 +702,49 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   pending?.touch();
 
-  // Provider forced streaming but client wants JSON. The Responses wire always
-  // streams upstream (openaiToOpenAIResponsesRequest pins stream:true), so a
-  // non-stream OpenAI/native client behind a Responses upstream must also take
-  // this path — handleForcedSSEToJson returns null when the body is not SSE.
-  if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
-    const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog, codexCompact });
-    if (result) { streamController.handleComplete(); return result; }
-  }
-
-  // True non-streaming response
-  if (!stream) {
-    const result = await handleNonStreamingResponse({ ...sharedCtx, credentials, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
-    streamController.handleComplete();
+  const protectMuseResult = result => {
+    if (!isMuse) return result;
+    if (!result.success && clientSignal?.aborted) {
+      return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", undefined, noRetry);
+    }
+    result.response?.headers.set("x-should-retry", "false");
     return result;
-  }
-
-  // Streaming response
-  const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
+  };
   try {
+    // Provider forced streaming but client wants JSON. The Responses wire always
+    // streams upstream (openaiToOpenAIResponsesRequest pins stream:true), so a
+    // non-stream OpenAI/native client behind a Responses upstream must also take
+    // this path — handleForcedSSEToJson returns null when the body is not SSE.
+    if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
+      const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog, codexCompact });
+      if (result) { streamController.handleComplete(); return protectMuseResult(result); }
+    }
+
+    // True non-streaming response
+    if (!stream) {
+      const result = await handleNonStreamingResponse({ ...sharedCtx, credentials, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
+      streamController.handleComplete();
+      return protectMuseResult(result);
+    }
+
+    // Streaming response
+    const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
     return await handleStreamingResponse({
       ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent,
       reqLogger, toolNameMap, customToolNames, streamController, streamDetailId, credentials,
-      onStreamComplete, onTerminal: trackDone, streamTrace,
+      onStreamComplete, onTerminal: trackDone, streamTrace, preventReplay: isMuse,
     });
   } catch (error) {
-    streamTrace?.finish({ status: HTTP_STATUS.BAD_GATEWAY, cause: "unknown", missingTerminal: true });
+    const cancelled = isMuse && clientSignal?.aborted === true;
+    const status = cancelled ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : HTTP_STATUS.BAD_GATEWAY;
+    streamTrace?.finish({ status, cause: cancelled ? "client_signal" : "unknown", missingTerminal: true });
     pending?.finish(true);
+    if (isMuse) {
+      streamController.handleComplete();
+      providerResponse.body?.cancel().catch(() => {});
+      await appendLog({ status: `FAILED ${status}` });
+      return createErrorResult(status, cancelled ? "Request aborted" : "Muse response could not be processed; generation outcome unknown", undefined, noRetry);
+    }
     throw error;
   }
 }

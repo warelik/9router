@@ -4,9 +4,9 @@
 
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { classifyClaudeError } from "../utils/claudeCloaking.js";
-import { COMBO_MODEL_WAIT_MS } from "../config/runtimeConfig.js";
+import { COMBO_MODEL_WAIT_MS, HTTP_STATUS } from "../config/runtimeConfig.js";
 import { ACCOUNT_WAITABLE_STATUSES } from "../config/errorConfig.js";
-import { unavailableResponse } from "../utils/error.js";
+import { errorResponse, unavailableResponse } from "../utils/error.js";
 import { CAPABILITY_TIER, createCapabilityRanker } from "./capacityAdapter.js";
 import { parseModel } from "./model.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
@@ -579,6 +579,12 @@ export async function handleComboChat({
         ? Math.max(0, Math.min(COMBO_MODEL_WAIT_MS, holdDeadlineAt - Date.now()))
         : undefined;
       const result = await run(structuredClone(body), modelStr, defer, holdMs);
+      if (result.status === HTTP_STATUS.CLIENT_CLOSED_REQUEST) return result;
+      if (clientSignal?.aborted) {
+        result.body?.cancel().catch(() => {});
+        break;
+      }
+      if (result.headers?.get?.("x-should-retry") === "false") return result;
       
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
@@ -589,11 +595,16 @@ export async function handleComboChat({
         try {
           peeked = await peekComboResponse(result, nativeResponseProjection);
         } catch {
+          if (clientSignal?.aborted) break;
           onFailure?.(modelStr);
           lastError = "Upstream stream failed before producing content";
           lastStatus = 502;
           log.warn("COMBO", `empty-peek error on ${modelStr}, trying next`, { status: 502 });
           continue;
+        }
+        if (clientSignal?.aborted) {
+          (peeked?.response || result).body?.cancel().catch(() => {});
+          break;
         }
 
         if (!peeked) {
@@ -709,6 +720,7 @@ export async function handleComboChat({
       if (!lastStatus) lastStatus = result.status;
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
+      if (clientSignal?.aborted) break;
       // Catch unexpected exceptions to ensure fallback continues
       onFailure?.(modelStr);
       lastError = error.message || String(error);
@@ -717,6 +729,8 @@ export async function handleComboChat({
     }
 
   }
+
+  if (clientSignal?.aborted) return errorResponse(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
 
   // At least one member rejected the request itself. Hand back that member's own
   // response — status and body — rather than the synthesized envelope below: the
