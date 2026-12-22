@@ -177,6 +177,17 @@ function nonStreamingContext(providerResponse, sourceFormat = FORMATS.OPENAI_RES
 const sseResponse = text => new Response(text, { headers: { "Content-Type": "text/event-stream" } });
 
 describe("non-streaming Responses terminal accounting", () => {
+  it("returns completed Responses JSON with measured usage, not a context reserve", async () => {
+    const usage = { input_tokens: 24, input_tokens_details: { cached_tokens: 12 }, output_tokens: 118, output_tokens_details: { reasoning_tokens: 104 }, total_tokens: 142 };
+    const body = { id: "r", object: "response", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "answer" }] }], usage };
+    const options = nonStreamingContext(Response.json(body));
+    const result = await handleNonStreamingResponse(options);
+    expect(result.success).toBe(true);
+    expect((await result.response.json()).usage).toEqual(usage);
+    expect(saveRequestUsage).toHaveBeenCalledOnce();
+    expect(saveRequestUsage.mock.calls[0][0].tokens).toMatchObject({ prompt_tokens: 24, cached_tokens: 12, completion_tokens: 118, reasoning_tokens: 104, total_tokens: 142 });
+  });
+
   it.each([
     ["first failure even if completed later", commentary + event("response.failed", { response: { status: "failed", error: { message: "upstream refused" } } }) + finished, "upstream refused"],
     ["bare error object", 'data: {"error":{"message":"upstream failed"}}\n\n', "upstream failed"],
