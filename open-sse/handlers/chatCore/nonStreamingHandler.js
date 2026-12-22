@@ -403,7 +403,8 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
     }
   }
 
-  if (!isNativeGeminiResponse && !(incomplete && isResponsesResponse) && translatedResponse?.usage) {
+  // Responses reports measured usage, not the client's context reserve.
+  if (!isNativeGeminiResponse && sourceFormat !== FORMATS.OPENAI_RESPONSES && translatedResponse?.usage) {
     translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
   }
 
