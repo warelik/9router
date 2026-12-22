@@ -231,6 +231,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
               </span>
             )}
             <span className="text-xs text-text-muted">#{connection.priority}</span>
+            {connection.codexReauthRequired && <Badge variant="warning" size="sm">Sign in again</Badge>}
             {connection.globalPriority && (
               <span className="text-xs text-text-muted">Auto: {connection.globalPriority}</span>
             )}
@@ -352,6 +353,7 @@ ConnectionRow.propTypes = {
     isActive: PropTypes.bool,
     lastError: PropTypes.string,
     priority: PropTypes.number,
+    codexReauthRequired: PropTypes.bool,
     globalPriority: PropTypes.number,
   }).isRequired,
   proxyPools: PropTypes.arrayOf(PropTypes.shape({

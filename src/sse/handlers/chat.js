@@ -32,6 +32,7 @@ import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
+import { CODEX_REAUTH_MESSAGE, isCodexAccessBlocked } from "../services/codexReauth.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { extractClientApiKey, getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
@@ -443,7 +444,13 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   let waitedForAccount = false;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      requestedModel: requestedModel || model,
+      ...(provider === "codex" && { reportReauth: true }),
+    });
+    if (provider === "codex" && credentials?.codexReauthRequired && !credentials.connectionId) {
+      return errorResponseForClient(HTTP_STATUS.UNAUTHORIZED, CODEX_REAUTH_MESSAGE, options);
+    }
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -492,6 +499,13 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
 
     // Account selection shown in the unified "▶" line (acc:...)
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
+    if (provider === "codex" && isCodexAccessBlocked(refreshedCredentials)) {
+      excludeConnectionIds.add(credentials.connectionId);
+      lastStatus = HTTP_STATUS.UNAUTHORIZED;
+      lastError = CODEX_REAUTH_MESSAGE;
+      lastHeaders = null;
+      continue;
+    }
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
     if ((provider === "antigravity" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
@@ -545,6 +559,18 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       // Detect source format by endpoint + body
       sourceFormatOverride: options.sourceFormatOverride || (request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null),
       serverPartsTenant: options.serverPartsTenant,
+      ...(provider === "codex" && {
+        refreshCodex: async (denied, status) => {
+          const renewed = await checkAndRefreshToken(provider, denied, {
+            force: true, reactive: true, accessRejected: status === HTTP_STATUS.UNAUTHORIZED,
+          });
+          if (isCodexAccessBlocked(renewed)) return { error: "unrecoverable_refresh_error", message: CODEX_REAUTH_MESSAGE };
+          if (renewed.codexReauthRequired && renewed.accessToken === denied.accessToken) return { skipped: true };
+          if (!renewed.accessToken || renewed.accessToken === denied.accessToken) return null;
+          const { accessToken, refreshToken, idToken, expiresAt, expiresIn, lastRefreshAt, providerSpecificData, codexReauthRequired, codexAccessRejected } = renewed;
+          return { accessToken, refreshToken, idToken, expiresAt, expiresIn, lastRefreshAt, providerSpecificData, codexReauthRequired, codexAccessRejected };
+        },
+      }),
       onCredentialsRefreshed: async (newCreds) => {
         await updateProviderCredentials(credentials.connectionId, {
           ...newCreds,
@@ -558,6 +584,9 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         clearAntigravityStrikes(credentials.connectionId, model);
       },
       onRequestFailure: async ({ status, error, resetsAtMs }) => {
+        if (provider === "codex" && status === HTTP_STATUS.UNAUTHORIZED) {
+          await checkAndRefreshToken(provider, refreshedCredentials, { accessRejected: true, markRejectedOnly: true });
+        }
         // Headers may already be sent. Retain the failed stream and make the
         // account/model unavailable to subsequent requests through the usual path.
         if (provider === "antigravity" && (status === 409 || status === 429)) {
@@ -574,6 +603,13 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     if (result.success) return result.response;
     if (result.requestScoped) return requestScopedResponse(chatCoreErrorResponse(result, options));
     if (result.status === 499 || request?.signal?.aborted) return chatCoreErrorResponse(result, options);
+    if (provider === "codex" && result.codexReauthRequired) {
+      excludeConnectionIds.add(credentials.connectionId);
+      lastStatus = result.status;
+      lastError = result.error;
+      lastHeaders = null;
+      continue;
+    }
 
     // A request-scoped Claude failure (model-level 429, entitlement refusal,
     // transport error) belongs to this request. Rotating accounts or cooling

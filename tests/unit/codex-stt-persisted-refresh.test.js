@@ -52,4 +52,6 @@ it("rejects invalid refreshed tokens before contacting transcription upstream", 
   const response = await POST(request());
   expect(response.status).toBe(401);
   expect(await response.text()).not.toContain("credential");
+  expect(mocks.refresh).toHaveBeenCalledTimes(1);
+  expect(mocks.httpsRequest).not.toHaveBeenCalled();
 });

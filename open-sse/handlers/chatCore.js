@@ -60,7 +60,7 @@ export function stripContinuityFields(body) {
  * @param {object} options.credentials - Provider credentials
  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
  */
-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
   if (credentials) credentials._geminiServerPartsSessionId = null;
   const { provider, model } = modelInfo;
   if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
@@ -548,6 +548,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
   }
 
+  let codexRefreshBlocked;
   // Handle 401/403 - try token refresh (skip for noAuth providers)
   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
     try {
@@ -556,6 +557,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
       // refreshWithRetry's 2nd/3rd attempt reuses the already-consumed RT →
       // invalid_grant → auth_failed retryable=false.
       const newCredentials = await refreshWithRetry(async () => {
+        if (refreshCodex) return refreshCodex(credentials, providerResponse.status);
         const result = await executor.refreshCredentials(credentials, log);
         if (result?.refreshToken && result.refreshToken !== credentials.refreshToken) {
           if (result.accessToken) credentials.accessToken = result.accessToken;
@@ -563,10 +565,12 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
         }
         return result;
       }, 3, log);
-      if (newCredentials?.accessToken || newCredentials?.copilotToken) {
+      if (refreshCodex && newCredentials?.error === "unrecoverable_refresh_error") {
+        codexRefreshBlocked = newCredentials.message;
+      } else if (newCredentials?.accessToken || newCredentials?.copilotToken) {
         if (log?.line) log.line(reqTag, "🔑", `TOKEN REFRESHED · ${provider}/${model}`);
         Object.assign(credentials, newCredentials);
-        if (onCredentialsRefreshed) {
+        if (!refreshCodex && onCredentialsRefreshed) {
           try { await onCredentialsRefreshed(newCredentials); } catch (e) { log?.warn?.("TOKEN", `onCredentialsRefreshed failed: ${e.message}`); }
         }
         try {
@@ -585,13 +589,14 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
             proxyOptions,
             providerOverrides,
           });
-          if (retryResult.response.ok) {
+          if (retryResult.response.ok || refreshCodex) {
+            if (refreshCodex) providerResponse.body?.cancel().catch(() => {});
             providerResponse = retryResult.response;
             providerUrl = retryResult.url;
             providerResponseFormat = retryResult.responseFormat || targetFormat;
           }
         } catch { log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`); }
-      } else {
+      } else if (!newCredentials?.skipped) {
         log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed`);
       }
     } catch (e) {
@@ -649,6 +654,9 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
       log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
     }
     reqLogger.logError(new Error(message), finalBody || translatedBody);
+    if (codexRefreshBlocked) {
+      return { ...createErrorResult(statusCode, codexRefreshBlocked), codexReauthRequired: true };
+    }
     const result = createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
     return nativeErrorResponse ? { ...result, response: nativeErrorResponse, nativeResponse: true } : result;
   }

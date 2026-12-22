@@ -8,6 +8,7 @@ import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
+import { isCodexAccessBlocked } from "./codexReauth.js";
 import * as log from "../utils/logger.js";
 
 // Providers whose usage endpoint can prove an upstream rate limit was reset early.
@@ -154,7 +155,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
 
     // Filter out model-locked, excluded, start-saturated, and Antigravity quota-exhausted connections.
     const selectionNow = Date.now();
-    const availableConnections = connections.filter(c => {
+    const routingConnections = providerId === "codex"
+      ? connections.filter(c => !isCodexAccessBlocked(c, selectionNow))
+      : connections;
+    const availableConnections = routingConnections.filter(c => {
       if (excludeSet.has(c.id)) return false;
       if (isModelLockActive(c, model)) return false;
       if (isAzureDeployment) {
@@ -190,11 +194,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
 
     if (availableConnections.length === 0) {
       // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
-      const lockedConns = connections.filter(c => isModelLockActive(c, model));
+      if (routingConnections.length === 0) return options?.reportReauth ? { codexReauthRequired: true } : null;
+      const lockedConns = routingConnections.filter(c => isModelLockActive(c, model));
       const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
       // Start-saturated accounts also free up with time; their slot expiry is
       // a valid retryAfter for the allRateLimited contract (callers may wait).
-      for (const c of connections) {
+      for (const c of routingConnections) {
         const saturatedUntil = accountStartSaturatedUntil(c.id, selectionNow);
         if (saturatedUntil) expiries.push(new Date(saturatedUntil).toISOString());
       }
@@ -296,6 +301,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       expiresAt: connection.expiresAt,
       expiresIn: connection.expiresIn,
       lastRefreshAt: connection.lastRefreshAt,
+      ...(providerId === "codex" && {
+        codexReauthRequired: connection.codexReauthRequired === true,
+        codexAccessRejected: connection.codexAccessRejected === true,
+      }),
       projectId: connection.projectId,
       connectionName: connection.displayName || connection.name || connection.email || connection.id,
       copilotToken: connection.providerSpecificData?.copilotToken,

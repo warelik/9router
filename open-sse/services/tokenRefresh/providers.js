@@ -275,19 +275,15 @@ export async function refreshCodexToken(refreshToken, log) {
       if (!response.ok) {
         const errorText = await response.text();
         const failure = classifyOAuthRefreshError(errorText, response.status);
-        if (failure.permanent) {
+        if (failure.permanent && (response.status === 400 || response.status === 401 || response.status === 403)) {
           log?.error?.("TOKEN_REFRESH", "Codex refresh token already used or invalid. Re-auth required.", {
             status: response.status,
-            code: failure.code,
           });
           return { error: "unrecoverable_refresh_error", code: failure.code };
         }
 
         log?.error?.("TOKEN_REFRESH", "Failed to refresh Codex token", {
           status: response.status,
-          error: errorText,
-          code: failure.code,
-          permanent: failure.permanent,
         });
         return null;
       }
@@ -307,8 +303,8 @@ export async function refreshCodexToken(refreshToken, log) {
         idToken: tokens.id_token,
         expiresIn: tokens.expires_in,
       };
-    } catch (error) {
-      log?.error?.("TOKEN_REFRESH", `Network error refreshing Codex token: ${error.message}`);
+    } catch {
+      log?.error?.("TOKEN_REFRESH", "Network error refreshing Codex token");
       return null;
     }
   }, log);

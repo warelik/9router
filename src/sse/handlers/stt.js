@@ -11,6 +11,7 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import * as log from "../utils/logger.js";
 import { checkAndRefreshToken } from "../services/tokenRefresh.js";
+import { CODEX_REAUTH_MESSAGE, isCodexAccessBlocked } from "../services/codexReauth.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 
 // Providers requiring credentials for STT
@@ -89,7 +90,10 @@ export async function handleStt(request) {
   while (true) {
     let credentials = isXai
       ? await getProviderCredentials(provider, excludeConnectionIds, model, { authType: "apikey" })
-      : await getProviderCredentials(provider, excludeConnectionIds, model);
+      : await getProviderCredentials(provider, excludeConnectionIds, model, provider === "codex" ? { reportReauth: true } : undefined);
+    if (provider === "codex" && credentials?.codexReauthRequired && !credentials.connectionId) {
+      return errorResponse(HTTP_STATUS.UNAUTHORIZED, CODEX_REAUTH_MESSAGE);
+    }
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
@@ -107,16 +111,33 @@ export async function handleStt(request) {
     try {
       const isCodex = provider === "codex";
       if (isCodex) credentials = await checkAndRefreshToken(provider, credentials);
+      if (isCodex && isCodexAccessBlocked(credentials)) {
+        excludeConnectionIds.add(credentials.connectionId);
+        lastStatus = HTTP_STATUS.UNAUTHORIZED;
+        lastError = CODEX_REAUTH_MESSAGE;
+        continue;
+      }
       const proxyOptions = isCodex
         ? await resolveConnectionProxyConfig(credentials._connection?.providerSpecificData || credentials.providerSpecificData)
         : undefined;
       const args = { provider, model, formData, credentials, sttConfig: AI_PROVIDERS[provider]?.sttConfig, transport: modelTransport, signal: request.signal, proxyOptions };
       if (isXai) args.proxyOptions = await resolveConnectionProxyConfig(credentials._connection?.providerSpecificData || credentials.providerSpecificData);
       result = await handleSttCore(args);
-      if (isCodex && result.status === 401 && credentials.refreshToken && !request.signal.aborted) {
+      if (isCodex && result.status === HTTP_STATUS.UNAUTHORIZED && result.upstreamAuthRejected && !request.signal.aborted) {
         const previous = credentials.accessToken;
-        credentials = await checkAndRefreshToken(provider, credentials, { force: true });
-        if (credentials.accessToken !== previous) result = await handleSttCore({ ...args, credentials });
+        credentials = await checkAndRefreshToken(provider, credentials, { force: true, accessRejected: true });
+        if (isCodexAccessBlocked(credentials)) {
+          excludeConnectionIds.add(credentials.connectionId);
+          lastStatus = HTTP_STATUS.UNAUTHORIZED;
+          lastError = CODEX_REAUTH_MESSAGE;
+          continue;
+        }
+        if (credentials.accessToken && credentials.accessToken !== previous) {
+          result = await handleSttCore({ ...args, credentials });
+          if (result.upstreamAuthRejected) {
+            await checkAndRefreshToken(provider, credentials, { accessRejected: true, markRejectedOnly: true });
+          }
+        }
       }
       if (result.success) {
         if (isCodex) await clearAccountError(credentials.connectionId, credentials, model);
@@ -129,6 +150,9 @@ export async function handleStt(request) {
     if (request.signal.aborted) return errorResponse(504, "Transcription cancelled");
     // Bad audio / unsupported parameters are client errors, not broken accounts.
     if (provider === "codex" && [400, 413, 504].includes(result.status)) {
+      return result.response || errorResponse(result.status, result.error);
+    }
+    if (provider === "codex" && result.status === HTTP_STATUS.UNAUTHORIZED && !result.upstreamAuthRejected) {
       return result.response || errorResponse(result.status, result.error);
     }
 
