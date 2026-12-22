@@ -367,7 +367,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
 
   const usage = extractUsageFromResponse(responseBody);
   appendLog({ tokens: usage, status: incomplete ? "200 INCOMPLETE" : "200 OK" });
-  saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
+  saveUsageStats({ targetFormat, provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
   if (log?.line) log.line(reqTag, "📊", incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
   const translationInput = provider === "muse" ? normalizeMuseFunctionCallArguments(responseBody) : responseBody;

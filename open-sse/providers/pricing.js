@@ -698,11 +698,12 @@ export function calculateCostFromTokens(tokens, pricing) {
   }
 
   const outputTokens = tokens.completion_tokens || tokens.output_tokens || 0;
-  cost += outputTokens * (rates.output / 1000000);
-
-  const reasoningTokens = tokens.reasoning_tokens || 0;
+  const reported = Math.max(0, tokens.reasoning_tokens || 0);
+  const reasoningTokens = tokens.reasoning_in_completion ? Math.min(reported, outputTokens) : reported;
+  const visibleTokens = tokens.reasoning_in_completion ? outputTokens - reasoningTokens : outputTokens;
+  cost += visibleTokens * (rates.output / 1000000);
   if (reasoningTokens > 0) {
-    cost += reasoningTokens * ((rates.reasoning || rates.output) / 1000000);
+    cost += reasoningTokens * ((rates.reasoning ?? rates.output) / 1000000);
   }
 
   if (cacheCreationTokens > 0) {
