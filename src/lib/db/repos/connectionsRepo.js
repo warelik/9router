@@ -283,7 +283,11 @@ export async function createProviderConnection(data) {
         err.existingName = existing.name;
         throw err;
       }
-      const normalized = resetHealthStateOnActivation(existing, data);
+      const normalized = { ...resetHealthStateOnActivation(existing, data) };
+      if (existing.provider === "codex" && data.authType === "oauth") {
+        normalized.providerSpecificData = { ...existing.providerSpecificData, ...normalized.providerSpecificData };
+        for (const key of ["name", "priority", "isActive", "globalPriority", "defaultModel"]) normalized[key] = existing[key];
+      }
       const merged = { ...existing, ...normalized, updatedAt: now };
       if (catalogSourceChanged(existing, merged)) clearUnusedCatalog(db, existing.provider, existing.id);
       upsert(db, merged);
