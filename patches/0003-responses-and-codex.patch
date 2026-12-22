@@ -13,57 +13,43 @@ Previous carriers in overlay a97b678d:
 
 The historical migration source and cutoff are recorded in patches/source.json.
 ---
- open-sse/executors/codex.js                   | 120 ++++-
- open-sse/executors/default.js                 |  33 +-
- open-sse/handlers/chatCore.js                 |  31 +-
- .../handlers/chatCore/nonStreamingHandler.js  |  10 +-
- .../handlers/chatCore/sseToJsonHandler.js     |   7 +-
- open-sse/providers/registry/kimi.js           |   3 +
- .../concerns/portableCollaboration.js         |  89 ++++
- open-sse/translator/formats/responsesApi.js   | 112 ++++-
- open-sse/translator/index.js                  |  20 +-
- .../translator/request/openai-responses.js    | 145 +++++-
- .../translator/response/openai-responses.js   |  72 ++-
- open-sse/utils/opencodeFingerprint.js         | 101 +++-
- open-sse/utils/responsesStreamHelpers.js      |   3 +-
- open-sse/utils/stream.js                      |   2 +-
- tests/unit/cli-connect.test.js                |   2 +
- .../unit/codex-hosted-search-history.test.js  | 101 ++++
- tests/unit/codex-legacy-item-ids.test.js      |  58 +++
- .../codex-sse-error-before-output.test.js     | 148 ++++++
- .../kimi-portable-responses-input.test.js     | 340 +++++++++++++
- tests/unit/kimi-responses-transport.test.js   |  15 +-
- .../openai-responses-agent-messages.test.js   | 240 +++++++++
- .../unit/openai-responses-incomplete.test.js  |  67 +++
- .../unit/openai-responses-namespaces.test.js  | 444 +++++++++++++++++
- .../unit/openai-responses-web-search.test.js  | 463 ++++++++++++++++++
- .../opencode-go-transport-routing.test.js     |  51 +-
- tests/unit/responses-output-index.test.js     |  78 +++
- tests/unit/responses-reasoning-wire.test.js   | 414 ++++++++++++++++
- ...onses-thinking-option-preservation.test.js |  71 +++
- tests/unit/target-format-transport.test.js    | 317 ++++++++++++
- tests/unit/undeclared-responses-sse.test.js   | 206 ++++++++
- 30 files changed, 3652 insertions(+), 111 deletions(-)
- create mode 100644 open-sse/translator/concerns/portableCollaboration.js
- create mode 100644 tests/unit/codex-hosted-search-history.test.js
- create mode 100644 tests/unit/codex-legacy-item-ids.test.js
- create mode 100644 tests/unit/codex-sse-error-before-output.test.js
- create mode 100644 tests/unit/kimi-portable-responses-input.test.js
- create mode 100644 tests/unit/openai-responses-agent-messages.test.js
- create mode 100644 tests/unit/openai-responses-incomplete.test.js
- create mode 100644 tests/unit/openai-responses-namespaces.test.js
- create mode 100644 tests/unit/openai-responses-web-search.test.js
- create mode 100644 tests/unit/responses-output-index.test.js
- create mode 100644 tests/unit/responses-reasoning-wire.test.js
- create mode 100644 tests/unit/responses-thinking-option-preservation.test.js
- create mode 100644 tests/unit/target-format-transport.test.js
- create mode 100644 tests/unit/undeclared-responses-sse.test.js
+ open-sse/executors/codex.js                        | 119 ++++--
+ open-sse/executors/default.js                      |  33 +-
+ open-sse/handlers/chatCore.js                      |  31 +-
+ open-sse/handlers/chatCore/nonStreamingHandler.js  |  10 +-
+ open-sse/handlers/chatCore/sseToJsonHandler.js     |   7 +-
+ open-sse/providers/registry/kimi.js                |   3 +
+ .../translator/concerns/portableCollaboration.js   |  89 ++++
+ open-sse/translator/formats/responsesApi.js        | 112 ++++-
+ open-sse/translator/index.js                       |  20 +-
+ open-sse/translator/request/openai-responses.js    | 156 +++++--
+ open-sse/translator/response/openai-responses.js   |  66 ++-
+ open-sse/utils/opencodeFingerprint.js              | 104 ++++-
+ open-sse/utils/responsesStreamHelpers.js           |   3 +-
+ open-sse/utils/stream.js                           |   2 +-
+ tests/unit/cli-connect.test.js                     |   2 +
+ tests/unit/codex-hosted-search-history.test.js     | 101 +++++
+ tests/unit/codex-legacy-item-ids.test.js           |  58 +++
+ tests/unit/codex-sse-error-before-output.test.js   | 148 +++++++
+ tests/unit/kimi-portable-responses-input.test.js   | 340 +++++++++++++++
+ tests/unit/kimi-responses-transport.test.js        |  15 +-
+ tests/unit/openai-responses-agent-messages.test.js | 240 +++++++++++
+ tests/unit/openai-responses-incomplete.test.js     |  67 +++
+ tests/unit/openai-responses-namespaces.test.js     | 449 ++++++++++++++++++++
+ tests/unit/openai-responses-web-search.test.js     | 463 +++++++++++++++++++++
+ tests/unit/opencode-go-transport-routing.test.js   |  51 ++-
+ tests/unit/responses-output-index.test.js          |  78 ++++
+ tests/unit/responses-reasoning-wire.test.js        | 414 ++++++++++++++++++
+ .../responses-thinking-option-preservation.test.js |  71 ++++
+ tests/unit/target-format-transport.test.js         | 317 ++++++++++++++
+ tests/unit/undeclared-responses-sse.test.js        | 206 +++++++++
+ 30 files changed, 3652 insertions(+), 123 deletions(-)
 
 diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
-index 787d45fa..f1f8af51 100644
+index 4981e58..84c017e 100644
 --- a/open-sse/executors/codex.js
 +++ b/open-sse/executors/codex.js
-@@ -1,15 +1,16 @@
+@@ -1,22 +1,22 @@
  import { BaseExecutor } from "./base.js";
 +import { RESPONSES_ITEM, RESPONSES_TOOL, ROLE } from "../translator/schema/index.js";
  import { CODEX_DEFAULT_INSTRUCTIONS } from "../config/codexInstructions.js";
@@ -77,12 +63,19 @@ index 787d45fa..f1f8af51 100644
  import { fetchImageAsBase64 } from "../translator/concerns/image.js";
  import { getModelUpstreamId, getProviderModels } from "../config/providerModels.js";
  import { getThinkingLevels } from "../providers/thinkingLevels.js";
+ import { CODEX_PERSISTENT } from "../providers/registry/codex.js";
 -import { DEFAULT_RETRY_CONFIG, HTTP_STATUS, resolveRetryEntry } from "../config/runtimeConfig.js";
 +import { DEFAULT_RETRY_CONFIG, HTTP_STATUS, resolveRetryEntry, SSE_DONE_PAYLOAD } from "../config/runtimeConfig.js";
  import { dbg } from "../utils/debugLog.js";
  import { resolveSessionId } from "../utils/sessionManager.js";
  import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
-@@ -52,7 +53,7 @@ const SERVER_ID_PATTERN = /^(rs|fc|resp|msg)_/;
+ import { readResponsesJsonChunk, ResponsesJsonIdleTimeoutError } from "../utils/responsesJsonIdleTimeout.js";
+ import { errorResponse } from "../utils/error.js";
+-import { RESPONSES_ITEM } from "../translator/schema/index.js";
+ import { captureReasoning, prepareReasoningInput, reasoningScope, rejectReasoningInput } from "../services/codexThinkingStore.js";
+ 
+ const REASONING_SCOPE = Symbol("codexReasoningScope");
+@@ -75,7 +75,7 @@ const SERVER_ID_PATTERN = /^(rs|fc|resp|msg)_/;
  
  // Hosted tool types that Codex/OpenAI Responses executes server-side
  const CODEX_HOSTED_TOOL_TYPES = new Set([
@@ -91,7 +84,7 @@ index 787d45fa..f1f8af51 100644
    "computer", "computer_use_preview", "code_interpreter", "mcp", "local_shell",
    "tool_search"
  ]);
-@@ -77,14 +78,15 @@ function convertSystemToDeveloperRole(body) {
+@@ -100,14 +100,15 @@ function convertSystemToDeveloperRole(body) {
    }
  }
  
@@ -109,8 +102,8 @@ index 787d45fa..f1f8af51 100644
          && !(preserveLitePrefix && item.role === "developer" && item.id.startsWith("msg_"))) delete item.id;
      }
      return true;
-@@ -259,7 +261,9 @@ function classifyCodexBootstrapFrame(frame) {
-   if (errorBody || eventType === "error" || eventType === "response.failed") {
+@@ -286,7 +287,9 @@ function classifyCodexBootstrapFrame(frame) {
+     if (rejectedReasoning(errorBody)) return { kind: INVALID_REASONING };
      const matched = codexOverloadPattern(errorBody);
      if (matched) return { kind: "overload", matched, message: extractSseErrorMessage(frame, matched) };
 -    return { kind: "terminal" };
@@ -120,7 +113,7 @@ index 787d45fa..f1f8af51 100644
    }
    if (CODEX_SSE_HEARTBEAT_EVENT_TYPES.has(eventType)) return { kind: "heartbeat" };
    if (CODEX_SSE_HANDSHAKE_EVENT_TYPES.has(eventType)) return { kind: "handshake" };
-@@ -295,7 +299,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -322,7 +325,7 @@ export class CodexExecutor extends BaseExecutor {
     */
    buildHeaders(credentials, stream = true, _url = null, model = null, body = null) {
      const headers = super.buildHeaders(credentials, stream);
@@ -129,7 +122,7 @@ index 787d45fa..f1f8af51 100644
        headers["x-openai-internal-codex-responses-lite"] = "true";
      }
      headers["session_id"] = this._currentSessionId || credentials?.connectionId || "default";
-@@ -403,6 +407,13 @@ export class CodexExecutor extends BaseExecutor {
+@@ -456,6 +459,13 @@ export class CodexExecutor extends BaseExecutor {
          result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || CODEX_MODEL_CAPACITY_MESSAGE);
          return result;
        }
@@ -143,7 +136,7 @@ index 787d45fa..f1f8af51 100644
        if (attempt >= attempts) {
          args.log?.warn?.("RETRY", `CODEX | SSE overloaded "${peek.matched}" — retries exhausted (${attempt}/${attempts})`);
          result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || peek.matched);
-@@ -416,10 +427,11 @@ export class CodexExecutor extends BaseExecutor {
+@@ -469,10 +479,11 @@ export class CodexExecutor extends BaseExecutor {
    }
  
    // Peek first N bytes of SSE body to detect upstream transient errors.
@@ -157,7 +150,7 @@ index 787d45fa..f1f8af51 100644
      const reader = response.body.getReader();
      const decoder = new TextDecoder();
      const chunks = [];
-@@ -434,6 +446,8 @@ export class CodexExecutor extends BaseExecutor {
+@@ -487,6 +498,8 @@ export class CodexExecutor extends BaseExecutor {
      let message = null;
      let accountFallback = false;
      let startupOverload = false;
@@ -166,7 +159,7 @@ index 787d45fa..f1f8af51 100644
      try {
        while (text.length < CODEX_SSE_PEEK_BYTES) {
          const { done, value } = await (isSse && buffersJson ? readResponsesJsonChunk(reader) : reader.read());
-@@ -446,6 +460,8 @@ export class CodexExecutor extends BaseExecutor {
+@@ -500,6 +513,8 @@ export class CodexExecutor extends BaseExecutor {
                message = classified.message;
                startupOverload = true;
                accountFallback = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.includes(matched);
@@ -175,7 +168,7 @@ index 787d45fa..f1f8af51 100644
              }
            }
            break;
-@@ -466,6 +482,13 @@ export class CodexExecutor extends BaseExecutor {
+@@ -525,6 +540,13 @@ export class CodexExecutor extends BaseExecutor {
                release = true;
                break;
              }
@@ -189,7 +182,7 @@ index 787d45fa..f1f8af51 100644
              if (classified.kind === "comment" || classified.kind === "heartbeat" || classified.kind === "handshake") {
                // Bound the uncommitted window; past either limit the stream is released untouched.
                // Queue heartbeats only count against the time limit.
-@@ -490,7 +513,36 @@ export class CodexExecutor extends BaseExecutor {
+@@ -549,7 +571,36 @@ export class CodexExecutor extends BaseExecutor {
          if (accountHit) { matched = accountHit; accountFallback = true; break; }
          const retryHit = CODEX_SSE_RETRY_PATTERNS.find(p => lowerText.includes(p));
          if (retryHit) { matched = retryHit; break; }
@@ -227,7 +220,7 @@ index 787d45fa..f1f8af51 100644
        }
      } catch (e) {
        if (e instanceof ResponsesJsonIdleTimeoutError) {
-@@ -500,10 +552,20 @@ export class CodexExecutor extends BaseExecutor {
+@@ -559,10 +610,20 @@ export class CodexExecutor extends BaseExecutor {
        dbg("CODEX", `peek read error: ${e.message}`);
      }
  
@@ -250,7 +243,7 @@ index 787d45fa..f1f8af51 100644
      }
  
      reader.releaseLock();
-@@ -527,7 +589,7 @@ export class CodexExecutor extends BaseExecutor {
+@@ -586,7 +647,7 @@ export class CodexExecutor extends BaseExecutor {
          return upstreamReader?.cancel(reason);
        },
      });
@@ -259,15 +252,16 @@ index 787d45fa..f1f8af51 100644
    }
  
    // Parse Codex usage_limit_reached to extract precise resetsAtMs; fallback to default otherwise
-@@ -567,34 +629,44 @@ export class CodexExecutor extends BaseExecutor {
-     // Convert string input to array format (Codex API requires input as array)
+@@ -627,7 +688,7 @@ export class CodexExecutor extends BaseExecutor {
      const normalized = normalizeResponsesInput(body.input);
-     if (normalized) body.input = normalized;
-+    // A child spawned by a non-OpenAI parent carries its task as plaintext
-+    // inside an encrypted_content part; the Codex backend would try to
-+    // decrypt the plaintext and reject the turn. Surface it as text.
-+    body.input = normalizeResponsesAgentMessages(body.input);
-     const upstreamModel = getModelUpstreamId("cx", body.model || model);
+     if (normalized) {
+       const scope = body[REASONING_SCOPE] || reasoningScope({ model, body, credentials });
+-      body.input = prepareReasoningInput(normalized, scope, body);
++      body.input = prepareReasoningInput(normalizeResponsesAgentMessages(normalized), scope, body);
+     }
+     if (body.reasoning && typeof body.reasoning === "object") {
+       delete body.reasoning.encrypted_content;
+@@ -638,30 +699,36 @@ export class CodexExecutor extends BaseExecutor {
      // Register hosted search before choosing transport; Lite cannot execute it.
      const autoWebSearch = body._autoCodexWebSearch === true;
      delete body._autoCodexWebSearch;
@@ -312,7 +306,7 @@ index 787d45fa..f1f8af51 100644
  
      // Ensure input is present and non-empty (Codex API rejects empty input)
      if (!body.input || (Array.isArray(body.input) && body.input.length === 0)) {
-@@ -630,13 +702,13 @@ export class CodexExecutor extends BaseExecutor {
+@@ -697,13 +764,13 @@ export class CodexExecutor extends BaseExecutor {
      if (responsesLite) {
        // Codex 0.155 carries tools and instructions as input prefix items.
        const input = Array.isArray(body.input) ? body.input : [body.input];
@@ -330,7 +324,7 @@ index 787d45fa..f1f8af51 100644
          input.unshift(...prefix);
        }
 diff --git a/open-sse/executors/default.js b/open-sse/executors/default.js
-index 346d82c3..d401bc01 100644
+index f30d54a..e5bf5da 100644
 --- a/open-sse/executors/default.js
 +++ b/open-sse/executors/default.js
 @@ -10,6 +10,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
@@ -338,7 +332,7 @@ index 346d82c3..d401bc01 100644
  import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
  import { extractClaudeSessionIdFromUserId, finalizeClaudeRequest, applyClaudeRequestHeaders, isOfficialAnthropicBase, needsClaudeIdentity, ensureClaudeAccountIdentity } from "../utils/claudeCloaking.js";
 +import { FORMATS } from "../translator/formats.js";
- import { wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
+ import { getGeminiLongDecodeHops, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
  import { claudeTlsFetch, isClaudeTlsReady, isClaudeTlsCertError, disableClaudeTls } from "../services/claudeTlsClient.js";
  
 @@ -109,6 +110,27 @@ const REFRESH_GRANTS = Object.fromEntries(
@@ -369,7 +363,7 @@ index 346d82c3..d401bc01 100644
  export class DefaultExecutor extends BaseExecutor {
    constructor(provider) {
      super(provider, PROVIDERS[provider] || PROVIDERS.openai);
-@@ -157,12 +179,11 @@ export class DefaultExecutor extends BaseExecutor {
+@@ -175,12 +197,11 @@ export class DefaultExecutor extends BaseExecutor {
  
      // Fingerprint work must happen on the final business body: token savers,
      // schema fallbacks and reasoning injection can all reshape it.
@@ -388,7 +382,7 @@ index 346d82c3..d401bc01 100644
  
    applyNousAttribution(model, body, stream, credentials) {
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 26a9c3f3..3167492d 100644
+index 0219b8c..c4fb5a5 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -3,6 +3,8 @@ import { translateRequest } from "../translator/index.js";
@@ -397,7 +391,7 @@ index 26a9c3f3..3167492d 100644
  import { FORMATS } from "../translator/formats.js";
 +import { toPortableResponsesInput } from "../translator/formats/responsesApi.js";
 +import { hasUndeliverableAgentMessage, preparePortableCollaboration } from "../translator/concerns/portableCollaboration.js";
- import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
+ import { normalizeClaudePassthrough, anchorClaudeCache, addDefaultThinking } from "../translator/formats/claude.js";
  import { createStreamController } from "../utils/streamHandler.js";
  import { refreshWithRetry } from "../services/tokenRefresh.js";
 @@ -11,7 +13,7 @@ import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModel
@@ -409,7 +403,7 @@ index 26a9c3f3..3167492d 100644
  import { handleBypassRequest } from "../utils/bypassHandler.js";
  import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
  import { getExecutor } from "../executors/index.js";
-@@ -111,7 +113,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -101,7 +103,10 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
    // OpenAI clients should stay on /chat/completions; other clients can fall
    // back to its declared Claude target).
    const targetFormat = useTransport?.format || modelTargetFormat || getTargetFormat(provider, credentials);
@@ -421,7 +415,7 @@ index 26a9c3f3..3167492d 100644
    const stripList = getModelStrip(alias, model);
  
    // Inject provider-level thinking config override (only if client hasn't set)
-@@ -172,6 +177,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -162,6 +167,13 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
    const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model);
    if (clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
    reqLogger.logRawRequest(body);
@@ -435,10 +429,10 @@ index 26a9c3f3..3167492d 100644
    log?.debug?.("FORMAT", `${sourceFormat} → ${targetFormat} | stream=${stream}`);
  
    // Native passthrough: CLI tool and provider are the same ecosystem
-@@ -231,6 +243,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -224,6 +236,21 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     customToolNames = translatedBody._customToolNames;
      delete translatedBody._customToolNames;
      translatedBody.model = stripThinkingSuffix(upstreamModel);
-     stripContinuityFields(translatedBody);
 +    // Strict Responses upstreams (quirks.portableResponsesInput) reject Codex
 +    // multi-agent/delegation history items — rewrite them to portable shapes.
 +    if (effectiveTransport?.quirks?.portableResponsesInput
@@ -455,10 +449,10 @@ index 26a9c3f3..3167492d 100644
 +    translatedBody = prepared.body;
 +    if (prepared.toolNameMap.size) toolNameMap = new Map([...(toolNameMap || []), ...prepared.toolNameMap]);
    }
+   if (Array.isArray(body.input) || sourceFormat === FORMATS.OPENAI_RESPONSES) stripContinuityFields(translatedBody);
  
-   // Tool normalization: MCP-equivalent built-in dedup (Claude clients) + same-name
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index 0f43c0a6..779b65e5 100644
+index 83ccab5..8d17b60 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -12,7 +12,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
@@ -467,11 +461,11 @@ index 0f43c0a6..779b65e5 100644
  import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 -import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 +import { ROLE, RESPONSES_ITEM, OPENAI_FINISH } from "../../translator/schema/index.js";
+ import { RESPONSES_NAMESPACES } from "../../translator/schema/blocks.js";
  
- /**
-  * Convert an OpenAI Chat Completions non-streaming response body into the
-@@ -72,7 +72,10 @@ function openAICompletionToResponses(responseBody, customToolNames = null) {
-   }
+ function openAICompletionToResponses(responseBody, customToolNames, toolNameMap) {
+@@ -44,7 +44,10 @@ function openAICompletionToResponses(responseBody, customToolNames, toolNameMap)
+   output.push(...responsesToolCalls(message.tool_calls, customToolNames, toolNameMap));
  
    const usage = responseBody.usage || {};
 -  const status = choice.finish_reason === "tool_calls" ? "completed" : (choice.finish_reason === "stop" ? "completed" : (choice.finish_reason || "completed"));
@@ -482,7 +476,7 @@ index 0f43c0a6..779b65e5 100644
  
    return {
      id: `resp_${responseBody.id || ""}`.replace(/^resp_chatcmpl-/, "resp_"),
-@@ -82,11 +85,14 @@ function openAICompletionToResponses(responseBody, customToolNames = null) {
+@@ -54,11 +57,14 @@ function openAICompletionToResponses(responseBody, customToolNames, toolNameMap)
      status,
      background: false,
      error: null,
@@ -498,18 +492,18 @@ index 0f43c0a6..779b65e5 100644
    };
  }
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index 1ecc489b..31d0223f 100644
+index 2c9f3be..c8d1958 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
-@@ -9,6 +9,7 @@ import { PROVIDERS } from "../../config/providers.js";
- import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
+@@ -10,6 +10,7 @@ import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLin
  import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
+ import { responsesToolCalls } from "../../translator/index.js";
  import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 +import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
  
  // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
  const isResponsesProvider = (p) => PROVIDERS[p]?.format === FORMATS.OPENAI_RESPONSES;
-@@ -237,7 +238,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -212,7 +213,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
  
        // Client is Responses API → return as-is
        if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
@@ -518,7 +512,7 @@ index 1ecc489b..31d0223f 100644
        }
  
        // Build client-format response.
-@@ -297,7 +298,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -272,7 +273,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
          finalResp = openAICompletionToClaudeMessage(finalResp);
        }
  
@@ -527,17 +521,17 @@ index 1ecc489b..31d0223f 100644
      } catch (err) {
        console.error("[ChatCore] Responses API SSE→JSON failed:", err);
        if (err instanceof ResponsesJsonIdleTimeoutError) {
-@@ -381,7 +382,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
-         ? openAICompletionToClaudeMessage(parsed)
-         : parsed;
+@@ -354,7 +355,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+       ? chatCompletionToResponses(parsed, customToolNames, toolNameMap)
+       : restoreToolNames(sourceFormat === FORMATS.CLAUDE ? openAICompletionToClaudeMessage(parsed) : parsed, toolNameMap);
  
--    return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalBody, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
+-    return { success: true, response: new Response(JSON.stringify(finalBody), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
 +    return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalBody, toolNameMap)), { headers: { ...upstreamResponseHeaders(providerResponse.headers), "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
    } catch (err) {
      console.error("[ChatCore] Chat Completions SSE→JSON failed:", err);
      return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Failed to convert streaming response to JSON");
 diff --git a/open-sse/providers/registry/kimi.js b/open-sse/providers/registry/kimi.js
-index d1dba76b..f16acae3 100644
+index d1dba76..f16acae 100644
 --- a/open-sse/providers/registry/kimi.js
 +++ b/open-sse/providers/registry/kimi.js
 @@ -56,6 +56,9 @@ export default {
@@ -552,7 +546,7 @@ index d1dba76b..f16acae3 100644
    ],
 diff --git a/open-sse/translator/concerns/portableCollaboration.js b/open-sse/translator/concerns/portableCollaboration.js
 new file mode 100644
-index 00000000..63155983
+index 0000000..6315598
 --- /dev/null
 +++ b/open-sse/translator/concerns/portableCollaboration.js
 @@ -0,0 +1,89 @@
@@ -646,7 +640,7 @@ index 00000000..63155983
 +  return { body: toolNameMap.size ? rewritten : body, toolNameMap };
 +}
 diff --git a/open-sse/translator/formats/responsesApi.js b/open-sse/translator/formats/responsesApi.js
-index 5454f9f3..9f007d24 100644
+index 5454f9f..9f007d2 100644
 --- a/open-sse/translator/formats/responsesApi.js
 +++ b/open-sse/translator/formats/responsesApi.js
 @@ -1,4 +1,5 @@
@@ -781,10 +775,10 @@ index 5454f9f3..9f007d24 100644
      // Fallback: if no type but has role property, treat as message
      const itemType = item.type || (item.role ? RESPONSES_ITEM.MESSAGE : null);
 diff --git a/open-sse/translator/index.js b/open-sse/translator/index.js
-index 02ff9093..a1fd808e 100644
+index 63e9eaf..0ca131b 100644
 --- a/open-sse/translator/index.js
 +++ b/open-sse/translator/index.js
-@@ -97,6 +97,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -100,6 +100,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
    const clientSessionId = captureSessionId(result, credentials, connectionId, targetFormat);
    // Expose to downstream translators (gemini-cli/antigravity envelopes) that run after envelope is stripped
    if (credentials) credentials._clientSessionId = clientSessionId;
@@ -792,15 +786,15 @@ index 02ff9093..a1fd808e 100644
  
    const translationOptions = {
      preserveCacheControl: targetFormat === FORMATS.OPENAI && !!PROVIDERS[provider]?.quirks?.preserveCacheControl,
-@@ -110,6 +111,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
-     const directFn = requestRegistry.get(`${sourceFormat}:${targetFormat}`);
+@@ -119,6 +120,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
      if (directFn) {
        result = directFn(model, result, stream, credentials, translationOptions);
+       if (!result) return null;
 +      if (result._toolNameMap instanceof Map) sourceToolNameMap = result._toolNameMap;
      } else {
        // Step 1: source -> openai (if source is not openai)
        if (sourceFormat !== FORMATS.OPENAI) {
-@@ -120,6 +122,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -131,6 +133,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
            reqLogger?.logOpenAIRequest?.(result);
          }
        }
@@ -808,7 +802,7 @@ index 02ff9093..a1fd808e 100644
  
        // Step 2: openai -> target (if target is not openai)
        if (targetFormat !== FORMATS.OPENAI) {
-@@ -139,7 +142,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -150,7 +153,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
      targetFormat === FORMATS.KIRO &&
      (sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.CLAUDE);
    if (!kiroThinkingMappedByTranslator) {
@@ -817,7 +811,7 @@ index 02ff9093..a1fd808e 100644
    }
  
    // Always normalize to clean OpenAI format when target is OpenAI
-@@ -163,11 +166,24 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -174,11 +177,24 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
        const { body: cloakedBody, toolNameMap } = cloakClaudeTools(result);
        result = cloakedBody;
        if (toolNameMap?.size > 0) {
@@ -844,14 +838,11 @@ index 02ff9093..a1fd808e 100644
    // if (provider === FORMATS.ANTIGRAVITY && body.userAgent !== FORMATS.ANTIGRAVITY) {
    //   const { cloakedBody, toolNameMap } = AntigravityExecutor.cloakTools(result);
 diff --git a/open-sse/translator/request/openai-responses.js b/open-sse/translator/request/openai-responses.js
-index 5c719fd2..1f2b4a7d 100644
+index 2ae56c4..9bcdcde 100644
 --- a/open-sse/translator/request/openai-responses.js
 +++ b/open-sse/translator/request/openai-responses.js
-@@ -4,15 +4,18 @@
-  * Responses API uses: { input: [...], instructions: "..." }
-  * Chat API uses: { messages: [...] }
-  */
-+import { createHash } from "crypto";
+@@ -7,8 +7,10 @@
+ import { createHash } from "node:crypto";
  import { register } from "../index.js";
  import { FORMATS } from "../formats.js";
 +import { RESPONSES_NAMESPACE_ALIAS } from "../../config/runtimeConfig.js";
@@ -861,15 +852,9 @@ index 5c719fd2..1f2b4a7d 100644
    clampResponsesCallId,
    coerceResponsesArguments,
    coerceResponsesOutput,
- } from "../formats/responsesApi.js";
--import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM } from "../schema/index.js";
-+import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL } from "../schema/index.js";
- 
- const MAX_TOOL_NAME_LEN = 128;
- 
-@@ -37,10 +40,47 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
+@@ -114,16 +116,44 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
+   let pendingReasoning = "";
    let pendingReasoningEncrypted = "";
-   const additionalTools = [];
    const customToolNames = new Set();
 +  const namespaceToolMap = new Map();
 +  const aliasCache = new Map();
@@ -898,10 +883,17 @@ index 5c719fd2..1f2b4a7d 100644
 +    aliasCache.set(identity, alias);
 +    return alias;
 +  };
++
  
-   const inputItems = normalizeResponsesInput(body.input);
-   if (!inputItems) return body;
- 
+-  const responseTools = [
+-    ...(Array.isArray(body.tools) ? body.tools : []),
+-    ...inputItems
+-      .filter(item => item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS)
+-      .flatMap(item => Array.isArray(item.tools) ? item.tools : []),
+-  ];
+-  const prepared = prepareTools(responseTools, body.tool_choice);
+-  if (!prepared) return null;
+-  const { flattenedTools, namespaces, flattenName, toolChoice } = prepared;
 +  for (const item of inputItems) {
 +    if (item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS && Array.isArray(item.tools)) {
 +      for (const tool of item.tools) reserveToolName(tool);
@@ -911,25 +903,25 @@ index 5c719fd2..1f2b4a7d 100644
 +      reservedNames.add(item.name.trim());
 +    }
 +  }
-+
+ 
    // Extract reasoning text from summary[].text (encrypted_content is continuity-only)
    const extractReasoningText = (item) => {
-     if (Array.isArray(item.summary)) {
-@@ -61,7 +101,8 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
+@@ -145,8 +175,8 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
      pendingReasoningEncrypted = "";
    };
  
 -  for (const item of inputItems) {
+-    if (!item || typeof item !== "object") continue;
 +  for (const rawItem of inputItems) {
 +    const item = normalizeResponsesAgentMessage(rawItem, { dropOpaqueContent: true });
      // Determine item type - Droid CLI sends role-based items without 'type' field
      // Fallback: if no type but has role property, treat as message
      const itemType = item.type || (item.role ? RESPONSES_ITEM.MESSAGE : null);
-@@ -113,7 +154,13 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
+@@ -198,7 +228,13 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
        }
        // Skip items with empty/missing name — Codex/OpenAI reject nameless tool calls (#444)
        if (!item.name || typeof item.name !== "string" || item.name.trim() === "") continue;
--      if (itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL) customToolNames.add(item.name);
+-      const name = flattenName(item.namespace, item.name);
 +      const namespace = typeof item.namespace === "string" && item.namespace.trim() ? item.namespace.trim() : null;
 +      const type = itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL ? RESPONSES_TOOL.CUSTOM : RESPONSES_TOOL.FUNCTION;
 +      const callName = namespace ? aliasFor(namespace, item.name, type) : item.name;
@@ -940,23 +932,19 @@ index 5c719fd2..1f2b4a7d 100644
        const toolInput = itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL
          ? { input: typeof item.input === "string" ? item.input : JSON.stringify(item.input ?? "") }
          : item.arguments;
-@@ -121,7 +168,7 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
+@@ -206,7 +242,7 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
          id: item.call_id,
          type: OPENAI_BLOCK.FUNCTION,
          function: {
--          name: item.name,
+-          name,
 +          name: callName,
            arguments: typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput ?? {})
          }
        });
-@@ -178,29 +225,51 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
+@@ -261,26 +297,51 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
    // explicit `name` field and cannot be represented as Chat Completions function declarations.
    // Filter them out to avoid sending nameless functionDeclarations to downstream providers
    // such as Gemini, which strictly validates function names.
--  const responseTools = [
--    ...(Array.isArray(body.tools) ? body.tools : []),
--    ...additionalTools,
--  ];
 +  const responseTools = [];
 +  for (const tool of [...(Array.isArray(body.tools) ? body.tools : []), ...additionalTools]) {
 +    if (tool && typeof tool === "object" && !Array.isArray(tool) && tool.type === RESPONSES_TOOL.NAMESPACE) {
@@ -970,8 +958,10 @@ index 5c719fd2..1f2b4a7d 100644
 +    responseTools.push({ child: tool, ns: null });
 +  }
    if (responseTools.length > 0) {
-     result.tools = responseTools
+-    result.tools = flattenedTools
 -      .map(tool => {
+-        if (!tool || (tool.type && ![RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(tool.type))) return null;
++    result.tools = responseTools
 +      .map(({ child: tool, ns }) => {
 +        if (!tool || typeof tool !== "object" || Array.isArray(tool)) return null;
 +        // Hosted web_search has no function declaration. Flag it for Gemini-native
@@ -991,7 +981,7 @@ index 5c719fd2..1f2b4a7d 100644
          // in translator-only metadata for the response conversion.
          const name = tool.name;
          if (!name || typeof name !== "string" || name.trim() === "") return null;
--        if (tool.type === "custom") {
+-        if (tool.type === RESPONSES_TOOL.CUSTOM) {
 -          customToolNames.add(name);
 +        const type = tool.type === RESPONSES_TOOL.CUSTOM ? RESPONSES_TOOL.CUSTOM : RESPONSES_TOOL.FUNCTION;
 +        const wireName = ns ? aliasFor(ns.name.trim(), name, type) : name;
@@ -1011,7 +1001,7 @@ index 5c719fd2..1f2b4a7d 100644
                parameters: {
                  type: "object",
                  properties: {
-@@ -220,8 +289,8 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
+@@ -300,8 +361,8 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
          return {
            type: OPENAI_BLOCK.FUNCTION,
            function: {
@@ -1022,7 +1012,7 @@ index 5c719fd2..1f2b4a7d 100644
              parameters: normalizeToolParameters(tool.parameters),
              strict: tool.strict
            }
-@@ -229,7 +298,37 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
+@@ -309,9 +370,40 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
        })
        .filter(Boolean);
    }
@@ -1056,11 +1046,16 @@ index 5c719fd2..1f2b4a7d 100644
 +    result.tool_choice = { type: OPENAI_BLOCK.FUNCTION, function: { name: choiceName } };
 +  }
    if (customToolNames.size > 0) result._customToolNames = [...customToolNames];
-+  if (namespaceToolMap.size > 0) result._toolNameMap = namespaceToolMap;
+-  if (namespaces.size) result._toolNameMap = new Map([[RESPONSES_NAMESPACES, namespaces]]);
+-  if (toolChoice) result.tool_choice = toolChoice;
++  if (namespaceToolMap.size > 0) {
++    result._toolNameMap = new Map(namespaceToolMap);
++    result._toolNameMap.set(RESPONSES_NAMESPACES, namespaceToolMap);
++  }
  
    // Cleanup Responses API specific fields
    // Map Responses-only max_output_tokens to Chat max_tokens (avoid leaking unknown field upstream)
-@@ -318,7 +417,7 @@ function buildReasoningInputItem(msg) {
+@@ -400,7 +492,7 @@ function buildReasoningInputItem(msg) {
  /**
   * Convert OpenAI Chat Completions to OpenAI Responses API format
   */
@@ -1069,7 +1064,7 @@ index 5c719fd2..1f2b4a7d 100644
    // Body already in Responses API format (e.g. Cursor CLI calling /chat/completions with input[])
    if (body.input) {
      const out = { ...body, model, stream: true };
-@@ -455,7 +554,13 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
+@@ -537,7 +629,13 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
    }
    if (body.top_p !== undefined) result.top_p = body.top_p;
    if (body.reasoning !== undefined) result.reasoning = body.reasoning;
@@ -1084,7 +1079,7 @@ index 5c719fd2..1f2b4a7d 100644
    if (body.service_tier !== undefined) result.service_tier = body.service_tier;
    if (body.prompt_cache_key !== undefined) result.prompt_cache_key = body.prompt_cache_key;
  
-@@ -464,4 +569,6 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
+@@ -546,4 +644,6 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
  
  // Register both directions
  register(FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI, openaiResponsesToOpenAIRequest, null);
@@ -1093,12 +1088,15 @@ index 5c719fd2..1f2b4a7d 100644
 +register(FORMATS.OPENAI, FORMATS.OPENAI_RESPONSES, (model, body, stream, credentials) =>
 +  openaiToOpenAIResponsesRequest(model, body, stream, credentials, { inferReasoningSummary: false }), null);
 diff --git a/open-sse/translator/response/openai-responses.js b/open-sse/translator/response/openai-responses.js
-index 1499a2a5..9f309b8b 100644
+index 935f2d3..39d4ae1 100644
 --- a/open-sse/translator/response/openai-responses.js
 +++ b/open-sse/translator/response/openai-responses.js
-@@ -8,7 +8,8 @@ import { buildChunk } from "../concerns/chunk.js";
+@@ -7,9 +7,10 @@ import { FORMATS } from "../formats.js";
+ import { buildChunk } from "../concerns/chunk.js";
  import { buildUsage } from "../concerns/usage.js";
  import { fallbackToolCallId } from "../concerns/toolCall.js";
+-import { RESPONSES_NAMESPACES, RESPONSES_TOOL } from "../schema/blocks.js";
++import { RESPONSES_NAMESPACES } from "../schema/blocks.js";
  import { reasoningDelta, extractReasoningText } from "../concerns/reasoning.js";
 -import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, OPENAI_FINISH, MODEL_FALLBACK } from "../schema/index.js";
 +import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL, OPENAI_FINISH, MODEL_FALLBACK } from "../schema/index.js";
@@ -1106,7 +1104,7 @@ index 1499a2a5..9f309b8b 100644
  
  /**
   * Translate OpenAI chunk to Responses API events
-@@ -153,6 +154,7 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
+@@ -154,6 +155,7 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
  
    // Handle finish_reason
    if (choice.finish_reason) {
@@ -1114,7 +1112,7 @@ index 1499a2a5..9f309b8b 100644
      for (const i in state.msgItemAdded) closeMessage(state, emit, i);
      closeReasoning(state, emit);
      for (const i in state.funcCallIds) closeToolCall(state, emit, i);
-@@ -176,21 +178,36 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
+@@ -177,21 +179,36 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
  }
  
  // Helper functions
@@ -1154,7 +1152,7 @@ index 1499a2a5..9f309b8b 100644
        summary_index: 0,
        part: { type: RESPONSES_ITEM.SUMMARY_TEXT, text: "" }
      });
-@@ -253,7 +270,7 @@ function emitTextContent(state, emit, idx, content) {
+@@ -254,7 +271,7 @@ function emitTextContent(state, emit, idx, content) {
      
      emit("response.output_item.added", {
        type: "response.output_item.added",
@@ -1163,7 +1161,7 @@ index 1499a2a5..9f309b8b 100644
        item: { id: msgId, type: RESPONSES_ITEM.MESSAGE, content: [], role: ROLE.ASSISTANT }
      });
    }
-@@ -264,7 +281,7 @@ function emitTextContent(state, emit, idx, content) {
+@@ -265,7 +282,7 @@ function emitTextContent(state, emit, idx, content) {
      emit("response.content_part.added", {
        type: "response.content_part.added",
        item_id: `msg_${state.responseId}_${idx}`,
@@ -1172,7 +1170,7 @@ index 1499a2a5..9f309b8b 100644
        content_index: 0,
        part: { type: RESPONSES_ITEM.OUTPUT_TEXT, annotations: [], logprobs: [], text: "" }
      });
-@@ -273,7 +290,7 @@ function emitTextContent(state, emit, idx, content) {
+@@ -274,7 +291,7 @@ function emitTextContent(state, emit, idx, content) {
    emit("response.output_text.delta", {
      type: "response.output_text.delta",
      item_id: `msg_${state.responseId}_${idx}`,
@@ -1181,7 +1179,7 @@ index 1499a2a5..9f309b8b 100644
      content_index: 0,
      delta: content,
      logprobs: []
-@@ -292,7 +309,7 @@ function closeMessage(state, emit, idx) {
+@@ -293,7 +310,7 @@ function closeMessage(state, emit, idx) {
      emit("response.output_text.done", {
        type: "response.output_text.done",
        item_id: msgId,
@@ -1190,7 +1188,7 @@ index 1499a2a5..9f309b8b 100644
        content_index: 0,
        text: fullText,
        logprobs: []
-@@ -301,7 +318,7 @@ function closeMessage(state, emit, idx) {
+@@ -302,7 +319,7 @@ function closeMessage(state, emit, idx) {
      emit("response.content_part.done", {
        type: "response.content_part.done",
        item_id: msgId,
@@ -1199,7 +1197,7 @@ index 1499a2a5..9f309b8b 100644
        content_index: 0,
        part: { type: RESPONSES_ITEM.OUTPUT_TEXT, annotations: [], logprobs: [], text: fullText }
      });
-@@ -315,16 +332,20 @@ function closeMessage(state, emit, idx) {
+@@ -316,11 +333,11 @@ function closeMessage(state, emit, idx) {
  
      emit("response.output_item.done", {
        type: "response.output_item.done",
@@ -1213,26 +1211,7 @@ index 1499a2a5..9f309b8b 100644
    }
  }
  
- function isCustomTool(state, name) {
--  return !!name && state.customToolNames?.has(name);
-+  if (!name) return false;
-+  if (state.customToolNames?.has(name)) return true;
-+  const resolved = resolveToolName(name, state.toolNameMap);
-+  if (resolved.descriptor) return resolved.descriptor.type === RESPONSES_TOOL.CUSTOM;
-+  return !!resolved.name && state.customToolNames?.has(resolved.name) === true;
- }
- 
- function extractCustomToolInput(argumentsText) {
-@@ -354,7 +375,7 @@ function emitToolCall(state, emit, tc) {
- 
-     emit("response.output_item.added", {
-       type: "response.output_item.added",
--      output_index: tcIdx,
-+      output_index: outputSlot(state, "call", tcIdx),
-       item: {
-         id: `${custom ? "ctc" : "fc"}_${callId}`,
-         type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
-@@ -373,7 +394,7 @@ function emitToolCall(state, emit, tc) {
+@@ -402,7 +419,7 @@ function emitToolCall(state, emit, tc) {
        emit("response.function_call_arguments.delta", {
          type: "response.function_call_arguments.delta",
          item_id: `fc_${refCallId}`,
@@ -1241,7 +1220,7 @@ index 1499a2a5..9f309b8b 100644
          delta: tc.function.arguments
        });
      }
-@@ -395,20 +416,20 @@ function closeToolCall(state, emit, idx) {
+@@ -425,31 +442,31 @@ function closeToolCall(state, emit, idx) {
        emit("response.custom_tool_call_input.delta", {
          type: "response.custom_tool_call_input.delta",
          item_id: `ctc_${callId}`,
@@ -1265,7 +1244,6 @@ index 1499a2a5..9f309b8b 100644
          arguments: args
        });
      }
-@@ -423,11 +444,11 @@ function closeToolCall(state, emit, idx) {
  
      emit("response.output_item.done", {
        type: "response.output_item.done",
@@ -1279,7 +1257,7 @@ index 1499a2a5..9f309b8b 100644
  
      state.funcItemDone[idx] = true;
      state.funcArgsDone[idx] = true;
-@@ -461,16 +482,19 @@ function collectCompletedOutputItems(state) {
+@@ -483,16 +500,19 @@ function collectCompletedOutputItems(state) {
  function sendCompleted(state, emit) {
    if (!state.completedSent) {
      state.completedSent = true;
@@ -1302,7 +1280,7 @@ index 1499a2a5..9f309b8b 100644
          ...(state.responsesUsage ? { usage: state.responsesUsage } : {})
        }
      });
-@@ -571,7 +595,7 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
+@@ -593,7 +613,7 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
    // merges parallel calls into index 0 whenever upstream emits all addeds
    // before dones — the client then concatenates N JSON payloads into one
    // tool input and fails validation. The server item id is the correlator.
@@ -1311,7 +1289,7 @@ index 1499a2a5..9f309b8b 100644
      const item = data.item;
      state.currentToolCallId = item.call_id || fallbackToolCallId();
      state.respToolChatIndex ??= new Map();
-@@ -616,7 +640,7 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
+@@ -638,7 +658,7 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
    // Function call done (standard or custom_tool_call variant).
    // Index was assigned at added-time; nothing to advance. Some upstreams send
    // complete arguments only here (no deltas) — emit them once in that case.
@@ -1321,16 +1299,16 @@ index 1499a2a5..9f309b8b 100644
      const idx = (key && state.respToolChatIndex?.get(key)) ?? Math.max(0, (state.toolCallIndex || 1) - 1);
      const fullArgs = data.item?.arguments;
 diff --git a/open-sse/utils/opencodeFingerprint.js b/open-sse/utils/opencodeFingerprint.js
-index 0e222dec..0dac903c 100644
+index c334224..3fbc98f 100644
 --- a/open-sse/utils/opencodeFingerprint.js
 +++ b/open-sse/utils/opencodeFingerprint.js
 @@ -1,3 +1,5 @@
-+import { RESPONSES_ITEM, RESPONSES_TOOL } from "../translator/schema/index.js";
++import { RESPONSES_TOOL } from "../translator/schema/index.js";
 +
  /**
   * Helpers for the OpenCode free-tier client fingerprint.
   *
-@@ -443,6 +445,22 @@ export function takeRenamedToolNames(body) {
+@@ -551,6 +553,22 @@ export function takeRenamedToolNames(body) {
  
  // Response side -------------------------------------------------------------
  
@@ -1353,7 +1331,7 @@ index 0e222dec..0dac903c 100644
  /** Restore caller tool spellings in supported response/event shapes. */
  export function restoreToolNames(payload, map) {
    if (!map?.size || !payload) return payload;
-@@ -455,11 +473,49 @@ export function restoreToolNames(payload, map) {
+@@ -563,11 +581,49 @@ export function restoreToolNames(payload, map) {
      out[key] = value;
    };
  
@@ -1404,7 +1382,7 @@ index 0e222dec..0dac903c 100644
      }
    }
  
-@@ -467,7 +523,7 @@ export function restoreToolNames(payload, map) {
+@@ -575,7 +631,7 @@ export function restoreToolNames(payload, map) {
    if (Array.isArray(payload.content)) {
      put("content", payload.content.map((block) =>
        block?.type === "tool_use" && typeof block.name === "string" && map.has(block.name)
@@ -1413,7 +1391,7 @@ index 0e222dec..0dac903c 100644
          : block));
    }
  
-@@ -483,7 +539,7 @@ export function restoreToolNames(payload, map) {
+@@ -591,7 +647,7 @@ export function restoreToolNames(payload, map) {
            const name = call?.function?.name;
            if (typeof name === "string" && map.has(name)) {
              changed = true;
@@ -1422,7 +1400,7 @@ index 0e222dec..0dac903c 100644
            }
            return call;
          });
-@@ -493,18 +549,49 @@ export function restoreToolNames(payload, map) {
+@@ -601,17 +657,47 @@ export function restoreToolNames(payload, map) {
      }));
    }
  
@@ -1447,20 +1425,20 @@ index 0e222dec..0dac903c 100644
 +    }
 +  }
 +
-   // OpenAI Responses final JSON body.
-   if (Array.isArray(payload.output)) {
-     put("output", payload.output.map((item) =>
--      item?.type === "function_call" && typeof item.name === "string" && map.has(item.name)
--        ? { ...item, name: map.get(item.name) }
-+      (item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) && typeof item.name === "string"
-+        ? restoreResponsesItem(item)
-         : item));
+   // Responses may be raw SSE data or an {event, data} envelope from the translator.
+   if (!payload.type && payload.event && payload.data?.type) {
+     const data = restoreToolNames(payload.data, map);
+     if (data !== payload.data) put("data", data);
    }
- 
-   // OpenAI Responses SSE events such as response.output_item.added/done.
-   const item = payload.item;
--  if (item?.type === "function_call" && typeof item.name === "string" && map.has(item.name)) {
--    put("item", { ...item, name: map.get(item.name) });
+-  const restoreItem = (item) => isResponseCall(item) ? renameTool(item, map) : item;
+-  const item = restoreItem(payload.item);
+-  if (item !== payload.item) put("item", item);
+-  if (Array.isArray(payload.output)) put("output", payload.output.map(restoreItem));
+-  if (Array.isArray(payload.response?.output)) {
+-    put("response", { ...payload.response, output: payload.response.output.map(restoreItem) });
++
++  // OpenAI Responses SSE events such as response.output_item.added/done.
++  const item = payload.item;
 +  if ((item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) && typeof item.name === "string") {
 +    const restored = restoreResponsesItem(item);
 +    if (restored !== item) put("item", restored);
@@ -1477,7 +1455,7 @@ index 0e222dec..0dac903c 100644
  
    return out;
 diff --git a/open-sse/utils/responsesStreamHelpers.js b/open-sse/utils/responsesStreamHelpers.js
-index eaacdcd0..6a1e94c2 100644
+index eaacdcd..6a1e94c 100644
 --- a/open-sse/utils/responsesStreamHelpers.js
 +++ b/open-sse/utils/responsesStreamHelpers.js
 @@ -7,6 +7,7 @@ const OPENAI_RESPONSES_TERMINAL_EVENTS = new Set([
@@ -1498,7 +1476,7 @@ index eaacdcd0..6a1e94c2 100644
  
  const sharedEncoder = new TextEncoder();
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 8eef715b..1e0b8e50 100644
+index 8eef715..1e0b8e5 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -417,7 +417,7 @@ export function createSSEStream(options = {}) {
@@ -1511,7 +1489,7 @@ index 8eef715b..1e0b8e50 100644
            controller.enqueue(sharedEncoder.encode(output));
            currentOpenAIResponsesEvent = null;
 diff --git a/tests/unit/cli-connect.test.js b/tests/unit/cli-connect.test.js
-index 3695a4b6..7da8ede2 100644
+index 3695a4b..7da8ede 100644
 --- a/tests/unit/cli-connect.test.js
 +++ b/tests/unit/cli-connect.test.js
 @@ -194,10 +194,12 @@ describe("connect run()", () => {
@@ -1529,7 +1507,7 @@ index 3695a4b6..7da8ede2 100644
  
 diff --git a/tests/unit/codex-hosted-search-history.test.js b/tests/unit/codex-hosted-search-history.test.js
 new file mode 100644
-index 00000000..2b486faa
+index 0000000..2b486fa
 --- /dev/null
 +++ b/tests/unit/codex-hosted-search-history.test.js
 @@ -0,0 +1,101 @@
@@ -1636,7 +1614,7 @@ index 00000000..2b486faa
 +});
 diff --git a/tests/unit/codex-legacy-item-ids.test.js b/tests/unit/codex-legacy-item-ids.test.js
 new file mode 100644
-index 00000000..46510c3c
+index 0000000..46510c3
 --- /dev/null
 +++ b/tests/unit/codex-legacy-item-ids.test.js
 @@ -0,0 +1,58 @@
@@ -1700,7 +1678,7 @@ index 00000000..46510c3c
 +});
 diff --git a/tests/unit/codex-sse-error-before-output.test.js b/tests/unit/codex-sse-error-before-output.test.js
 new file mode 100644
-index 00000000..ec622c63
+index 0000000..ec622c6
 --- /dev/null
 +++ b/tests/unit/codex-sse-error-before-output.test.js
 @@ -0,0 +1,148 @@
@@ -1854,7 +1832,7 @@ index 00000000..ec622c63
 +});
 diff --git a/tests/unit/kimi-portable-responses-input.test.js b/tests/unit/kimi-portable-responses-input.test.js
 new file mode 100644
-index 00000000..d8a3bb50
+index 0000000..d8a3bb5
 --- /dev/null
 +++ b/tests/unit/kimi-portable-responses-input.test.js
 @@ -0,0 +1,340 @@
@@ -2199,7 +2177,7 @@ index 00000000..d8a3bb50
 +  });
 +});
 diff --git a/tests/unit/kimi-responses-transport.test.js b/tests/unit/kimi-responses-transport.test.js
-index faffc086..4d80dd8f 100644
+index faffc08..4d80dd8 100644
 --- a/tests/unit/kimi-responses-transport.test.js
 +++ b/tests/unit/kimi-responses-transport.test.js
 @@ -3,8 +3,8 @@
@@ -2231,7 +2209,7 @@ index faffc086..4d80dd8f 100644
  });
 diff --git a/tests/unit/openai-responses-agent-messages.test.js b/tests/unit/openai-responses-agent-messages.test.js
 new file mode 100644
-index 00000000..7d6b9cbe
+index 0000000..7d6b9cb
 --- /dev/null
 +++ b/tests/unit/openai-responses-agent-messages.test.js
 @@ -0,0 +1,240 @@
@@ -2477,7 +2455,7 @@ index 00000000..7d6b9cbe
 +});
 diff --git a/tests/unit/openai-responses-incomplete.test.js b/tests/unit/openai-responses-incomplete.test.js
 new file mode 100644
-index 00000000..7a7a2bd9
+index 0000000..7a7a2bd
 --- /dev/null
 +++ b/tests/unit/openai-responses-incomplete.test.js
 @@ -0,0 +1,67 @@
@@ -2549,22 +2527,27 @@ index 00000000..7a7a2bd9
 +  expect(isOpenAIResponsesTerminalEvent(null, { response: { status: "in_progress" } })).toBe(false);
 +});
 diff --git a/tests/unit/openai-responses-namespaces.test.js b/tests/unit/openai-responses-namespaces.test.js
-new file mode 100644
-index 00000000..645f7eb2
---- /dev/null
+index 8e97e08..77e8013 100644
+--- a/tests/unit/openai-responses-namespaces.test.js
 +++ b/tests/unit/openai-responses-namespaces.test.js
-@@ -0,0 +1,444 @@
-+import { describe, expect, it } from "vitest";
-+import "../translator/registerAll.js";
-+import { translateRequest } from "../../open-sse/translator/index.js";
-+import { FORMATS } from "../../open-sse/translator/formats.js";
+@@ -189,3 +189,452 @@ describe("Codex namespace responses", () => {
+     }
+   });
+ });
++
 +import { RESPONSES_ITEM } from "../../open-sse/translator/schema/index.js";
++
 +import { openaiResponsesToOpenAIRequest } from "../../open-sse/translator/request/openai-responses.js";
++
 +import { restoreToolNames } from "../../open-sse/utils/opencodeFingerprint.js";
++
 +import { createSSETransformStreamWithLogger } from "../../open-sse/utils/stream.js";
-+import { translateNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
++
 +import { filterUsageForFormat } from "../../open-sse/utils/usageTracking.js";
++
 +import { preparePortableCollaboration } from "../../open-sse/translator/concerns/portableCollaboration.js";
++
++{
 +
 +const schema = { type: "object", properties: { title: { type: "string" }, count: { type: "integer" } }, required: ["title", "count"], additionalProperties: false };
 +const leaf = () => ({ type: "function", name: "read", description: "Read the selected record.", parameters: schema });
@@ -2998,9 +2981,11 @@ index 00000000..645f7eb2
 +    expect(restored.output[1]).toMatchObject({ name: "spawn_agent", namespace: "collaboration" });
 +  });
 +});
++
++}
 diff --git a/tests/unit/openai-responses-web-search.test.js b/tests/unit/openai-responses-web-search.test.js
 new file mode 100644
-index 00000000..32e97091
+index 0000000..32e9709
 --- /dev/null
 +++ b/tests/unit/openai-responses-web-search.test.js
 @@ -0,0 +1,463 @@
@@ -3468,7 +3453,7 @@ index 00000000..32e97091
 +  });
 +});
 diff --git a/tests/unit/opencode-go-transport-routing.test.js b/tests/unit/opencode-go-transport-routing.test.js
-index 8b67ad49..8f3d0a6b 100644
+index 8b67ad4..8f3d0a6 100644
 --- a/tests/unit/opencode-go-transport-routing.test.js
 +++ b/tests/unit/opencode-go-transport-routing.test.js
 @@ -10,8 +10,8 @@
@@ -3566,7 +3551,7 @@ index 8b67ad49..8f3d0a6b 100644
  
 diff --git a/tests/unit/responses-output-index.test.js b/tests/unit/responses-output-index.test.js
 new file mode 100644
-index 00000000..f5b8bfdb
+index 0000000..f5b8bfd
 --- /dev/null
 +++ b/tests/unit/responses-output-index.test.js
 @@ -0,0 +1,78 @@
@@ -3650,7 +3635,7 @@ index 00000000..f5b8bfdb
 +});
 diff --git a/tests/unit/responses-reasoning-wire.test.js b/tests/unit/responses-reasoning-wire.test.js
 new file mode 100644
-index 00000000..40cd5125
+index 0000000..40cd512
 --- /dev/null
 +++ b/tests/unit/responses-reasoning-wire.test.js
 @@ -0,0 +1,414 @@
@@ -4070,7 +4055,7 @@ index 00000000..40cd5125
 +});
 diff --git a/tests/unit/responses-thinking-option-preservation.test.js b/tests/unit/responses-thinking-option-preservation.test.js
 new file mode 100644
-index 00000000..19b385e7
+index 0000000..19b385e
 --- /dev/null
 +++ b/tests/unit/responses-thinking-option-preservation.test.js
 @@ -0,0 +1,71 @@
@@ -4147,7 +4132,7 @@ index 00000000..19b385e7
 +});
 diff --git a/tests/unit/target-format-transport.test.js b/tests/unit/target-format-transport.test.js
 new file mode 100644
-index 00000000..5dacdb8b
+index 0000000..5dacdb8
 --- /dev/null
 +++ b/tests/unit/target-format-transport.test.js
 @@ -0,0 +1,317 @@
@@ -4470,7 +4455,7 @@ index 00000000..5dacdb8b
 +});
 diff --git a/tests/unit/undeclared-responses-sse.test.js b/tests/unit/undeclared-responses-sse.test.js
 new file mode 100644
-index 00000000..8a0e19b6
+index 0000000..8a0e19b
 --- /dev/null
 +++ b/tests/unit/undeclared-responses-sse.test.js
 @@ -0,0 +1,206 @@

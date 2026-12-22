@@ -5,15 +5,14 @@ Subject: [PATCH 26/26] Derive Kiro cache reads from charged credits
 
 Kiro reports credits but no cache tokens. Estimate cache_read_input_tokens for calibrated models from the measured credit rates, and keep Claude input_tokens exclusive of cached tokens.
 ---
- open-sse/executors/kiro.js                    | 25 +++++
- .../translator/response/kiro-to-claude.js     | 36 +++-----
- tests/unit/kiro-credit-cache.test.js          | 91 +++++++++++++++++++
- .../kiro-usage-and-tool-integrity.test.js     |  6 +-
+ open-sse/executors/kiro.js                       | 25 +++++++
+ open-sse/translator/response/kiro-to-claude.js   | 36 ++++------
+ tests/unit/kiro-credit-cache.test.js             | 91 ++++++++++++++++++++++++
+ tests/unit/kiro-usage-and-tool-integrity.test.js |  6 +-
  4 files changed, 134 insertions(+), 24 deletions(-)
- create mode 100644 tests/unit/kiro-credit-cache.test.js
 
 diff --git a/open-sse/executors/kiro.js b/open-sse/executors/kiro.js
-index a7479eb4..540b060d 100644
+index a7479eb..540b060 100644
 --- a/open-sse/executors/kiro.js
 +++ b/open-sse/executors/kiro.js
 @@ -45,6 +45,29 @@ const KIRO_EVENT_TYPES = new Set([
@@ -56,7 +55,7 @@ index a7479eb4..540b060d 100644
          ? "length"
          : state.hasToolCalls
 diff --git a/open-sse/translator/response/kiro-to-claude.js b/open-sse/translator/response/kiro-to-claude.js
-index eeccab0e..1d439f50 100644
+index eeccab0..1d439f5 100644
 --- a/open-sse/translator/response/kiro-to-claude.js
 +++ b/open-sse/translator/response/kiro-to-claude.js
 @@ -74,6 +74,19 @@ function convertFinishReason(reason) {
@@ -118,7 +117,7 @@ index eeccab0e..1d439f50 100644
  
 diff --git a/tests/unit/kiro-credit-cache.test.js b/tests/unit/kiro-credit-cache.test.js
 new file mode 100644
-index 00000000..e3fea516
+index 0000000..e3fea51
 --- /dev/null
 +++ b/tests/unit/kiro-credit-cache.test.js
 @@ -0,0 +1,91 @@
@@ -214,7 +213,7 @@ index 00000000..e3fea516
 +  });
 +});
 diff --git a/tests/unit/kiro-usage-and-tool-integrity.test.js b/tests/unit/kiro-usage-and-tool-integrity.test.js
-index 94908b5f..4ced4e24 100644
+index 94908b5..4ced4e2 100644
 --- a/tests/unit/kiro-usage-and-tool-integrity.test.js
 +++ b/tests/unit/kiro-usage-and-tool-integrity.test.js
 @@ -294,7 +294,7 @@ describe("D: cache tokens survive the kiro -> claude translation", () => {

@@ -7,15 +7,15 @@ Meta Responses streams spell integral values for schema type "number" as 30000.0
 
 Canonicalize only complete zero fractions in complete Muse function arguments, preserving strings, real fractions, malformed fragments and custom-tool freeform input.
 ---
- .../handlers/chatCore/nonStreamingHandler.js  |  7 +-
- .../handlers/chatCore/sseToJsonHandler.js     |  5 +-
- open-sse/utils/museCloaking.js                | 79 +++++++++++++++++++
- open-sse/utils/stream.js                      | 17 +++-
- tests/unit/muse-cloaking.test.js              | 68 +++++++++++++++-
+ open-sse/handlers/chatCore/nonStreamingHandler.js |  7 +-
+ open-sse/handlers/chatCore/sseToJsonHandler.js    |  5 +-
+ open-sse/utils/museCloaking.js                    | 79 +++++++++++++++++++++++
+ open-sse/utils/stream.js                          | 17 +++--
+ tests/unit/muse-cloaking.test.js                  | 68 ++++++++++++++++++-
  5 files changed, 164 insertions(+), 12 deletions(-)
 
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index cdab16d2..d7207cde 100644
+index 951bcb7..f253e21 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -14,7 +14,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
@@ -27,21 +27,21 @@ index cdab16d2..d7207cde 100644
  import { ROLE, RESPONSES_ITEM, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
  import { storeGeminiTurnSignature, storeGeminiThoughtSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
  import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
-@@ -382,9 +382,10 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+@@ -354,9 +354,10 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
    if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
  
 +  const translationInput = provider === "muse" ? normalizeMuseFunctionCallArguments(responseBody) : responseBody;
    const translatedResponse = needsTranslation(targetFormat, sourceFormat)
--    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, credentials?._geminiTurnScope, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId)
+-    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, toolNameMap, credentials?._geminiTurnScope, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId)
 -    : responseBody;
-+    ? translateNonStreamingResponse(translationInput, targetFormat, sourceFormat, customToolNames, credentials?._geminiTurnScope, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId)
++    ? translateNonStreamingResponse(translationInput, targetFormat, sourceFormat, customToolNames, toolNameMap, credentials?._geminiTurnScope, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId)
 +    : translationInput;
    const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
    // Responses-format translation produces a `object:"response"` body with no
    // `choices`; skip the Chat-Completions-specific post-processing below for it.
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index 21542cba..65728191 100644
+index 4f35ba6..554856a 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -1,6 +1,6 @@
@@ -52,7 +52,7 @@ index 21542cba..65728191 100644
  import { createErrorResult } from "../../utils/error.js";
  import { HTTP_STATUS } from "../../config/runtimeConfig.js";
  import { ResponsesJsonIdleTimeoutError } from "../../utils/responsesJsonIdleTimeout.js";
-@@ -213,7 +213,8 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -188,7 +188,8 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
    const isCodexResponsesApi = isResponsesProvider(provider) || targetFormat === FORMATS.OPENAI_RESPONSES;
    if (isCodexResponsesApi) {
      try {
@@ -63,7 +63,7 @@ index 21542cba..65728191 100644
          const checkpoints = jsonResponse.output.filter(item => item?.type === RESPONSES_ITEM.COMPACTION);
          if (jsonResponse.status !== "completed" || checkpoints.length !== 1
 diff --git a/open-sse/utils/museCloaking.js b/open-sse/utils/museCloaking.js
-index 0f44de36..ce6c3977 100644
+index 0f44de3..ce6c397 100644
 --- a/open-sse/utils/museCloaking.js
 +++ b/open-sse/utils/museCloaking.js
 @@ -272,6 +272,85 @@ export function extractMuseCustomInput(argumentsText) {
@@ -153,7 +153,7 @@ index 0f44de36..ce6c3977 100644
  export function isMuseCustomToolCall(item, customToolNames) {
    if (item?.type !== RESPONSES_ITEM.FUNCTION_CALL || typeof item.name !== "string") return false;
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 00c38a1e..fe3722ff 100644
+index 00c38a1..fe3722f 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -11,7 +11,7 @@ import {
@@ -210,7 +210,7 @@ index 00c38a1e..fe3722ff 100644
          // Responses API same-format passthrough: preserve event framing + track terminal state
          const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;
 diff --git a/tests/unit/muse-cloaking.test.js b/tests/unit/muse-cloaking.test.js
-index 0ba6c9df..159de31a 100644
+index 0ba6c9d..159de31 100644
 --- a/tests/unit/muse-cloaking.test.js
 +++ b/tests/unit/muse-cloaking.test.js
 @@ -24,7 +24,7 @@ import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/non

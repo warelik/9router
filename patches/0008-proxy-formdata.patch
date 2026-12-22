@@ -9,13 +9,12 @@ Previous carriers in overlay a97b678d:
 
 The historical migration source and cutoff are recorded in patches/source.json.
 ---
- open-sse/utils/proxyFetch.js                  |  44 +++++++-
- .../unit/proxy-fetch-formdata-compat.test.js  | 100 ++++++++++++++++++
+ open-sse/utils/proxyFetch.js                   |  44 ++++++++++-
+ tests/unit/proxy-fetch-formdata-compat.test.js | 100 +++++++++++++++++++++++++
  2 files changed, 141 insertions(+), 3 deletions(-)
- create mode 100644 tests/unit/proxy-fetch-formdata-compat.test.js
 
 diff --git a/open-sse/utils/proxyFetch.js b/open-sse/utils/proxyFetch.js
-index 36eb3bcf..4b620e5b 100644
+index 36eb3bc..4b620e5 100644
 --- a/open-sse/utils/proxyFetch.js
 +++ b/open-sse/utils/proxyFetch.js
 @@ -38,10 +38,48 @@ export function isStaleSocketError(error) {
@@ -72,7 +71,7 @@ index 36eb3bcf..4b620e5b 100644
  // ─── TLS fingerprinting via got-scraping (browser-like JA3) ───────────────
 diff --git a/tests/unit/proxy-fetch-formdata-compat.test.js b/tests/unit/proxy-fetch-formdata-compat.test.js
 new file mode 100644
-index 00000000..3ca1768a
+index 0000000..3ca1768
 --- /dev/null
 +++ b/tests/unit/proxy-fetch-formdata-compat.test.js
 @@ -0,0 +1,100 @@

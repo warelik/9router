@@ -10,29 +10,25 @@ Previous carriers in overlay a97b678d:
 
 The historical migration source and cutoff are recorded in patches/source.json.
 ---
- open-sse/config/errorConfig.js                |  14 +
- open-sse/config/runtimeConfig.js              |  34 +-
- open-sse/services/accountFallback.js          |  18 +-
- open-sse/services/combo.js                    |  84 +++-
- open-sse/services/emptyFailover.js            |  25 ++
- .../translator/concerns/thinkingUnified.js    |  91 +++-
- src/app/api/v1beta/models/[...path]/route.js  |  27 +-
- src/sse/handlers/chat.js                      | 113 +++--
- src/sse/services/auth.js                      |  44 +-
- src/sse/services/keyAccess.js                 |  18 +-
- src/sse/services/model.js                     |  22 +-
- tests/unit/account-cooldown-division.test.js  |  45 ++
- tests/unit/combo-hold-deadline.test.js        |  88 ++++
- tests/unit/combo-transient-no-sleep.test.js   |  63 +++
- tests/unit/gemini-native-combo-effort.test.js | 396 ++++++++++++++++++
- 15 files changed, 1018 insertions(+), 64 deletions(-)
- create mode 100644 tests/unit/account-cooldown-division.test.js
- create mode 100644 tests/unit/combo-hold-deadline.test.js
- create mode 100644 tests/unit/combo-transient-no-sleep.test.js
- create mode 100644 tests/unit/gemini-native-combo-effort.test.js
+ open-sse/config/errorConfig.js                  |  14 +
+ open-sse/config/runtimeConfig.js                |  34 +-
+ open-sse/services/accountFallback.js            |  18 +-
+ open-sse/services/combo.js                      |  84 ++++-
+ open-sse/services/emptyFailover.js              |  25 ++
+ open-sse/translator/concerns/thinkingUnified.js |  91 +++++-
+ src/app/api/v1beta/models/[...path]/route.js    |  27 +-
+ src/sse/handlers/chat.js                        |  63 +++-
+ src/sse/services/auth.js                        |  44 ++-
+ src/sse/services/keyAccess.js                   |  18 +-
+ src/sse/services/model.js                       |  22 +-
+ tests/unit/account-cooldown-division.test.js    |  45 +++
+ tests/unit/combo-hold-deadline.test.js          |  88 ++++++
+ tests/unit/combo-transient-no-sleep.test.js     |  63 ++++
+ tests/unit/gemini-native-combo-effort.test.js   | 396 ++++++++++++++++++++++++
+ 15 files changed, 985 insertions(+), 47 deletions(-)
 
 diff --git a/open-sse/config/errorConfig.js b/open-sse/config/errorConfig.js
-index 032be6ce..88ac5ead 100644
+index 032be6c..88ac5ea 100644
 --- a/open-sse/config/errorConfig.js
 +++ b/open-sse/config/errorConfig.js
 @@ -36,6 +36,14 @@ export const BACKOFF_CONFIG = {
@@ -64,10 +60,10 @@ index 032be6ce..88ac5ead 100644
  
  // Backward compat: COOLDOWN_MS object (used by index.js re-export)
 diff --git a/open-sse/config/runtimeConfig.js b/open-sse/config/runtimeConfig.js
-index b4b48b6e..13a42230 100644
+index 535fc5a..53d2c41 100644
 --- a/open-sse/config/runtimeConfig.js
 +++ b/open-sse/config/runtimeConfig.js
-@@ -172,13 +172,41 @@ export const RETRY_CONFIG = {
+@@ -187,13 +187,41 @@ export const RETRY_CONFIG = {
  
  // Default retry config by status code: { attempts, delayMs }
  // Backward compat: if value is a number, treated as attempts with RETRY_CONFIG.delayMs
@@ -113,7 +109,7 @@ index b4b48b6e..13a42230 100644
  export function resolveRetryEntry(entry) {
    if (entry == null) return { attempts: 0, delayMs: RETRY_CONFIG.delayMs };
 diff --git a/open-sse/services/accountFallback.js b/open-sse/services/accountFallback.js
-index 2e3987f7..d9a0c3b1 100644
+index 2e3987f..d9a0c3b 100644
 --- a/open-sse/services/accountFallback.js
 +++ b/open-sse/services/accountFallback.js
 @@ -1,4 +1,4 @@
@@ -171,7 +167,7 @@ index 2e3987f7..d9a0c3b1 100644
  
  /**
 diff --git a/open-sse/services/combo.js b/open-sse/services/combo.js
-index 6e5f8099..d87f5231 100644
+index b0fb892..c648fe0 100644
 --- a/open-sse/services/combo.js
 +++ b/open-sse/services/combo.js
 @@ -4,6 +4,7 @@
@@ -180,9 +176,9 @@ index 6e5f8099..d87f5231 100644
  import { classifyClaudeError } from "../utils/claudeCloaking.js";
 +import { COMBO_MODEL_WAIT_MS } from "../config/runtimeConfig.js";
  import { unavailableResponse } from "../utils/error.js";
- import { getCapabilitiesForModel } from "../providers/capabilities.js";
+ import { CAPABILITY_TIER, createCapabilityRanker } from "./capacityAdapter.js";
  import { parseModel } from "./model.js";
-@@ -331,6 +332,30 @@ export function isZeroContentResponse(data) {
+@@ -338,6 +339,30 @@ export function isZeroContentResponse(data) {
      }
    }
  
@@ -213,7 +209,7 @@ index 6e5f8099..d87f5231 100644
    return false;
  }
  
-@@ -352,6 +377,16 @@ export function isZeroContentResponse(data) {
+@@ -362,6 +387,16 @@ export function isZeroContentResponse(data) {
   * @param {Function|null} [options.resolveSmartChoice=null] - Smart router resolver callback: (body, models) => Promise<{ choice, probabilities, confidence } | null>
   * @returns {Promise<Response>}
   */
@@ -230,7 +226,7 @@ index 6e5f8099..d87f5231 100644
  export async function handleComboChat({
    body,
    models,
-@@ -366,7 +401,12 @@ export async function handleComboChat({
+@@ -379,7 +414,12 @@ export async function handleComboChat({
    sessionSticky = true,
    confidenceThreshold = 0.8,
    resolveSmartChoice = null,
@@ -243,22 +239,22 @@ index 6e5f8099..d87f5231 100644
    let rotatedModels = models;
    let activeStickyModel = null;
  
-@@ -474,7 +514,13 @@ export async function handleComboChat({
-     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
+@@ -498,7 +538,13 @@ export async function handleComboChat({
+     log.info("COMBO", `Trying model ${i + 1}/${attempts.length}: ${modelStr}`);
  
      try {
--      const result = await handleSingleModel(body, modelStr);
+-      const result = defer ? await run(body, modelStr, defer) : await run(body, modelStr);
 +      // Within the overall wait deadline each member gets a bounded share, so
 +      // one exhausted provider cannot starve the remaining members; the pass
 +      // loop below keeps cycling until the deadline itself expires.
 +      const holdMs = holdDeadlineAt
 +        ? Math.max(0, Math.min(COMBO_MODEL_WAIT_MS, holdDeadlineAt - Date.now()))
 +        : undefined;
-+      const result = await handleSingleModel(body, modelStr, holdMs);
++      const result = await run(body, modelStr, defer, holdMs);
        
        // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
        // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
-@@ -603,22 +649,19 @@ export async function handleComboChat({
+@@ -622,32 +668,45 @@ export async function handleComboChat({
        // request-scoped fault must not evict a healthy account from rotation).
        if (requestScoped) {
          log.warn("COMBO", `Model ${modelStr} rejected the request (${result.status}), trying next`, { status: result.status });
@@ -287,10 +283,9 @@ index 6e5f8099..d87f5231 100644
        lastError = errorText || String(result.status);
        if (!lastStatus) lastStatus = result.status;
        log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
-@@ -627,10 +670,26 @@ export async function handleComboChat({
-       if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-         clearStickyComboSession(comboName, sessionId);
-       }
+     } catch (error) {
+       // Catch unexpected exceptions to ensure fallback continues
+       onFailure?.(modelStr);
 +      sawAccountFailure = true;
        lastError = error.message || String(error);
        if (!lastStatus) lastStatus = 500;
@@ -314,7 +309,7 @@ index 6e5f8099..d87f5231 100644
    }
  
    // At least one member rejected the request itself. Hand back that member's own
-@@ -648,7 +707,10 @@ export async function handleComboChat({
+@@ -665,7 +724,10 @@ export async function handleComboChat({
    // the request itself is invalid, but here the providers are simply unavailable
    // or have no active credentials. 503 is more accurate and retryable by clients.
    const allDisabled = lastError && lastError.toLowerCase().includes("no credentials");
@@ -327,7 +322,7 @@ index 6e5f8099..d87f5231 100644
  
    if (earliestRetryAfter) {
 diff --git a/open-sse/services/emptyFailover.js b/open-sse/services/emptyFailover.js
-index 5e8d1646..bc5ea7b7 100644
+index 5e8d164..bc5ea7b 100644
 --- a/open-sse/services/emptyFailover.js
 +++ b/open-sse/services/emptyFailover.js
 @@ -108,9 +108,34 @@ function inspectResponsesEvent(obj) {
@@ -366,10 +361,10 @@ index 5e8d1646..bc5ea7b7 100644
      return parsed.type.startsWith(RESPONSES_EVENT_PREFIX) ? inspectResponsesEvent(parsed) : inspectClaudeEvent(parsed);
    }
 diff --git a/open-sse/translator/concerns/thinkingUnified.js b/open-sse/translator/concerns/thinkingUnified.js
-index fd0d00b3..2e6de5c1 100644
+index fff694d..6ff7890 100644
 --- a/open-sse/translator/concerns/thinkingUnified.js
 +++ b/open-sse/translator/concerns/thinkingUnified.js
-@@ -47,6 +47,63 @@ export function parseSuffix(model) {
+@@ -48,6 +48,63 @@ export function parseSuffix(model) {
    return { cleanModel, override: null };
  }
  
@@ -433,7 +428,7 @@ index fd0d00b3..2e6de5c1 100644
  // Extract unified thinking intent from a request body (post-translation, mixed shapes).
  // Returns { mode, budget?, level? } or null when no thinking intent present.
  export function extractThinking(body) {
-@@ -82,10 +139,13 @@ export function extractThinking(body) {
+@@ -83,10 +140,13 @@ export function extractThinking(body) {
    }
  
    // Gemini shape (top-level, generationConfig, or request envelope)
@@ -450,7 +445,7 @@ index fd0d00b3..2e6de5c1 100644
      if (Number.isFinite(tb)) {
        if (tb === 0) return { mode: "none" };
        if (tb < 0) return { mode: "auto" };
-@@ -506,13 +566,26 @@ export function applyNativeGeminiThinking(model, body, provider, providerThinkin
+@@ -522,13 +582,26 @@ export function applyNativeGeminiThinking(model, body, provider, providerThinkin
    const thinkingKey = generation.thinking_config ? "thinking_config" : "thinkingConfig";
    const clientThinking = generation[thinkingKey] || {};
    const explicit = NATIVE_GEMINI_THINKING_KEYS.some(key => Object.hasOwn(clientThinking, key));
@@ -484,7 +479,7 @@ index fd0d00b3..2e6de5c1 100644
    // Reuse the capability-aware mapping, without its translated-request output
    // floor or its replacement of client-native options such as includeThoughts.
 diff --git a/src/app/api/v1beta/models/[...path]/route.js b/src/app/api/v1beta/models/[...path]/route.js
-index 203cac04..c893640d 100644
+index 203cac0..c893640 100644
 --- a/src/app/api/v1beta/models/[...path]/route.js
 +++ b/src/app/api/v1beta/models/[...path]/route.js
 @@ -29,6 +29,30 @@ async function ensureInitialized() {
@@ -529,19 +524,19 @@ index 203cac04..c893640d 100644
      // Keep the native request intact. The shared handler selects translation
      // only when the chosen provider speaks a different wire format.
 diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
-index 02635145..f48ebc6c 100644
+index ba6e613..3a11fc3 100644
 --- a/src/sse/handlers/chat.js
 +++ b/src/sse/handlers/chat.js
-@@ -22,7 +22,7 @@ import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
- import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
- import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
+@@ -26,7 +26,7 @@ import {
+   createCapabilityRanker, CAPABILITY_TIER,
+ } from "open-sse/services/capacityAdapter.js";
  import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 -import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 +import { HTTP_STATUS, ACCOUNT_WAIT_DEADLINE_MS } from "open-sse/config/runtimeConfig.js";
  import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
  import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
  import * as log from "../utils/logger.js";
-@@ -92,6 +92,7 @@ async function responseErrorForClient(response, options, fallbackMessage = "Requ
+@@ -96,6 +96,7 @@ async function responseErrorForClient(response, options, fallbackMessage = "Requ
    let message = fallbackMessage;
    try {
      const body = await response.clone().json();
@@ -549,7 +544,7 @@ index 02635145..f48ebc6c 100644
      if (typeof body?.error?.message === "string" && body.error.message) message = body.error.message;
    } catch { /* Keep the caller's bounded fallback message. */ }
    return nativeGeminiErrorResponse(response.status, message, response.headers);
-@@ -102,6 +103,38 @@ function chatCoreErrorResponse(result, options) {
+@@ -106,6 +107,38 @@ function chatCoreErrorResponse(result, options) {
    return nativeGeminiErrorResponse(result.status, result.error, result.response?.headers);
  }
  
@@ -588,7 +583,7 @@ index 02635145..f48ebc6c 100644
  /**
   * Handle chat completion request
   * Supports: OpenAI, Claude, Gemini, OpenAI Responses API formats
-@@ -199,6 +232,13 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+@@ -203,6 +236,13 @@ export async function handleChat(request, clientRawRequest = null, options = {})
    }
    options = { ...options, serverPartsTenant };
  
@@ -602,165 +597,70 @@ index 02635145..f48ebc6c 100644
    if (!originalModel) {
      log.warn("CHAT", "Missing model");
      return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Missing model", options);
-@@ -228,16 +268,21 @@ export async function handleChat(request, clientRawRequest = null, options = {})
-   // Check if model is a combo (has multiple models with fallback)
+@@ -229,7 +269,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+ 
+   const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, options };
    const comboModels = await getComboModels(modelStr);
-   if (comboModels) {
-+    // Resolve outer combo name + recognized thinking suffix so strategies and
-+    // member effort honor the "(effort)" written on the combo name.
-+    const comboInfo = await getModelInfo(modelStr);
-+    const { comboName, comboSuffix } = resolveComboInvocation(modelStr, comboInfo);
-     // Check for combo-specific strategy first, fallback to global
-     const comboStrategies = settings.comboStrategies || {};
--    const comboSpecificStrategy = comboStrategies[modelStr]?.fallbackStrategy;
-+    const comboCfgTop = comboStrategies[comboName] || comboStrategies[modelStr] || {};
-+    const comboSpecificStrategy = comboCfgTop.fallbackStrategy;
-     const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
-     const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(comboModels, requiredCapabilities, settings), comboModels);
-     const adapterAdded = augmentedModels.filter((m) => !comboModels.includes(m));
- 
-     if (comboStrategy === "fusion") {
-       log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: fusion)`);
--      return handleFusionChat({
-+      return responseErrorForClient(await handleFusionChat({
-         body,
-         models: comboModels,
-         handleSingleModel: (b, m, isPanel) => {
-@@ -246,27 +291,35 @@ export async function handleChat(request, clientRawRequest = null, options = {})
-             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-             cleanRawReq = { ...clientRawRequest, body: cleanBody };
-           }
--          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, options);
-+          return handleSingleModelChat(b, applyComboThinkingSuffix(m, comboSuffix), cleanRawReq, request, apiKey, null, options);
-         },
-         log,
--        comboName: modelStr,
--        judgeModel: comboStrategies[modelStr]?.judgeModel,
--        tuning: comboStrategies[modelStr]?.fusionTuning,
--      });
-+        comboName,
-+        judgeModel: comboCfgTop.judgeModel,
-+        tuning: comboCfgTop.fusionTuning,
-+      }), options, "All combo models unavailable");
-     }
- 
-     const comboStickyLimit = settings.comboStickyRoundRobinLimit;
--    const comboCfg = comboStrategies[modelStr] || {};
-+    const comboCfg = comboCfgTop;
-     log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
--    return handleComboChat({
-+    return responseErrorForClient(await handleComboChat({
-       body,
-       models: augmentedModels,
-       handleSingleModel: withCapacityAdapterStripping(
--        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
-+        (b, m) => handleSingleModelChat(
-+          b,
-+          adapterAdded.includes(m) ? m : applyComboThinkingSuffix(m, comboSuffix),
-+          clientRawRequest,
-+          request,
-+          apiKey,
-+          null,
-+          options
-+        ),
-         adapterAdded
-       ),
-       log,
--      comboName: modelStr,
-+      comboName,
-       comboStrategy,
-       comboStickyLimit,
-       sessionId,
-@@ -281,7 +334,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
-             log,
-           })
-         : null,
--    });
-+    }), options, "All combo models unavailable");
-   }
+-  if (comboModels) return handleChatCombo(body, modelStr, comboModels, context);
++  if (comboModels) return handleChatCombo(body, modelStr, comboModels, { ...context, comboResolvedName: (await getModelInfo(modelStr)).model });
  
    // Single model request — may still switch to a capacity-adapter model if the
-@@ -316,10 +369,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+   // target lacks a capability the request needs (e.g. no vision, request has an image).
+@@ -262,7 +302,8 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
+   const members = comboModels.filter((m) => typeof m === "string" && m && !path.has(m));
+   if (!members.length) return errorResponse(HTTP_STATUS.BAD_REQUEST, "No reachable combo members");
+ 
+-  const comboCfg = settings.comboStrategies?.[modelStr] || {};
++  const { comboName, comboSuffix } = resolveComboInvocation(modelStr, { model: context.comboResolvedName });
++  const comboCfg = settings.comboStrategies?.[comboName] || settings.comboStrategies?.[modelStr] || {};
+   const comboStrategy = comboCfg.fallbackStrategy || settings.comboStrategy || "fallback";
+   const required = detectRequiredCapabilities(body);
+   let comboLookup = context.comboLookup;
+@@ -290,9 +331,10 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
+           const next = deferUnsupported && deferred.has(m)
+             ? { ...child, deferUnsupported: (attempts) => deferred.set(m, attempts) }
+             : child;
+-          if (!isPanel || !clientRawRequest) return handleSingleModelChat(b, m, next);
++          const member = applyComboThinkingSuffix(m, comboSuffix);
++          if (!isPanel || !clientRawRequest) return handleSingleModelChat(b, member, next);
+           const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
+-          return handleSingleModelChat(b, m, { ...next, clientRawRequest: { ...clientRawRequest, body: cleanBody } });
++          return handleSingleModelChat(b, member, { ...next, clientRawRequest: { ...clientRawRequest, body: cleanBody } });
+         },
+         log,
+         comboName: modelStr,
+@@ -321,13 +363,18 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
+   log.info("CHAT", `Combo "${modelStr}" with ${models.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+   return handleComboChat({
+     body, models, comboLookup, capabilityRank, deferUnsupported,
++    holdDeadlineAt: options.holdUntil,
++    clientSignal: context.request?.signal,
+     nativeResponseProjection: isNativeGeminiRequest(options) ? getNativeGeminiResponseProjection(clientRawRequest) : null,
+     handleSingleModel: withCapacityAdapterStripping(
+-      (b, m, defer) => handleSingleModelChat(b, m, defer ? { ...child, deferUnsupported: defer } : child),
++      (b, m, defer, holdMs) => handleSingleModelChat(
++        b, adapterAdded.includes(m) ? m : applyComboThinkingSuffix(m, comboSuffix),
++        { ...child, deferUnsupported: defer || null, options: { ...options, holdForMs: holdMs } },
++      ),
+       adapterAdded
+     ),
+     log,
+-    comboName: modelStr,
++    comboName,
+     comboStrategy,
+     comboStickyLimit,
+     sessionId,
+@@ -349,7 +396,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+   const modelInfo = await getModelInfo(modelStr);
    if (!modelInfo.provider) {
      const comboModels = await getComboModels(modelStr);
-     if (comboModels) {
-+      const { comboName, comboSuffix } = resolveComboInvocation(modelStr, modelInfo);
-       const chatSettings = await getSettings();
-       // Check for combo-specific strategy first, fallback to global
-       const comboStrategies = chatSettings.comboStrategies || {};
--      const comboSpecificStrategy = comboStrategies[modelStr]?.fallbackStrategy;
-+      const comboCfgTop = comboStrategies[comboName] || comboStrategies[modelStr] || {};
-+      const comboSpecificStrategy = comboCfgTop.fallbackStrategy;
-       const comboStrategy = comboSpecificStrategy || chatSettings.comboStrategy || "fallback";
-       const requiredCapabilities = detectRequiredCapabilities(body);
-       // Nested combo (a combo member that is itself a combo): the access decision
-@@ -330,7 +385,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
- 
-       if (comboStrategy === "fusion") {
-         log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: fusion)`);
--        return handleFusionChat({
-+        return responseErrorForClient(await handleFusionChat({
-           body,
-           models: comboModels,
-           handleSingleModel: (b, m, isPanel) => {
-@@ -339,29 +394,37 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
-               const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-               cleanRawReq = { ...clientRawRequest, body: cleanBody };
-             }
--            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, options);
-+            return handleSingleModelChat(b, applyComboThinkingSuffix(m, comboSuffix), cleanRawReq, request, apiKey, null, options);
-           },
-           log,
--          comboName: modelStr,
--          judgeModel: comboStrategies[modelStr]?.judgeModel,
--          tuning: comboStrategies[modelStr]?.fusionTuning,
--        });
-+          comboName,
-+          judgeModel: comboCfgTop.judgeModel,
-+          tuning: comboCfgTop.fusionTuning,
-+        }), options, "All combo models unavailable");
-       }
- 
-       const comboStickyLimit = chatSettings.comboStickyRoundRobinLimit;
--      const comboCfg = comboStrategies[modelStr] || {};
-+      const comboCfg = comboCfgTop;
-       const nestedSession = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
-       const nestedSessionId = nestedSession?.sessionId || null;
-       log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
--      return handleComboChat({
-+      return responseErrorForClient(await handleComboChat({
-         body,
-         models: augmentedModels,
-         handleSingleModel: withCapacityAdapterStripping(
--          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
-+          (b, m) => handleSingleModelChat(
-+            b,
-+            adapterAdded.includes(m) ? m : applyComboThinkingSuffix(m, comboSuffix),
-+            clientRawRequest,
-+            request,
-+            apiKey,
-+            null,
-+            options
-+          ),
-           adapterAdded
-         ),
-         log,
--        comboName: modelStr,
-+        comboName,
-         comboStrategy,
-         comboStickyLimit,
-         sessionId: nestedSessionId,
-@@ -376,7 +439,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
-               log,
-             })
-           : null,
--      });
-+      }), options, "All combo models unavailable");
-     }
+-    if (comboModels) return handleChatCombo(body, modelStr, comboModels, context);
++    if (comboModels) return handleChatCombo(body, modelStr, comboModels, { ...context, comboResolvedName: modelInfo.model });
      log.warn("CHAT", "Invalid model format", { model: modelStr });
      return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Invalid model format", options);
+   }
 diff --git a/src/sse/services/auth.js b/src/sse/services/auth.js
-index 8d033df7..4c60b813 100644
+index 8d033df..4c60b81 100644
 --- a/src/sse/services/auth.js
 +++ b/src/sse/services/auth.js
 @@ -3,6 +3,7 @@ import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/con
@@ -850,7 +750,7 @@ index 8d033df7..4c60b813 100644
        authType: connection.authType,
        apiKey: connection.apiKey,
 diff --git a/src/sse/services/keyAccess.js b/src/sse/services/keyAccess.js
-index ef677b3c..79f0d259 100644
+index ef677b3..79f0d25 100644
 --- a/src/sse/services/keyAccess.js
 +++ b/src/sse/services/keyAccess.js
 @@ -31,6 +31,7 @@ import { isKeyExpired, keyLimitStatus, formatLimitAmount } from "@/shared/utils/
@@ -900,7 +800,7 @@ index ef677b3c..79f0d259 100644
  
  /**
 diff --git a/src/sse/services/model.js b/src/sse/services/model.js
-index 5dd25fe6..81d33b92 100644
+index 5dd25fe..81d33b9 100644
 --- a/src/sse/services/model.js
 +++ b/src/sse/services/model.js
 @@ -1,6 +1,7 @@
@@ -958,7 +858,7 @@ index 5dd25fe6..81d33b92 100644
    }
 diff --git a/tests/unit/account-cooldown-division.test.js b/tests/unit/account-cooldown-division.test.js
 new file mode 100644
-index 00000000..b28d72c0
+index 0000000..b28d72c
 --- /dev/null
 +++ b/tests/unit/account-cooldown-division.test.js
 @@ -0,0 +1,45 @@
@@ -1009,7 +909,7 @@ index 00000000..b28d72c0
 +});
 diff --git a/tests/unit/combo-hold-deadline.test.js b/tests/unit/combo-hold-deadline.test.js
 new file mode 100644
-index 00000000..50cd6908
+index 0000000..50cd690
 --- /dev/null
 +++ b/tests/unit/combo-hold-deadline.test.js
 @@ -0,0 +1,88 @@
@@ -1103,7 +1003,7 @@ index 00000000..50cd6908
 +});
 diff --git a/tests/unit/combo-transient-no-sleep.test.js b/tests/unit/combo-transient-no-sleep.test.js
 new file mode 100644
-index 00000000..65a79c80
+index 0000000..65a79c8
 --- /dev/null
 +++ b/tests/unit/combo-transient-no-sleep.test.js
 @@ -0,0 +1,63 @@
@@ -1172,7 +1072,7 @@ index 00000000..65a79c80
 +});
 diff --git a/tests/unit/gemini-native-combo-effort.test.js b/tests/unit/gemini-native-combo-effort.test.js
 new file mode 100644
-index 00000000..db98c127
+index 0000000..db98c12
 --- /dev/null
 +++ b/tests/unit/gemini-native-combo-effort.test.js
 @@ -0,0 +1,396 @@

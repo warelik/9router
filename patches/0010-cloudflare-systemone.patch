@@ -9,14 +9,13 @@ Previous carriers in overlay a97b678d:
 
 The historical migration source and cutoff are recorded in patches/source.json.
 ---
- open-sse/handlers/systemoneCore.js           | 24 ++++--
+ open-sse/handlers/systemoneCore.js           | 24 ++++++--
  open-sse/providers/registry/cloudflare-ai.js |  1 +
- tests/unit/systemone-core.test.js            | 83 ++++++++++++++++++++
+ tests/unit/systemone-core.test.js            | 83 ++++++++++++++++++++++++++++
  3 files changed, 102 insertions(+), 6 deletions(-)
- create mode 100644 tests/unit/systemone-core.test.js
 
 diff --git a/open-sse/handlers/systemoneCore.js b/open-sse/handlers/systemoneCore.js
-index e061ef35..2b019f93 100644
+index e061ef3..2b019f9 100644
 --- a/open-sse/handlers/systemoneCore.js
 +++ b/open-sse/handlers/systemoneCore.js
 @@ -60,8 +60,10 @@ export function buildSystemoneUrl(override, cfg) {
@@ -58,10 +57,10 @@ index e061ef35..2b019f93 100644
  
    if (onRequestSuccess) await onRequestSuccess();
 diff --git a/open-sse/providers/registry/cloudflare-ai.js b/open-sse/providers/registry/cloudflare-ai.js
-index 011fe336..630528fe 100644
+index c4fe27f..1cd6dd6 100644
 --- a/open-sse/providers/registry/cloudflare-ai.js
 +++ b/open-sse/providers/registry/cloudflare-ai.js
-@@ -56,6 +56,7 @@ export default {
+@@ -58,6 +58,7 @@ export default {
      baseUrl: "https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/run/{model}",
      authType: "apikey",
      authHeader: "bearer",
@@ -71,7 +70,7 @@ index 011fe336..630528fe 100644
  };
 diff --git a/tests/unit/systemone-core.test.js b/tests/unit/systemone-core.test.js
 new file mode 100644
-index 00000000..80299c61
+index 0000000..80299c6
 --- /dev/null
 +++ b/tests/unit/systemone-core.test.js
 @@ -0,0 +1,83 @@

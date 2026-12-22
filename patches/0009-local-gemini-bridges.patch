@@ -10,32 +10,27 @@ Previous carriers in overlay a97b678d:
 
 The historical migration source and cutoff are recorded in patches/source.json.
 ---
- open-sse/handlers/chatCore.js                 |   4 +-
- open-sse/providers/registry/aistudio.js       |   8 +-
- .../providers/registry/antigravity2api.js     |  38 +++
- open-sse/providers/registry/gemini-web2api.js |  38 +++
- open-sse/providers/registry/index.js          |   4 +
- open-sse/services/aistudioModels.js           |   7 +-
- open-sse/translator/index.js                  |   3 +
- src/app/api/providers/[id]/models/route.js    |  12 +
- src/app/api/providers/[id]/test/testUtils.js  |   2 +
- src/app/api/providers/validate/route.js       |   2 +
- src/app/api/v1/models/route.js                |  14 +
- src/shared/utils/providerIcon.js              |   3 +
- tests/translator/golden-url-header.test.js    |   4 +-
- tests/unit/antigravity2api-provider.test.js   | 272 ++++++++++++++++
- tests/unit/gemini-web2api-provider.test.js    | 295 ++++++++++++++++++
- 15 files changed, 697 insertions(+), 9 deletions(-)
- create mode 100644 open-sse/providers/registry/antigravity2api.js
- create mode 100644 open-sse/providers/registry/gemini-web2api.js
- create mode 100644 tests/unit/antigravity2api-provider.test.js
- create mode 100644 tests/unit/gemini-web2api-provider.test.js
+ open-sse/handlers/chatCore.js                  |   4 +-
+ open-sse/providers/registry/aistudio.js        |   8 +-
+ open-sse/providers/registry/antigravity2api.js |  38 ++++
+ open-sse/providers/registry/gemini-web2api.js  |  38 ++++
+ open-sse/providers/registry/index.js           |   4 +
+ open-sse/services/aistudioModels.js            |   7 +-
+ open-sse/translator/index.js                   |   3 +
+ src/app/api/providers/[id]/test/testUtils.js   |   2 +
+ src/app/api/providers/validate/route.js        |   2 +
+ src/lib/modelCatalog/discovery.js              |  15 +-
+ src/shared/utils/providerIcon.js               |   3 +
+ tests/translator/golden-url-header.test.js     |   4 +-
+ tests/unit/antigravity2api-provider.test.js    | 272 +++++++++++++++++++++++
+ tests/unit/gemini-web2api-provider.test.js     | 295 +++++++++++++++++++++++++
+ 14 files changed, 681 insertions(+), 14 deletions(-)
 
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index d6da1056..3f19939e 100644
+index b1c2a82..bcf5c96 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
-@@ -227,8 +227,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -217,8 +217,8 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
        query: clientRawRequest?.queryParams,
        headers: clientRawRequest?.headers || {},
        // Client and provider versions are separate routing decisions. The
@@ -47,7 +42,7 @@ index d6da1056..3f19939e 100644
    }
  
 diff --git a/open-sse/providers/registry/aistudio.js b/open-sse/providers/registry/aistudio.js
-index 2eeed51b..f33cad85 100644
+index 2eeed51..f33cad8 100644
 --- a/open-sse/providers/registry/aistudio.js
 +++ b/open-sse/providers/registry/aistudio.js
 @@ -1,4 +1,4 @@
@@ -75,7 +70,7 @@ index 2eeed51b..f33cad85 100644
    category: "apikey",
 diff --git a/open-sse/providers/registry/antigravity2api.js b/open-sse/providers/registry/antigravity2api.js
 new file mode 100644
-index 00000000..b05eb6ba
+index 0000000..b05eb6b
 --- /dev/null
 +++ b/open-sse/providers/registry/antigravity2api.js
 @@ -0,0 +1,38 @@
@@ -119,7 +114,7 @@ index 00000000..b05eb6ba
 +};
 diff --git a/open-sse/providers/registry/gemini-web2api.js b/open-sse/providers/registry/gemini-web2api.js
 new file mode 100644
-index 00000000..b2e9de61
+index 0000000..b2e9de6
 --- /dev/null
 +++ b/open-sse/providers/registry/gemini-web2api.js
 @@ -0,0 +1,38 @@
@@ -162,7 +157,7 @@ index 00000000..b2e9de61
 +  passthroughModels: true,
 +};
 diff --git a/open-sse/providers/registry/index.js b/open-sse/providers/registry/index.js
-index 2d997156..20d56097 100644
+index 2d99715..20d5609 100644
 --- a/open-sse/providers/registry/index.js
 +++ b/open-sse/providers/registry/index.js
 @@ -140,6 +140,8 @@ import p136 from "./bedrock.js";
@@ -184,7 +179,7 @@ index 2d997156..20d56097 100644
    p143,
    p144,
 diff --git a/open-sse/services/aistudioModels.js b/open-sse/services/aistudioModels.js
-index cd8ec80c..4f1e3206 100644
+index cd8ec80..4f1e320 100644
 --- a/open-sse/services/aistudioModels.js
 +++ b/open-sse/services/aistudioModels.js
 @@ -8,7 +8,12 @@ export async function resolveAIStudioModels(credentials, options = {}) {
@@ -202,10 +197,10 @@ index cd8ec80c..4f1e3206 100644
        "Authorization": `Bearer ${apiKey}`,
        "Accept": "application/json",
 diff --git a/open-sse/translator/index.js b/open-sse/translator/index.js
-index fd9ca402..13b02925 100644
+index 508f9b4..dc7199d 100644
 --- a/open-sse/translator/index.js
 +++ b/open-sse/translator/index.js
-@@ -177,6 +177,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -187,6 +187,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
      delete result._webSearch;
      const webSearchEnabled = wantsWebSearch && targetFormat === FORMATS.GEMINI && (provider === "gemini" || provider === "aistudio")
        && getCapabilitiesForModel(provider, stripThinkingSuffix(String(model ?? ""))).serverSideToolInvocations === true;
@@ -215,31 +210,8 @@ index fd9ca402..13b02925 100644
      if (webSearchEnabled) {
        result.tools = [...(Array.isArray(result.tools) ? result.tools : []), { googleSearch: {} }];
        result.toolConfig = {
-diff --git a/src/app/api/providers/[id]/models/route.js b/src/app/api/providers/[id]/models/route.js
-index ae6ca5da..6a524781 100644
---- a/src/app/api/providers/[id]/models/route.js
-+++ b/src/app/api/providers/[id]/models/route.js
-@@ -222,6 +222,18 @@ const PROVIDER_MODELS_CONFIG = {
-       proxyOptions: await resolveConnectionProxyConfig(connection.providerSpecificData || {}),
-     }),
-   },
-+  "gemini-web2api": {
-+    customResolver: async (connection) => resolveAIStudioModels(connection, {
-+      provider: "gemini-web2api",
-+      proxyOptions: await resolveConnectionProxyConfig(connection.providerSpecificData || {}),
-+    }),
-+  },
-+  "antigravity2api": {
-+    customResolver: async (connection) => resolveAIStudioModels(connection, {
-+      provider: "antigravity2api",
-+      proxyOptions: await resolveConnectionProxyConfig(connection.providerSpecificData || {}),
-+    }),
-+  },
-   "muse": {
-     url: "https://api.meta.ai/v1/models",
-     method: "GET",
 diff --git a/src/app/api/providers/[id]/test/testUtils.js b/src/app/api/providers/[id]/test/testUtils.js
-index 57ef556a..1ec7bbef 100644
+index 57ef556..1ec7bbe 100644
 --- a/src/app/api/providers/[id]/test/testUtils.js
 +++ b/src/app/api/providers/[id]/test/testUtils.js
 @@ -854,6 +854,8 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
@@ -252,7 +224,7 @@ index 57ef556a..1ec7bbef 100644
        case "runcrate":
        case "synthetic": {
 diff --git a/src/app/api/providers/validate/route.js b/src/app/api/providers/validate/route.js
-index b30e28a6..edbdb988 100644
+index b30e28a..edbdb98 100644
 --- a/src/app/api/providers/validate/route.js
 +++ b/src/app/api/providers/validate/route.js
 @@ -413,6 +413,8 @@ export async function POST(request) {
@@ -264,33 +236,35 @@ index b30e28a6..edbdb988 100644
          case "deepseek":
          case "groq":
          case "xai":
-diff --git a/src/app/api/v1/models/route.js b/src/app/api/v1/models/route.js
-index 61b21485..7c26fdab 100644
---- a/src/app/api/v1/models/route.js
-+++ b/src/app/api/v1/models/route.js
-@@ -111,6 +111,20 @@ const LIVE_MODEL_RESOLVERS = {
-     });
-     return result?.models?.length ? { models: result.models } : null;
-   },
-+  "gemini-web2api": async (conn) => {
-+    const result = await resolveAIStudioModels(conn, {
-+      provider: "gemini-web2api",
-+      proxyOptions: await resolveConnectionProxyConfig(conn.providerSpecificData || {}),
-+    });
-+    return result?.models?.length ? { models: result.models } : null;
-+  },
-+  "antigravity2api": async (conn) => {
-+    const result = await resolveAIStudioModels(conn, {
-+      provider: "antigravity2api",
-+      proxyOptions: await resolveConnectionProxyConfig(conn.providerSpecificData || {}),
-+    });
-+    return result?.models?.length ? { models: result.models } : null;
-+  },
-   kiro: async (conn) => {
-     const result = await resolveKiroModels({
-       accessToken: conn.accessToken,
+diff --git a/src/lib/modelCatalog/discovery.js b/src/lib/modelCatalog/discovery.js
+index 84b4d52..bfed2d1 100644
+--- a/src/lib/modelCatalog/discovery.js
++++ b/src/lib/modelCatalog/discovery.js
+@@ -225,12 +225,17 @@ function buildCodeBuddyModelsResolver(providerId) {
+ }
+ 
+ // Provider models endpoints configuration
++const localGeminiResolver = (provider) => ({
++  customResolver: async (connection) => resolveAIStudioModels(connection, {
++    provider,
++    proxyOptions: await resolveConnectionProxyConfig(connection.providerSpecificData || {}),
++  }),
++});
++
+ const PROVIDER_MODELS_CONFIG = {
+-  aistudio: {
+-    customResolver: async (connection) => resolveAIStudioModels(connection, {
+-      proxyOptions: await resolveConnectionProxyConfig(connection.providerSpecificData || {}),
+-    }),
+-  },
++  aistudio: localGeminiResolver("aistudio"),
++  "gemini-web2api": localGeminiResolver("gemini-web2api"),
++  antigravity2api: localGeminiResolver("antigravity2api"),
+   ...Object.fromEntries(REGISTRY_MODEL_ENDPOINTS.map((id) => [
+     id, createOpenAIModelsConfig(PROVIDERS[id]?.validateUrl),
+   ])),
 diff --git a/src/shared/utils/providerIcon.js b/src/shared/utils/providerIcon.js
-index 875d1f85..5f5a19a0 100644
+index 875d1f8..5f5a19a 100644
 --- a/src/shared/utils/providerIcon.js
 +++ b/src/shared/utils/providerIcon.js
 @@ -15,6 +15,9 @@ const ICON_ALIASES = {
@@ -304,7 +278,7 @@ index 875d1f85..5f5a19a0 100644
    "chatgpt": "openai",
  };
 diff --git a/tests/translator/golden-url-header.test.js b/tests/translator/golden-url-header.test.js
-index ddbfeda1..9faeb80c 100644
+index ddbfeda..9faeb80 100644
 --- a/tests/translator/golden-url-header.test.js
 +++ b/tests/translator/golden-url-header.test.js
 @@ -21,8 +21,8 @@ const SPECIALIZED = new Set([
@@ -320,7 +294,7 @@ index ddbfeda1..9faeb80c 100644
  // Per-process / per-request values: kimi's random device name, minimax's session UUID.
 diff --git a/tests/unit/antigravity2api-provider.test.js b/tests/unit/antigravity2api-provider.test.js
 new file mode 100644
-index 00000000..911a8bfa
+index 0000000..911a8bf
 --- /dev/null
 +++ b/tests/unit/antigravity2api-provider.test.js
 @@ -0,0 +1,272 @@
@@ -598,7 +572,7 @@ index 00000000..911a8bfa
 +});
 diff --git a/tests/unit/gemini-web2api-provider.test.js b/tests/unit/gemini-web2api-provider.test.js
 new file mode 100644
-index 00000000..dbb143c7
+index 0000000..dbb143c
 --- /dev/null
 +++ b/tests/unit/gemini-web2api-provider.test.js
 @@ -0,0 +1,295 @@

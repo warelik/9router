@@ -15,101 +15,75 @@ Previous carriers in overlay a97b678d:
 
 The historical migration source and cutoff are recorded in patches/source.json.
 ---
- next.config.mjs                               |    8 +
- open-sse/config/defaultThinkingSignature.js   |    7 +
- open-sse/executors/antigravity.js             |  136 ++-
- open-sse/executors/base.js                    |    4 +
- open-sse/executors/default.js                 |   33 +-
- open-sse/executors/zed.js                     |   38 +-
- open-sse/handlers/chatCore.js                 |   81 +-
- .../handlers/chatCore/nonStreamingHandler.js  |  126 ++-
- .../handlers/chatCore/streamingHandler.js     |  122 +-
- open-sse/providers/registry/aistudio.js       |   38 +
- open-sse/providers/registry/index.js          |    2 +
- open-sse/services/aistudioModels.js           |   30 +
- open-sse/services/provider.js                 |   10 +
- open-sse/services/thoughtSignatureStore.js    |  119 ++
- .../translator/concerns/thinkingUnified.js    |   45 +-
- open-sse/translator/formats/gemini.js         |  145 ++-
- open-sse/translator/index.js                  |   69 +-
- .../translator/request/openai-to-gemini.js    |  369 +++---
- .../translator/request/openai-to-vertex.js    |    4 +-
- .../translator/response/gemini-to-openai.js   |   61 +-
- .../response/openai-to-antigravity.js         |    3 +-
- open-sse/utils/antigravityNative.js           |  505 +++++++++
- open-sse/utils/proxyFetch.js                  |    2 +
- open-sse/utils/sessionManager.js              |   16 +
- open-sse/utils/stream.js                      |  415 ++++++-
- open-sse/utils/streamHandler.js               |   60 +-
- open-sse/utils/streamHelpers.js               |   50 +-
- open-sse/utils/usageTracking.js               |    2 +-
- src/app/api/providers/[id]/models/route.js    |    6 +
- src/app/api/providers/[id]/test/testUtils.js  |    1 +
- src/app/api/providers/validate/route.js       |    1 +
- src/app/api/v1/models/[...model]/route.js     |   18 +-
- src/app/api/v1/models/route.js                |    7 +
- src/app/api/v1alpha/models/[...path]/route.js |    2 +
- src/app/api/v1beta/models/[...path]/route.js  |  188 +--
- src/dashboardGuard.js                         |    8 +-
- src/sse/handlers/chat.js                      |  150 ++-
- src/sse/services/keyAccess.js                 |    5 +-
- .../__snapshots__/golden-request.test.js.snap |    4 +-
- .../bugs-gemini-cursor-commandcode.test.js    |    7 +-
- tests/translator/golden-request.test.js       |   18 +
- tests/translator/thinking-unified.test.js     |   17 +
- tests/unit/aistudio-discovery.test.js         |  239 ++++
- .../aistudio-native-response-format.test.js   |  191 ++++
- tests/unit/aistudio-provider.test.js          |   78 ++
- ...igravity-native-disabled-functions.test.js |  387 +++++++
- tests/unit/antigravity-native-gemini.test.js  |  744 ++++++++++++
- .../antigravity-native-json-output.test.js    |  614 ++++++++++
- .../antigravity-native-sdk-heartbeat.test.js  |   38 +
- tests/unit/chat-to-gemini-contract.test.js    |  935 +++++++++++++++
- ...eam-translator-history-regressions.test.js |  153 +++
- .../gemini-contents-normalization.test.js     |    4 +-
- .../unit/gemini-native-alpha-contract.test.js |  221 ++++
- tests/unit/gemini-native-api-version.test.js  |  203 ++++
- tests/unit/gemini-native-core.test.js         |  497 ++++++++
- tests/unit/gemini-native-endpoint.test.js     |   94 +-
- .../unit/gemini-native-entry-contract.test.js |  387 +++++++
- tests/unit/gemini-native-proxy-abort.test.js  |   88 ++
- tests/unit/gemini-native-stream.test.js       | 1007 +++++++++++++++++
- .../gemini-nonstream-source-format.test.js    |   65 ++
- .../gemini-server-parts-isolation.test.js     |  130 +++
- tests/unit/gemini-tool-call-id-fifo.test.js   |  118 ++
- tests/unit/gemini-turn-signature.test.js      |  195 ++++
- .../unit/native-public-gemini-rewrite.test.js |  133 +++
- .../unit/translated-chat-stream-done.test.js  |   57 +
- tests/unit/zed-completions-wire.test.js       |  227 ++++
- 66 files changed, 9264 insertions(+), 473 deletions(-)
- create mode 100644 open-sse/providers/registry/aistudio.js
- create mode 100644 open-sse/services/aistudioModels.js
- create mode 100644 open-sse/utils/antigravityNative.js
- create mode 100644 src/app/api/v1alpha/models/[...path]/route.js
- create mode 100644 tests/unit/aistudio-discovery.test.js
- create mode 100644 tests/unit/aistudio-native-response-format.test.js
- create mode 100644 tests/unit/aistudio-provider.test.js
- create mode 100644 tests/unit/antigravity-native-disabled-functions.test.js
- create mode 100644 tests/unit/antigravity-native-gemini.test.js
- create mode 100644 tests/unit/antigravity-native-json-output.test.js
- create mode 100644 tests/unit/antigravity-native-sdk-heartbeat.test.js
- create mode 100644 tests/unit/chat-to-gemini-contract.test.js
- create mode 100644 tests/unit/downstream-translator-history-regressions.test.js
- create mode 100644 tests/unit/gemini-native-alpha-contract.test.js
- create mode 100644 tests/unit/gemini-native-api-version.test.js
- create mode 100644 tests/unit/gemini-native-core.test.js
- create mode 100644 tests/unit/gemini-native-entry-contract.test.js
- create mode 100644 tests/unit/gemini-native-proxy-abort.test.js
- create mode 100644 tests/unit/gemini-native-stream.test.js
- create mode 100644 tests/unit/gemini-nonstream-source-format.test.js
- create mode 100644 tests/unit/gemini-server-parts-isolation.test.js
- create mode 100644 tests/unit/gemini-tool-call-id-fifo.test.js
- create mode 100644 tests/unit/gemini-turn-signature.test.js
- create mode 100644 tests/unit/native-public-gemini-rewrite.test.js
- create mode 100644 tests/unit/translated-chat-stream-done.test.js
+ next.config.mjs                                    |    8 +
+ open-sse/config/defaultThinkingSignature.js        |    7 +
+ open-sse/executors/antigravity.js                  |  136 ++-
+ open-sse/executors/base.js                         |    4 +
+ open-sse/executors/default.js                      |   33 +-
+ open-sse/executors/zed.js                          |   38 +-
+ open-sse/handlers/chatCore.js                      |   81 +-
+ open-sse/handlers/chatCore/nonStreamingHandler.js  |  126 ++-
+ open-sse/handlers/chatCore/streamingHandler.js     |  122 ++-
+ open-sse/providers/registry/aistudio.js            |   38 +
+ open-sse/providers/registry/index.js               |    2 +
+ open-sse/services/aistudioModels.js                |   30 +
+ open-sse/services/geminiTurnStore.js               |  318 +++++++
+ open-sse/services/provider.js                      |   10 +
+ open-sse/services/thoughtSignatureStore.js         |    2 +
+ open-sse/translator/concerns/thinkingUnified.js    |   45 +-
+ open-sse/translator/formats/gemini.js              |  145 +--
+ open-sse/translator/index.js                       |   68 +-
+ open-sse/translator/request/openai-to-gemini.js    |  344 ++++---
+ open-sse/translator/response/gemini-to-openai.js   |   82 +-
+ .../translator/response/openai-to-antigravity.js   |    3 +-
+ open-sse/utils/antigravityNative.js                |  505 ++++++++++
+ open-sse/utils/proxyFetch.js                       |    2 +
+ open-sse/utils/sessionManager.js                   |   16 +
+ open-sse/utils/stream.js                           |  415 +++++++-
+ open-sse/utils/streamHandler.js                    |   60 +-
+ open-sse/utils/streamHelpers.js                    |   50 +-
+ open-sse/utils/usageTracking.js                    |    2 +-
+ src/app/api/providers/[id]/test/testUtils.js       |    1 +
+ src/app/api/providers/validate/route.js            |    1 +
+ src/app/api/v1/models/[...model]/route.js          |   18 +-
+ src/app/api/v1alpha/models/[...path]/route.js      |    2 +
+ src/app/api/v1beta/models/[...path]/route.js       |  188 ++--
+ src/dashboardGuard.js                              |    8 +-
+ src/lib/modelCatalog/discovery.js                  |    6 +
+ src/sse/handlers/chat.js                           |  147 ++-
+ src/sse/services/keyAccess.js                      |    5 +-
+ .../__snapshots__/golden-request.test.js.snap      |    4 +-
+ .../bugs-gemini-cursor-commandcode.test.js         |    7 +-
+ tests/translator/golden-request.test.js            |   18 +
+ tests/translator/thinking-unified.test.js          |   17 +
+ tests/unit/aistudio-discovery.test.js              |  239 +++++
+ tests/unit/aistudio-native-response-format.test.js |  191 ++++
+ tests/unit/aistudio-provider.test.js               |   78 ++
+ .../antigravity-native-disabled-functions.test.js  |  387 ++++++++
+ tests/unit/antigravity-native-gemini.test.js       |  744 +++++++++++++++
+ tests/unit/antigravity-native-json-output.test.js  |  614 ++++++++++++
+ .../unit/antigravity-native-sdk-heartbeat.test.js  |   38 +
+ tests/unit/chat-to-gemini-contract.test.js         |  935 ++++++++++++++++++
+ ...wnstream-translator-history-regressions.test.js |  153 +++
+ tests/unit/gemini-contents-normalization.test.js   |    4 +-
+ tests/unit/gemini-native-alpha-contract.test.js    |  221 +++++
+ tests/unit/gemini-native-api-version.test.js       |  203 ++++
+ tests/unit/gemini-native-core.test.js              |  497 ++++++++++
+ tests/unit/gemini-native-endpoint.test.js          |   94 +-
+ tests/unit/gemini-native-entry-contract.test.js    |  387 ++++++++
+ tests/unit/gemini-native-proxy-abort.test.js       |   88 ++
+ tests/unit/gemini-native-stream.test.js            | 1007 ++++++++++++++++++++
+ tests/unit/gemini-nonstream-source-format.test.js  |   65 ++
+ tests/unit/gemini-server-parts-isolation.test.js   |  130 +++
+ tests/unit/gemini-tool-call-id-fifo.test.js        |  118 +++
+ tests/unit/gemini-turn-signature.test.js           |  195 ++++
+ tests/unit/native-public-gemini-rewrite.test.js    |  133 +++
+ tests/unit/translated-chat-stream-done.test.js     |   57 ++
+ tests/unit/zed-completions-wire.test.js            |  227 +++++
+ 65 files changed, 9462 insertions(+), 457 deletions(-)
 
 diff --git a/next.config.mjs b/next.config.mjs
-index 6667be6a..0230f7ae 100644
+index 6667be6..0230f7a 100644
 --- a/next.config.mjs
 +++ b/next.config.mjs
 @@ -100,6 +100,14 @@ const nextConfig = {
@@ -128,12 +102,12 @@ index 6667be6a..0230f7ae 100644
          source: "/v1/:path*",
          destination: "/api/v1/:path*"
 diff --git a/open-sse/config/defaultThinkingSignature.js b/open-sse/config/defaultThinkingSignature.js
-index 50975a43..0460b522 100644
+index db445e1..0a1e678 100644
 --- a/open-sse/config/defaultThinkingSignature.js
 +++ b/open-sse/config/defaultThinkingSignature.js
-@@ -10,3 +10,10 @@ export const DEFAULT_THINKING_GEMINI_CLI_SIGNATURE = "CiQBjz1rX/AlslZWMe5RgBt4Tv
- 
- export const DEFAULT_THINKING_TEXT = "...";
+@@ -21,3 +21,10 @@ export function antigravityToolFallback(model) {
+   return model === "gemini-pro-agent" ? GEMINI_IMPORTED_HISTORY : geminiToolFallback(model);
+ }
  
 +
 +export const SYNTHETIC_THINKING_SIGNATURES = new Set([
@@ -143,7 +117,7 @@ index 50975a43..0460b522 100644
 +
 +export const SERVER_PARTS_PREFIX = "serverparts:";
 diff --git a/open-sse/executors/antigravity.js b/open-sse/executors/antigravity.js
-index 400d601b..91453ceb 100644
+index 0ee6b26..b1150ad 100644
 --- a/open-sse/executors/antigravity.js
 +++ b/open-sse/executors/antigravity.js
 @@ -4,6 +4,7 @@ import { PROVIDERS } from "../config/providers.js";
@@ -154,7 +128,7 @@ index 400d601b..91453ceb 100644
  import { resolveSessionId, toNumericSessionId } from "../utils/sessionManager.js";
  import { proxyAwareFetch } from "../utils/proxyFetch.js";
  import { cleanJSONSchemaForAntigravity, normalizeGeminiContents } from "../translator/formats/gemini.js";
-@@ -20,6 +21,7 @@ import {
+@@ -18,6 +19,7 @@ import {
    isAntigravityRefusalReplay,
    rememberAntigravity429Refusal,
  } from "../services/antigravity429Guard.js";
@@ -162,7 +136,7 @@ index 400d601b..91453ceb 100644
  
  // Sanitize function name: Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}
  function sanitizeFunctionName(name) {
-@@ -147,6 +149,63 @@ const stripBlacklisted = obj => {
+@@ -145,6 +147,63 @@ const stripBlacklisted = obj => {
    for (const key of ANTIGRAVITY_REQUEST_BLACKLIST) delete obj[key];
  };
  
@@ -226,7 +200,7 @@ index 400d601b..91453ceb 100644
  // Image generation model name patterns
  const IMAGE_MODEL_PATTERNS = [
    /image/i,
-@@ -498,6 +557,30 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -478,6 +537,30 @@ export class AntigravityExecutor extends BaseExecutor {
      const bodyProjectId = typeof body?.project === "string" ? body.project.trim() : "";
      const projectId = credentialsProjectId || bodyProjectId;
  
@@ -257,7 +231,7 @@ index 400d601b..91453ceb 100644
      // OpenAI clients may include stream_options even for non-streaming calls.
      // Google generateContent rejects that combination before processing the request.
      if (stream !== true) delete body.stream_options;
-@@ -560,6 +643,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -540,6 +623,7 @@ export class AntigravityExecutor extends BaseExecutor {
  
      // ─── Standard (non-image) request ───
      // Fix contents for Claude models via Antigravity
@@ -265,16 +239,16 @@ index 400d601b..91453ceb 100644
      const rawContents = (body.request?.contents || []).map(c => {
        let role = c.role;
        // functionResponse must be role "user" for Claude models
-@@ -599,7 +683,7 @@ export class AntigravityExecutor extends BaseExecutor {
-         parts: modifiedParts || parts || [],
-       };
+@@ -550,7 +634,7 @@ export class AntigravityExecutor extends BaseExecutor {
+       const parts = c.parts?.filter(p => !p.thought || p.functionCall || p.thoughtSignature || p.thought_signature);
+       return { ...c, role, parts: parts || [] };
      });
 -    const contents = normalizeGeminiContents(rawContents, model);
 +    const contents = normalizeGeminiContents(rawContents, model, { synthesizeTerminalToolResponse: !geminiBacked });
      // Claude on Vertex enforces Anthropic's tool protocol: a tool_result must follow its
      // tool_use immediately, so tool-result turns lead with the responses.
      const finalContents = /claude/i.test(body.model || model)
-@@ -618,13 +702,19 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -569,13 +653,19 @@ export class AntigravityExecutor extends BaseExecutor {
            const name = sanitizeFunctionName(fn.name);
            if (seenToolNames.has(name)) continue;
            seenToolNames.add(name);
@@ -301,7 +275,7 @@ index 400d601b..91453ceb 100644
          }
        }
        tools = allDeclarations.length > 0 ? [{ functionDeclarations: allDeclarations }] : [];
-@@ -636,20 +726,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -587,20 +677,7 @@ export class AntigravityExecutor extends BaseExecutor {
      
      // Rewrite competing-client branding in system prompts (e.g. Zed's Claude prompt,
      // OpenCode naming) so Antigravity doesn't flag the request with a 429 Quota Exhausted.
@@ -323,7 +297,7 @@ index 400d601b..91453ceb 100644
  
      // The real client always opens the system prompt with the Antigravity identity.
      const systemParts = requestWithoutTools.systemInstruction?.parts;
-@@ -680,7 +757,7 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -631,7 +708,7 @@ export class AntigravityExecutor extends BaseExecutor {
        ...(tools && { tools }),
        sessionId,
        safetySettings: undefined,
@@ -332,7 +306,7 @@ index 400d601b..91453ceb 100644
      };
  
      // Strip blacklisted thinking fields from top-level body (set by thinkingUnified.js at root, not body.request)
-@@ -719,6 +796,19 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -670,6 +747,19 @@ export class AntigravityExecutor extends BaseExecutor {
      };
    }
  
@@ -353,7 +327,7 @@ index 400d601b..91453ceb 100644
      if (!credentials.refreshToken) return null;
  
 diff --git a/open-sse/executors/base.js b/open-sse/executors/base.js
-index 638321be..cdc60931 100644
+index 638321b..cdc6093 100644
 --- a/open-sse/executors/base.js
 +++ b/open-sse/executors/base.js
 @@ -194,6 +194,10 @@ export class BaseExecutor {
@@ -368,7 +342,7 @@ index 638321be..cdc60931 100644
          dbg("FETCH", `${this.provider.toUpperCase()} ✖ ${error.name}: ${error.message}${isConnectTimeout ? " (connect timeout)" : ""}`);
          // Connect timeout is internal — convert to retryable network error, don't propagate AbortError
 diff --git a/open-sse/executors/default.js b/open-sse/executors/default.js
-index d401bc01..3a6a8291 100644
+index e5bf5da..af95a36 100644
 --- a/open-sse/executors/default.js
 +++ b/open-sse/executors/default.js
 @@ -4,6 +4,7 @@ import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
@@ -384,10 +358,10 @@ index d401bc01..3a6a8291 100644
  import { extractClaudeSessionIdFromUserId, finalizeClaudeRequest, applyClaudeRequestHeaders, isOfficialAnthropicBase, needsClaudeIdentity, ensureClaudeAccountIdentity } from "../utils/claudeCloaking.js";
  import { FORMATS } from "../translator/formats.js";
 +import { adaptAIStudioStructuredOutput } from "../translator/formats/gemini.js";
- import { wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
+ import { getGeminiLongDecodeHops, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
  import { claudeTlsFetch, isClaudeTlsReady, isClaudeTlsCertError, disableClaudeTls } from "../services/claudeTlsClient.js";
  
-@@ -162,6 +164,9 @@ export class DefaultExecutor extends BaseExecutor {
+@@ -163,6 +165,9 @@ export class DefaultExecutor extends BaseExecutor {
  
    transformRequest(model, body, stream, credentials) {
      let transformed = this.applyJsonSchemaFallback(this.applyNousAttribution(model, body, stream, credentials));
@@ -397,7 +371,7 @@ index d401bc01..3a6a8291 100644
  
      if (transformed && typeof transformed === "object") {
        // OpenAI-compatible upstreams (NVIDIA NIM, DeepSeek) reject `stream_options` on
-@@ -248,7 +253,23 @@ export class DefaultExecutor extends BaseExecutor {
+@@ -266,7 +271,23 @@ export class DefaultExecutor extends BaseExecutor {
      }
      // gemini-format: build :streamGenerateContent / :generateContent path
      if (this.config.format === "gemini") {
@@ -422,7 +396,7 @@ index d401bc01..3a6a8291 100644
      }
      // urlSuffix (e.g. ?beta=true) declared per-provider in registry
      if (this.config.urlSuffix) {
-@@ -281,6 +302,16 @@ export class DefaultExecutor extends BaseExecutor {
+@@ -299,6 +320,16 @@ export class DefaultExecutor extends BaseExecutor {
      // Hooks run BEFORE auth so dynamic overlays can't clobber the token.
      for (const hook of desc.hooks || []) HEADER_HOOKS[hook]?.(headers, credentials);
      applyAuth(headers, desc, credentials);
@@ -440,7 +414,7 @@ index d401bc01..3a6a8291 100644
      // anthropic-compatible-* nodes serving a real Claude model sit in front of
      // Anthropic itself (a rotating multi-account proxy, a corporate gateway),
 diff --git a/open-sse/executors/zed.js b/open-sse/executors/zed.js
-index b88d2762..bfe3a2cc 100644
+index b88d276..bfe3a2c 100644
 --- a/open-sse/executors/zed.js
 +++ b/open-sse/executors/zed.js
 @@ -17,6 +17,8 @@
@@ -540,7 +514,7 @@ index b88d2762..bfe3a2cc 100644
        response: wrapped,
        url: `${this.config?.llmBaseUrl || "https://cloud.zed.dev"}/completions`,
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 3167492d..49e25235 100644
+index c4fb5a5..6cac9ac 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -1,7 +1,7 @@
@@ -562,19 +536,19 @@ index 3167492d..49e25235 100644
  import { handleBypassRequest } from "../utils/bypassHandler.js";
  import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
  import { getExecutor } from "../executors/index.js";
-@@ -65,8 +65,10 @@ export function stripContinuityFields(body) {
-   return body;
- }
- 
--export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
-+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
+@@ -55,8 +55,10 @@ export function stripContinuityFields(body) {
+  * @param {object} options.credentials - Provider credentials
+  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
+  */
+-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
++export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
 +  if (credentials) credentials._geminiServerPartsSessionId = null;
    const { provider, model } = modelInfo;
 +  if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
    const requestStartTime = Date.now();
    // Stable per-session color so all lines of one CLI conversation share a tag
    const sessionSeed = (() => {
-@@ -112,7 +114,25 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -102,7 +104,25 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
    // whose wire format has no supported transport (for example MiniMax-M3:
    // OpenAI clients should stay on /chat/completions; other clients can fall
    // back to its declared Claude target).
@@ -601,7 +575,7 @@ index 3167492d..49e25235 100644
    // When the model guard rejects the source-matched transport, translation
    // must dispatch to the transport matching its target wire format.
    const effectiveTransport = useTransport || resolveTransport(provider, targetFormat);
-@@ -121,11 +141,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -111,11 +131,11 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
  
    // Inject provider-level thinking config override (only if client hasn't set)
    // on/off → extended type (body.thinking), none/low/medium/high → effort type (body.reasoning_effort)
@@ -615,7 +589,7 @@ index 3167492d..49e25235 100644
      } else if (mode === "off" && !body.thinking) {
        body = { ...body, thinking: { type: "disabled" } };
      } else if (!body.reasoning_effort) {
-@@ -148,7 +168,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -138,7 +158,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
    const preTranslateRtkLine = formatRtkLog(preTranslateRtk);
    if (preTranslateRtkLine) console.log(preTranslateRtkLine);
  
@@ -624,7 +598,7 @@ index 3167492d..49e25235 100644
    const providerRequiresStreaming = PROVIDERS[provider]?.forceStream === true;
    let stream = providerRequiresStreaming ? true : (body.stream !== false);
  
-@@ -189,10 +209,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -179,10 +199,21 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
    // Native passthrough: CLI tool and provider are the same ecosystem
    // Skip all translation/normalization — only model and Bearer are swapped
    const clientTool = detectClientTool(clientRawRequest?.headers || {}, body);
@@ -647,7 +621,7 @@ index 3167492d..49e25235 100644
  
    // Auto-strip media blocks the model can't read (vision/audio/pdf) before translation.
    if (!passthrough) {
-@@ -213,6 +244,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -207,6 +238,12 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
    if (passthrough) {
      log?.debug?.("PASSTHROUGH", `${clientTool} → ${provider} | native lossless`);
      translatedBody = { ...body, model: stripThinkingSuffix(upstreamModel) };
@@ -660,16 +634,16 @@ index 3167492d..49e25235 100644
      if (provider === "codex") {
        const suffixThinking = {};
        applyThinking(sourceFormat, upstreamModel, suffixThinking, provider);
-@@ -229,7 +266,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
-     if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model, provider);
+@@ -223,7 +260,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model, provider, claudeBinding);
    } else {
      try {
--      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool);
-+      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, serverPartsTenant);
+-      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, claudeBinding);
++      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, claudeBinding, serverPartsTenant);
      } catch (error) {
        if (error instanceof AntigravityInlineDataError) return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message);
        throw error;
-@@ -390,6 +427,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -395,6 +432,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
    log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
  
    const streamController = createStreamController({
@@ -677,7 +651,7 @@ index 3167492d..49e25235 100644
      onDisconnect,
      onFinish: trackDone,
      onActivity: pending?.touch,
-@@ -400,6 +438,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -405,6 +443,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
      connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
      connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
      connectionNoProxy: credentials?.providerSpecificData?.connectionNoProxy || "",
@@ -685,7 +659,7 @@ index 3167492d..49e25235 100644
      vercelRelayUrl: credentials?.providerSpecificData?.vercelRelayUrl || "",
      // Strict pools must never silently fall back to a direct connection —
      // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
-@@ -440,7 +479,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -445,7 +484,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
    let providerResponseFormat = targetFormat;
    try {
      const result = await executor.execute({
@@ -694,7 +668,7 @@ index 3167492d..49e25235 100644
        body: translatedBody,
        stream,
        clientRequestedStreaming,
-@@ -510,7 +549,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -517,7 +556,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
          }
          try {
            const retryResult = await executor.execute({
@@ -703,7 +677,7 @@ index 3167492d..49e25235 100644
              body: translatedBody,
              stream,
              clientRequestedStreaming,
-@@ -538,6 +577,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -547,6 +586,17 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
  
    // Provider returned error
    if (!providerResponse.ok) {
@@ -721,7 +695,7 @@ index 3167492d..49e25235 100644
      const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor)
        .finally(() => pending?.finish(true));
      appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
-@@ -558,10 +608,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -567,7 +617,8 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
        log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
      }
      reqLogger.logError(new Error(message), finalBody || translatedBody);
@@ -730,12 +704,17 @@ index 3167492d..49e25235 100644
 +    return nativeErrorResponse ? { ...result, response: nativeErrorResponse, nativeResponse: true } : result;
    }
  
+   // Claude OAuth and Codex observe their own responses after handling provider-specific retries.
+@@ -576,7 +627,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     else if (claudeBinding) providerResponse = captureClaudeThinking(providerResponse, claudeBinding);
+     else providerResponse = captureSignedTurns(providerResponse, reasoning);
+   }
 -  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };
 +  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, onRequestFailure, pxpipe: pxpipeSummary, reqTag, log, nativeResponseProjection };
    const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
    pending?.touch();
  
-@@ -576,7 +627,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -591,7 +642,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
  
    // True non-streaming response
    if (!stream) {
@@ -745,12 +724,12 @@ index 3167492d..49e25235 100644
      return result;
    }
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index 779b65e5..3a38f613 100644
+index 8d17b60..9e12160 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
-@@ -1,19 +1,45 @@
+@@ -1,20 +1,46 @@
  import { FORMATS } from "../../translator/formats.js";
- import { needsTranslation } from "../../translator/index.js";
+ import { needsTranslation, responsesToolCalls } from "../../translator/index.js";
  import { openAICompletionToClaudeMessage } from "../../translator/concerns/claudeMessage.js";
 +import { toOpenAIUsage } from "../../translator/concerns/usage.js";
  import { ollamaBodyToOpenAI } from "../../translator/response/ollama-to-openai.js";
@@ -770,6 +749,7 @@ index 779b65e5..3a38f613 100644
 +import { ROLE, RESPONSES_ITEM, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
 +import { storeGeminiTurnSignature, storeGeminiThoughtSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
 +import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+ import { RESPONSES_NAMESPACES } from "../../translator/schema/blocks.js";
  
 +function parseToolArguments(value) {
 +  if (!value) return {};
@@ -793,19 +773,19 @@ index 779b65e5..3a38f613 100644
 +    response: Response.json(responseBody || { error: { code: status, status: "INTERNAL", message } }, { status, headers }),
 +  };
 +}
- /**
-  * Convert an OpenAI Chat Completions non-streaming response body into the
-  * OpenAI Responses API shape. Used when a Responses-format client (e.g. Codex)
-@@ -100,7 +126,7 @@ function openAICompletionToResponses(responseBody, customToolNames = null) {
+ function openAICompletionToResponses(responseBody, customToolNames, toolNameMap) {
+   const choice = responseBody?.choices?.[0];
+   if (!choice) return responseBody;
+@@ -72,7 +98,7 @@ function openAICompletionToResponses(responseBody, customToolNames, toolNameMap)
  /**
   * Translate non-streaming response body from provider format → OpenAI format.
   */
--export function translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames = null) {
-+export function translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames = null, turnScope = null, sessionId = null, serverPartsSessionId = null) {
+-export function translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames = null, toolNameMap = null) {
++export function translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames = null, toolNameMap = null, turnScope = null, sessionId = null, serverPartsSessionId = null) {
    if (targetFormat === sourceFormat) return responseBody;
-   // Provider responded in OpenAI Chat Completions shape but the client speaks
-   // Responses API — convert so tool_calls/text surface as Responses `output`.
-@@ -122,14 +148,34 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
+   const grouped = toolNameMap?.has(RESPONSES_NAMESPACES);
+   if (sourceFormat === FORMATS.OPENAI_RESPONSES && (targetFormat === FORMATS.OPENAI || grouped)) {
+@@ -94,14 +120,34 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
      const usage = response.usageMetadata || responseBody.usageMetadata;
      let textContent = "", reasoningContent = "";
      const toolCalls = [];
@@ -836,12 +816,12 @@ index 779b65e5..3a38f613 100644
 +            serverParts.length = 0;
 +          }
            toolCalls.push({
--            id: `call_${part.functionCall.name}_${Date.now()}_${toolCalls.length}`,
+-            id: part.functionCall.id || `call_${part.functionCall.name}_${Date.now()}_${toolCalls.length}`,
 +            id: callId,
              type: "function",
              function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args || {}) }
            });
-@@ -146,11 +192,27 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
+@@ -118,11 +164,27 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
      const message = { role: "assistant" };
      if (textContent) message.content = textContent;
      if (reasoningContent) message.reasoning_content = reasoningContent;
@@ -871,7 +851,7 @@ index 779b65e5..3a38f613 100644
  
      const result = {
        id: `chatcmpl-${response.responseId || Date.now()}`,
-@@ -161,15 +223,12 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
+@@ -133,15 +195,12 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
      };
  
      if (usage) {
@@ -892,7 +872,7 @@ index 779b65e5..3a38f613 100644
      return result;
    }
  
-@@ -244,11 +303,18 @@ export async function handleNonStreamingResponse(options) {
+@@ -216,11 +275,18 @@ export async function handleNonStreamingResponse(options) {
    return readNonStreamingResponse(options).finally(options.trackDone);
  }
  
@@ -912,7 +892,7 @@ index 779b65e5..3a38f613 100644
      const sseText = await providerResponse.text();
      const parsed = parseSSEToOpenAIResponse(sseText, model);
      if (!parsed) {
-@@ -270,6 +336,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
+@@ -242,6 +308,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
      } catch (err) {
        appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
        console.error(`[ChatCore] Failed to parse JSON from ${provider}:`, err.message);
@@ -920,7 +900,7 @@ index 779b65e5..3a38f613 100644
        return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
      }
    }
-@@ -280,6 +347,23 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
+@@ -252,6 +319,23 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    responseBody = unwrapClineEnvelope(responseBody, provider);
  
    reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
@@ -944,16 +924,16 @@ index 779b65e5..3a38f613 100644
    if (onRequestSuccess) {
      Promise.resolve()
        .then(onRequestSuccess)
-@@ -297,7 +381,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
+@@ -269,7 +353,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
  
    const translatedResponse = needsTranslation(targetFormat, sourceFormat)
--    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames)
-+    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, credentials?._geminiTurnScope, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId)
+-    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, toolNameMap)
++    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, toolNameMap, credentials?._geminiTurnScope, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId)
      : responseBody;
    const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
    // Responses-format translation produces a `object:"response"` body with no
-@@ -305,7 +389,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
+@@ -277,7 +361,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    const isResponsesResponse = sourceFormat === FORMATS.OPENAI_RESPONSES && translatedResponse?.object === "response";
  
    // Fix finish_reason for tool_calls: some providers return non-standard values (e.g. "other")
@@ -962,7 +942,7 @@ index 779b65e5..3a38f613 100644
      const choice = translatedResponse.choices[0];
      const msg = choice.message;
      const hasToolCalls = Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0;
-@@ -315,27 +399,27 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
+@@ -287,27 +371,27 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    }
  
    // Ensure OpenAI-required fields
@@ -995,7 +975,7 @@ index 779b65e5..3a38f613 100644
        if (choice?.message?.reasoning_content && choice.message.content) {
          delete choice.message.reasoning_content;
 diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
-index d28f098b..7ec3025e 100644
+index d28f098..7ec3025 100644
 --- a/open-sse/handlers/chatCore/streamingHandler.js
 +++ b/open-sse/handlers/chatCore/streamingHandler.js
 @@ -3,7 +3,7 @@ import { needsTranslation } from "../../translator/index.js";
@@ -1215,7 +1195,7 @@ index d28f098b..7ec3025e 100644
    return { onStreamComplete, streamDetailId };
 diff --git a/open-sse/providers/registry/aistudio.js b/open-sse/providers/registry/aistudio.js
 new file mode 100644
-index 00000000..2eeed51b
+index 0000000..2eeed51
 --- /dev/null
 +++ b/open-sse/providers/registry/aistudio.js
 @@ -0,0 +1,38 @@
@@ -1258,7 +1238,7 @@ index 00000000..2eeed51b
 +  passthroughModels: true,
 +};
 diff --git a/open-sse/providers/registry/index.js b/open-sse/providers/registry/index.js
-index db2a0710..2d997156 100644
+index db2a071..2d99715 100644
 --- a/open-sse/providers/registry/index.js
 +++ b/open-sse/providers/registry/index.js
 @@ -139,6 +139,7 @@ import p135 from "./minimax-code-global.js";
@@ -1279,7 +1259,7 @@ index db2a0710..2d997156 100644
    p144,
 diff --git a/open-sse/services/aistudioModels.js b/open-sse/services/aistudioModels.js
 new file mode 100644
-index 00000000..cd8ec80c
+index 0000000..cd8ec80
 --- /dev/null
 +++ b/open-sse/services/aistudioModels.js
 @@ -0,0 +1,30 @@
@@ -1313,48 +1293,213 @@ index 00000000..cd8ec80c
 +    })),
 +  };
 +}
-diff --git a/open-sse/services/provider.js b/open-sse/services/provider.js
-index d789df37..e3368efe 100644
---- a/open-sse/services/provider.js
-+++ b/open-sse/services/provider.js
-@@ -1,6 +1,7 @@
- import { PROVIDERS } from "../config/providers.js";
- import { OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE } from "../providers/shared.js";
- import { ROLE } from "../translator/schema/roles.js";
-+import { FORMATS } from "../translator/formats.js";
- 
- const OPENAI_COMPATIBLE_PREFIX = "openai-compatible-";
- const OPENAI_COMPATIBLE_DEFAULTS = {
-@@ -143,6 +144,15 @@ export function getTargetFormat(provider, credentials = null) {
-   return config.format || "openai";
- }
- 
-+// Antigravity's Gemini chat API wraps GenerateContent in a Cloud Code envelope.
-+// Its executor can adapt that envelope without translating the Gemini payload.
-+// Other Antigravity models (including image generation) keep their own path.
-+export function supportsNativeGemini(provider, model) {
-+  if (getTargetFormat(provider) === FORMATS.GEMINI) return true;
-+  return provider === "antigravity" && typeof model === "string"
-+    && model.startsWith("gemini-") && !/image|imagen/i.test(model);
-+}
-+
- // Resolve which transport to use for a provider given the client sourceFormat.
- // Multi-endpoint providers (transport.transports[]) pick the entry matching sourceFormat
- // to avoid lossy translation; falls back to the default transport when no match.
-diff --git a/open-sse/services/thoughtSignatureStore.js b/open-sse/services/thoughtSignatureStore.js
-index 71fb94b8..f11fc828 100644
---- a/open-sse/services/thoughtSignatureStore.js
-+++ b/open-sse/services/thoughtSignatureStore.js
-@@ -1,3 +1,5 @@
+diff --git a/open-sse/services/geminiTurnStore.js b/open-sse/services/geminiTurnStore.js
+new file mode 100644
+index 0000000..f11fc82
+--- /dev/null
++++ b/open-sse/services/geminiTurnStore.js
+@@ -0,0 +1,318 @@
 +import { createHash } from "node:crypto";
 +import { SERVER_PARTS_PREFIX } from "../config/defaultThinkingSignature.js";
- import { makeKv } from "../../src/lib/db/helpers/kvStore.js";
- 
- const MAX_SIGNATURES = 2000;
-@@ -197,3 +199,120 @@ export function getGeminiThoughtSignatureSync(toolCallId, sessionId = null, mode
-   }
-   return null;
- }
++import { makeKv } from "../../src/lib/db/helpers/kvStore.js";
++
++const MAX_SIGNATURES = 2000;
++const MAX_PERSISTED_SIGNATURES = 10_000;
++const MEMORY_TTL_MS = 1000 * 60 * 60; // 1 hour
++const PERSISTED_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
++const SCOPE = "gemini_thought_signatures";
++
++const signatureKv = makeKv(SCOPE);
++const memorySignatures = new Map();
++let pruneCounter = 0;
++
++/**
++ * Model family that produced / will consume a signature. Antigravity serves Gemini and Claude
++ * models behind the same API, and each backend only accepts its own signatures: a Claude
++ * signature replayed to Gemini fails with 400 "Corrupted thought signature." (and vice versa).
++ */
++export function signatureFamily(model) {
++  const m = typeof model === "string" ? model.toLowerCase() : "";
++  if (!m) return null;
++  if (m.includes("claude")) return "claude";
++  if (m.includes("gemini")) return "gemini";
++  return m;
++}
++
++// Entries stored before families were recorded (no `family`) stay usable for any model.
++function isCompatible(entry, family) {
++  return !entry.family || !family || entry.family === family;
++}
++
++function pruneMemoryExpired() {
++  const now = Date.now();
++  for (const [key, value] of memorySignatures.entries()) {
++    if (value.expiresAt <= now) {
++      memorySignatures.delete(key);
++    }
++  }
++
++  while (memorySignatures.size > MAX_SIGNATURES) {
++    const oldestKey = memorySignatures.keys().next().value;
++    if (!oldestKey) break;
++    memorySignatures.delete(oldestKey);
++  }
++}
++
++async function maybePrunePersisted() {
++  pruneCounter++;
++  if (pruneCounter % 100 !== 0) return;
++
++  try {
++    const all = await signatureKv.getAll();
++    const keys = Object.keys(all);
++    const now = Date.now();
++    const expiredKeys = [];
++    const valid = [];
++
++    for (const k of keys) {
++      const entry = all[k];
++      if (!entry || typeof entry.signature !== "string" || (entry.expiresAt && entry.expiresAt <= now)) {
++        expiredKeys.push(k);
++      } else {
++        valid.push({ key: k, createdAt: entry.createdAt || 0 });
++      }
++    }
++
++    for (const k of expiredKeys) {
++      await signatureKv.remove(k).catch(() => {});
++    }
++
++    if (valid.length > MAX_PERSISTED_SIGNATURES) {
++      valid.sort((a, b) => b.createdAt - a.createdAt);
++      const toRemove = valid.slice(MAX_PERSISTED_SIGNATURES);
++      for (const item of toRemove) {
++        await signatureKv.remove(item.key).catch(() => {});
++      }
++    }
++  } catch {
++    // Fail-open
++  }
++}
++
++/**
++ * Store a thought signature for a tool_call_id with optional sessionId namespace (RAM + SQLite async).
++ * `model` is the model that produced the signature; lookups for another model family skip it.
++ */
++export function storeGeminiThoughtSignature(toolCallId, signature, sessionId = null, model = null) {
++  if (typeof toolCallId !== "string" || !toolCallId) return;
++  if (typeof signature !== "string" || !signature) return;
++
++  const now = Date.now();
++  const family = signatureFamily(model);
++  pruneMemoryExpired();
++
++  const keys = [];
++  if (sessionId && typeof sessionId === "string") {
++    keys.push(`${sessionId}:${toolCallId}`);
++  }
++  keys.push(toolCallId);
++
++  for (const k of keys) {
++    memorySignatures.set(k, {
++      signature,
++      family,
++      expiresAt: now + MEMORY_TTL_MS,
++    });
++
++    // Async persist to SQLite kv table without blocking
++    signatureKv.set(k, {
++      signature,
++      family,
++      createdAt: now,
++      expiresAt: now + PERSISTED_TTL_MS,
++    }).catch(() => {});
++  }
++
++  maybePrunePersisted().catch(() => {});
++}
++
++/**
++ * Retrieve a thought signature by tool_call_id (RAM first, then SQLite fallback).
++ * `model` is the target model; signatures produced by another model family are ignored.
++ */
++export async function getGeminiThoughtSignature(toolCallId, sessionId = null, model = null) {
++  if (typeof toolCallId !== "string" || !toolCallId) return null;
++
++  const family = signatureFamily(model);
++  pruneMemoryExpired();
++
++  if (sessionId && typeof sessionId === "string") {
++    const sessionKey = `${sessionId}:${toolCallId}`;
++    const sessionEntry = memorySignatures.get(sessionKey);
++    if (sessionEntry && sessionEntry.expiresAt > Date.now() && isCompatible(sessionEntry, family)) {
++      return sessionEntry.signature;
++    }
++  }
++
++  const entry = memorySignatures.get(toolCallId);
++  if (entry && entry.expiresAt > Date.now() && isCompatible(entry, family)) {
++    return entry.signature;
++  }
++
++  try {
++    if (sessionId && typeof sessionId === "string") {
++      const sessionKey = `${sessionId}:${toolCallId}`;
++      const sessionRow = await signatureKv.get(sessionKey);
++      if (sessionRow && typeof sessionRow.signature === "string" && (!sessionRow.expiresAt || sessionRow.expiresAt > Date.now()) && isCompatible(sessionRow, family)) {
++        memorySignatures.set(sessionKey, {
++          signature: sessionRow.signature,
++          family: sessionRow.family || null,
++          expiresAt: Date.now() + MEMORY_TTL_MS,
++        });
++        return sessionRow.signature;
++      }
++    }
++
++    const row = await signatureKv.get(toolCallId);
++    if (row && typeof row.signature === "string") {
++      if (row.expiresAt && row.expiresAt <= Date.now()) {
++        signatureKv.remove(toolCallId).catch(() => {});
++        return null;
++      }
++      if (!isCompatible(row, family)) return null;
++      memorySignatures.set(toolCallId, {
++        signature: row.signature,
++        family: row.family || null,
++        expiresAt: Date.now() + MEMORY_TTL_MS,
++      });
++      return row.signature;
++    }
++  } catch {
++    // Fail-open
++  }
++
++  return null;
++}
++
++/**
++ * Synchronous get from RAM cache only (for sync translators).
++ * `model` is the target model; signatures produced by another model family are ignored.
++ */
++export function getGeminiThoughtSignatureSync(toolCallId, sessionId = null, model = null) {
++  if (typeof toolCallId !== "string" || !toolCallId) return null;
++  const family = signatureFamily(model);
++  pruneMemoryExpired();
++
++  if (sessionId && typeof sessionId === "string") {
++    const sessionKey = `${sessionId}:${toolCallId}`;
++    const sessionEntry = memorySignatures.get(sessionKey);
++    if (sessionEntry && sessionEntry.expiresAt > Date.now() && isCompatible(sessionEntry, family)) {
++      return sessionEntry.signature;
++    }
++  }
++
++  const entry = memorySignatures.get(toolCallId);
++  if (entry && entry.expiresAt > Date.now() && isCompatible(entry, family)) {
++    return entry.signature;
++  }
++  return null;
++}
 +
 +/**
 + * Conversation identity for turn signatures: everything stable that gives a turn its context -
@@ -1472,12 +1617,50 @@ index 71fb94b8..f11fc828 100644
 +  }
 +  return null;
 +}
+diff --git a/open-sse/services/provider.js b/open-sse/services/provider.js
+index d789df3..e3368ef 100644
+--- a/open-sse/services/provider.js
++++ b/open-sse/services/provider.js
+@@ -1,6 +1,7 @@
+ import { PROVIDERS } from "../config/providers.js";
+ import { OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE } from "../providers/shared.js";
+ import { ROLE } from "../translator/schema/roles.js";
++import { FORMATS } from "../translator/formats.js";
+ 
+ const OPENAI_COMPATIBLE_PREFIX = "openai-compatible-";
+ const OPENAI_COMPATIBLE_DEFAULTS = {
+@@ -143,6 +144,15 @@ export function getTargetFormat(provider, credentials = null) {
+   return config.format || "openai";
+ }
+ 
++// Antigravity's Gemini chat API wraps GenerateContent in a Cloud Code envelope.
++// Its executor can adapt that envelope without translating the Gemini payload.
++// Other Antigravity models (including image generation) keep their own path.
++export function supportsNativeGemini(provider, model) {
++  if (getTargetFormat(provider) === FORMATS.GEMINI) return true;
++  return provider === "antigravity" && typeof model === "string"
++    && model.startsWith("gemini-") && !/image|imagen/i.test(model);
++}
++
+ // Resolve which transport to use for a provider given the client sourceFormat.
+ // Multi-endpoint providers (transport.transports[]) pick the entry matching sourceFormat
+ // to avoid lossy translation; falls back to the default transport when no match.
+diff --git a/open-sse/services/thoughtSignatureStore.js b/open-sse/services/thoughtSignatureStore.js
+index 907c6a1..953e078 100644
+--- a/open-sse/services/thoughtSignatureStore.js
++++ b/open-sse/services/thoughtSignatureStore.js
+@@ -544,3 +544,5 @@ export function captureSignedTurns(response, scope) {
+     return false;
+   });
+ }
++
++export * from "./geminiTurnStore.js";
 diff --git a/open-sse/translator/concerns/thinkingUnified.js b/open-sse/translator/concerns/thinkingUnified.js
-index c31fab4d..fd0d00b3 100644
+index 2be4f51..fff694d 100644
 --- a/open-sse/translator/concerns/thinkingUnified.js
 +++ b/open-sse/translator/concerns/thinkingUnified.js
-@@ -6,6 +6,8 @@ import { getCapabilitiesForModel } from "../../providers/capabilities.js";
- import { getThinkingLevels } from "../../providers/thinkingLevels.js";
+@@ -7,6 +7,8 @@ import { getThinkingLevels } from "../../providers/thinkingLevels.js";
+ import { CODEX_PERSISTENT } from "../../providers/registry/codex.js";
  import { PROVIDERS } from "../../providers/index.js";
  import { LEVEL_TO_BUDGET, budgetToLevel, effortToBudget, effortToThinkingLevel } from "./thinking.js";
 +import { DEFAULT_PROVIDER_THINKING_BUDGET, NATIVE_GEMINI_THINKING_KEYS } from "../../config/runtimeConfig.js";
@@ -1485,7 +1668,7 @@ index c31fab4d..fd0d00b3 100644
  
  // Map a target wire-format to its native thinking format (when capability has none).
  const FORMAT_TO_NATIVE = {
-@@ -460,7 +462,7 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "",
+@@ -472,7 +474,7 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "",
  // Mutates and returns body. No-op when model has no reasoning capability.
  // `intent` is a pre-captured config (from captureThinking on the original body);
  // falls back to extracting from the current body when omitted.
@@ -1494,10 +1677,10 @@ index c31fab4d..fd0d00b3 100644
    if (!body || typeof body !== "object") return body;
  
    const { cleanModel, override } = parseSuffix(model);
-@@ -476,6 +478,16 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
- 
+@@ -492,6 +494,16 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
+     if (!cfg) return body;
+   }
    const fmt = resolveFormat(targetFormat, cleanModel, provider);
-   const supportedLevels = getThinkingLevels(provider, cleanModel);
 +  // A translated/native Responses request already owns its wire options; preserve explicit effort and opaque reasoning fields without inventing a summary.
 +  if (preserveResponsesOptions && targetFormat === FORMATS.OPENAI_RESPONSES) {
 +    const current = body.reasoning && typeof body.reasoning === "object" && !Array.isArray(body.reasoning) ? body.reasoning : {};
@@ -1511,7 +1694,7 @@ index c31fab4d..fd0d00b3 100644
    // Anthropic's `display` (summarized | omitted) decides whether thinking text
    // comes back at all; keep what the client asked for instead of resetting it.
    // An OpenAI-shaped client's ask arrives via the captured intent instead.
-@@ -484,3 +496,34 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
+@@ -500,3 +512,34 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
    applyFormat(fmt, body, cfg, caps, supportedLevels, display, cleanModel, isOpenAICompatibleNode(provider));
    return body;
  }
@@ -1547,7 +1730,7 @@ index c31fab4d..fd0d00b3 100644
 +  return { ...body, [generationKey]: { ...generation, [thinkingKey]: thinking } };
 +}
 diff --git a/open-sse/translator/formats/gemini.js b/open-sse/translator/formats/gemini.js
-index 3e8a7066..be5bb907 100644
+index 3e8a706..be5bb90 100644
 --- a/open-sse/translator/formats/gemini.js
 +++ b/open-sse/translator/formats/gemini.js
 @@ -1,8 +1,10 @@
@@ -1770,10 +1953,10 @@ index 3e8a7066..be5bb907 100644
 -
 -
 diff --git a/open-sse/translator/index.js b/open-sse/translator/index.js
-index a1fd808e..243cade3 100644
+index 0ca131b..4bab98d 100644
 --- a/open-sse/translator/index.js
 +++ b/open-sse/translator/index.js
-@@ -1,15 +1,18 @@
+@@ -1,12 +1,14 @@
  import { FORMATS } from "./formats.js";
 -import { ensureToolCallIds, fixMissingToolResponses } from "./concerns/toolCall.js";
 +import { OPENAI_TOOL_CHOICE_NONE } from "./schema/index.js";
@@ -1791,16 +1974,12 @@ index a1fd808e..243cade3 100644
  import { ensureStreamToolCallIds } from "../utils/streamHelpers.js";
  import { AntigravityExecutor } from "../executors/antigravity.js";
  import { PROVIDERS } from "../providers/index.js";
-+import { getCapabilitiesForModel } from "../providers/capabilities.js";
- import { ROLE, GEMINI_ROLE } from "./schema/roles.js";
- 
- // Registry for translators. Lazy-init guards against circular-import order:
-@@ -66,11 +69,14 @@ function detectClientLastRole(body) {
+@@ -69,11 +71,14 @@ function detectClientLastRole(body) {
  }
  
  // Translate request: source -> openai -> target
--export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null) {
-+export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, serverPartsTenant = null) {
+-export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, claudeBinding = null) {
++export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, claudeBinding = null, serverPartsTenant = null) {
    ensureInitialized();
    let result = body;
    // Role the client actually ended on, before any translator drops an emptied turn.
@@ -1811,7 +1990,7 @@ index a1fd808e..243cade3 100644
  
    // Strip explicit content types (opt-in via strip[] in PROVIDER_MODELS entry)
    stripContentTypes(result, stripList);
-@@ -79,13 +85,15 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -82,13 +87,15 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
    normalizeThinkingConfig(result);
  
    // Always ensure tool_calls have id (some providers require it)
@@ -1830,7 +2009,7 @@ index a1fd808e..243cade3 100644
      fixMissingToolResponses(result);
    }
  
-@@ -97,6 +105,13 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -100,6 +107,13 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
    const clientSessionId = captureSessionId(result, credentials, connectionId, targetFormat);
    // Expose to downstream translators (gemini-cli/antigravity envelopes) that run after envelope is stripped
    if (credentials) credentials._clientSessionId = clientSessionId;
@@ -1844,7 +2023,7 @@ index a1fd808e..243cade3 100644
    let sourceToolNameMap = null;
  
    const translationOptions = {
-@@ -145,6 +160,46 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -156,6 +170,46 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
      applyThinking(targetFormat, model, result, provider, thinkingIntent, { preserveResponsesOptions: targetFormat === FORMATS.OPENAI_RESPONSES });
    }
  
@@ -1892,20 +2071,19 @@ index a1fd808e..243cade3 100644
    // This handles hybrid requests (e.g., OpenAI messages + Claude tools)
    if (targetFormat === FORMATS.OPENAI) {
 diff --git a/open-sse/translator/request/openai-to-gemini.js b/open-sse/translator/request/openai-to-gemini.js
-index 6f6cd5b0..8ef8460a 100644
+index ae8ccce..1ad5199 100644
 --- a/open-sse/translator/request/openai-to-gemini.js
 +++ b/open-sse/translator/request/openai-to-gemini.js
-@@ -2,7 +2,8 @@ import { register } from "../index.js";
+@@ -1,6 +1,8 @@
+ import { register } from "../index.js";
  import { FORMATS } from "../formats.js";
- import { DEFAULT_THINKING_AG_SIGNATURE, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE } from "../../config/defaultThinkingSignature.js";
  import { openaiToClaudeRequestForAntigravity } from "./openai-to-claude.js";
--import { getGeminiThoughtSignatureSync } from "../../services/thoughtSignatureStore.js";
++import { geminiTurnScope, getGeminiServerPartsSync, findGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
 +import { safeParseJSON } from "../concerns/json.js";
-+import { getGeminiThoughtSignatureSync, findGeminiTurnSignature, geminiTurnScope, getGeminiServerPartsSync, findGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
  function generateUUID() {
    return crypto.randomUUID();
  }
-@@ -16,10 +17,18 @@ import {
+@@ -14,10 +16,18 @@ import {
    generateSessionId,
    generateProjectId,
    cleanJSONSchemaForAntigravity,
@@ -1926,7 +2104,7 @@ index 6f6cd5b0..8ef8460a 100644
  import { isGemini4Model } from "../../providers/capabilities.js";
  
  // Sanitize function names for Gemini API.
-@@ -37,6 +46,22 @@ function sanitizeGeminiFunctionName(name) {
+@@ -35,6 +45,22 @@ function sanitizeGeminiFunctionName(name) {
    return sanitized.substring(0, 64);
  }
  
@@ -1949,7 +2127,7 @@ index 6f6cd5b0..8ef8460a 100644
  /**
   * Rewrites duplicate tool_call_ids so every emitted functionCall id is unique.
   *
-@@ -73,8 +98,20 @@ function createToolCallIdUniquifier() {
+@@ -71,8 +97,20 @@ function createToolCallIdUniquifier() {
    };
  }
  
@@ -1966,12 +2144,12 @@ index 6f6cd5b0..8ef8460a 100644
 +}
 +
  // Core: Convert OpenAI request to Gemini format (base for all variants)
--function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG_SIGNATURE, sessionId = null) {
-+function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG_SIGNATURE, sessionId = null, serverPartsSessionId = null) {
+-function openaiToGeminiBase(model, body, stream) {
++function openaiToGeminiBase(model, body, stream, serverPartsSessionId = null) {
    const result = {
      model: model,
      contents: [],
-@@ -93,50 +130,66 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
+@@ -91,50 +129,66 @@ function openaiToGeminiBase(model, body, stream) {
    if (allowSampling && body.top_k !== undefined) {
      result.generationConfig.topK = body.top_k;
    }
@@ -2075,7 +2253,7 @@ index 6f6cd5b0..8ef8460a 100644
  
    // Convert messages
    if (body.messages && Array.isArray(body.messages)) {
-@@ -145,12 +198,10 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
+@@ -143,12 +197,10 @@ function openaiToGeminiBase(model, body, stream) {
        const role = msg.role;
        const content = msg.content;
  
@@ -2092,83 +2270,45 @@ index 6f6cd5b0..8ef8460a 100644
          const parts = convertOpenAIContentToParts(content);
          if (parts.length > 0) {
            result.contents.push({ role: GEMINI_ROLE.USER, parts });
-@@ -158,30 +209,50 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
+@@ -156,20 +208,28 @@ function openaiToGeminiBase(model, body, stream) {
        } else if (role === ROLE.ASSISTANT) {
          const parts = [];
  
-+        const text = content ? (typeof content === "string" ? content : extractTextContent(content)) : "";
-+        const turnSystem = turnInstructionParts.length > 0
-+          ? { role: GEMINI_ROLE.USER, parts: turnInstructionParts }
-+          : null;
-+        const turnScope = geminiTurnScope(normalizeGeminiContents(result.contents, model, { synthesizeTerminalToolResponse: false }), turnSystem);
-+        // Signature the provider issued for this tool-free turn (Gemini only accepts its own).
-+        const turnSig = msg.tool_calls?.length
-+          ? null
-+          : findGeminiTurnSignature({ reasoning: msg.reasoning_content, content: text, scope: turnScope, sessionId: serverPartsSessionId }, model);
-+        // Server-side tool parts (googleSearch toolCall/toolResponse) that preceded the
-+        // text of this turn must go back verbatim or Gemini 3 rejects the request.
-+        const serverTurnParts = findGeminiServerPartsForTurn({ reasoning: msg.reasoning_content, content: text, scope: turnScope, sessionId: serverPartsSessionId }, model);
-+
-         // Thinking/reasoning → thought part with signature
-         if (msg.reasoning_content) {
-           parts.push({
-             thought: true,
-             text: msg.reasoning_content
-           });
--          parts.push({
--            thoughtSignature: signature,
--            text: ""
--          });
-+          if (!turnSig) {
-+            parts.push({
-+              thoughtSignature: signature,
-+              text: ""
-+            });
-+          }
-         }
- 
+-        // Signed parts are restored only after the complete turn has been normalized.
 -        if (content) {
 -          const text = typeof content === "string" ? content : extractTextContent(content);
 -          if (text) {
 -            parts.push({ text });
 -          }
-+        const contentParts = typeof content === "string"
-+          ? (content ? [{ text: content }] : [])
-+          : convertOpenAIContentToParts(content);
++        const text = content ? (typeof content === "string" ? content : extractTextContent(content)) : "";
++        const turnSystem = turnInstructionParts.length > 0
++          ? { role: GEMINI_ROLE.USER, parts: turnInstructionParts }
++          : null;
++        const turnScope = geminiTurnScope(normalizeGeminiContents(result.contents, model, { synthesizeTerminalToolResponse: false }), turnSystem);
++        // Server-side tool parts (googleSearch toolCall/toolResponse) that preceded the
++        // text of this turn must go back verbatim or Gemini 3 rejects the request.
++        const serverTurnParts = findGeminiServerPartsForTurn({ reasoning: msg.reasoning_content, content: text, scope: turnScope, sessionId: serverPartsSessionId }, model);
++
 +        if (serverTurnParts) parts.push(...serverTurnParts);
-+        if (contentParts.length > 0) {
-+          const [first, ...rest] = contentParts;
-+          parts.push(turnSig ? { ...first, thoughtSignature: turnSig } : first);
-+          parts.push(...rest);
-+        } else if (turnSig) {
-+          parts.push({ thoughtSignature: turnSig, text: "" });
++        if (text) {
++          parts.push({ text });
          }
  
          if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
 -          const toolCallIds = [];
-           let firstFunctionCallSeen = false;
            for (const tc of msg.tool_calls) {
              if (tc.type !== OPENAI_BLOCK.FUNCTION) continue;
 +            if (tc.id && tc.function?.name) tcID2Name.set(tc.id, tc.function.name);
  
              const args = tryParseJSON(tc.function?.arguments || "{}");
-             const cachedSig = tc.id ? getGeminiThoughtSignatureSync(tc.id, sessionId, model) : null;
-@@ -189,8 +260,10 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
-             const callSig = cachedSig || (!firstFunctionCallSeen ? signature : undefined);
-             firstFunctionCallSeen = true;
- 
--            // Emitted id is uniquified; the thought-signature lookup above stays
--            // on the ORIGINAL id so a cached signature is still found. #4532
 +            const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope) : null;
 +            if (serverParts) parts.push(...serverParts);
-+            // Emitted id is uniquified; signature and server-part lookups stay on
-+            // the ORIGINAL id so cached entries are still found.
              const emitId = toolCallIdUniquifier.next(tc.id);
  
              const part = {
-@@ -204,137 +277,119 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
-               part.thoughtSignature = callSig;
-             }
+@@ -180,137 +240,119 @@ function openaiToGeminiBase(model, body, stream) {
+               }
+             };
              parts.push(part);
 -            // The NAME travels with the pair for the same reason the id does:
 -            // tcID2Name is a conversation-wide id->name map, so a later call
@@ -2337,8 +2477,8 @@ index 6f6cd5b0..8ef8460a 100644
  
  // OpenAI -> Gemini (standard API)
  export function openaiToGeminiRequest(model, body, stream, credentials = null) {
--  return openaiToGeminiBase(model, body, stream, DEFAULT_THINKING_AG_SIGNATURE, credentials?._clientSessionId);
-+  const result = openaiToGeminiBase(model, body, stream, DEFAULT_THINKING_AG_SIGNATURE, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId || null);
+-  return openaiToGeminiBase(model, body, stream);
++  const result = openaiToGeminiBase(model, body, stream, credentials?._geminiServerPartsSessionId || null);
 +  // The response of this request is a new turn of this exact history (see geminiTurnScope).
 +  if (credentials) credentials._geminiTurnScope = geminiTurnScope(result.contents, result.systemInstruction);
 +  return result;
@@ -2346,8 +2486,8 @@ index 6f6cd5b0..8ef8460a 100644
  
  // OpenAI -> Gemini CLI (Cloud Code Assist)
  export function openaiToGeminiCLIRequest(model, body, stream, credentials = null) {
--  const gemini = openaiToGeminiBase(model, body, stream, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE, credentials?._clientSessionId);
-+  const gemini = openaiToGeminiBase(model, body, stream, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId || null);
+-  const gemini = openaiToGeminiBase(model, body, stream);
++  const gemini = openaiToGeminiBase(model, body, stream, credentials?._geminiServerPartsSessionId || null);
 +  if (credentials) credentials._geminiTurnScope = geminiTurnScope(gemini.contents, gemini.systemInstruction);
    // Thinking is normalized centrally by applyThinking (thinkingUnified.js) after translation.
  
@@ -2376,7 +2516,7 @@ index 6f6cd5b0..8ef8460a 100644
  
    return gemini;
  }
-@@ -369,11 +424,14 @@ function wrapInCloudCodeEnvelope(model, geminiCLI, credentials = null, isAntigra
+@@ -345,11 +387,14 @@ function wrapInCloudCodeEnvelope(model, geminiCLI, credentials = null, isAntigra
    }
  
    if (geminiCLI.tools?.length > 0) {
@@ -2393,7 +2533,7 @@ index 6f6cd5b0..8ef8460a 100644
    return envelope;
  }
  
-@@ -486,7 +544,7 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
+@@ -454,7 +499,7 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
      if (functionDeclarations.length > 0) {
        envelope.request.tools = [{ functionDeclarations }];
        envelope.request.toolConfig = {
@@ -2402,7 +2542,7 @@ index 6f6cd5b0..8ef8460a 100644
        };
      }
    }
-@@ -507,6 +565,9 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
+@@ -475,6 +520,9 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
      envelope.request.systemInstruction = { role: GEMINI_ROLE.USER, parts: systemParts };
    }
  
@@ -2412,7 +2552,7 @@ index 6f6cd5b0..8ef8460a 100644
    envelope.request.contents = normalizeGeminiContents(envelope.request.contents, model);
    return envelope;
  }
-@@ -524,11 +585,11 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
+@@ -492,11 +540,11 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
      return wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials);
    }
  
@@ -2426,44 +2566,21 @@ index 6f6cd5b0..8ef8460a 100644
 -register(FORMATS.OPENAI, FORMATS.GEMINI_CLI, (model, body, stream, credentials) => wrapInCloudCodeEnvelope(model, openaiToGeminiCLIRequest(model, body, stream), credentials), null);
 +register(FORMATS.OPENAI, FORMATS.GEMINI_CLI, (model, body, stream, credentials) => wrapInCloudCodeEnvelope(model, openaiToGeminiCLIRequest(model, body, stream, credentials), credentials), null);
  register(FORMATS.OPENAI, FORMATS.ANTIGRAVITY, openaiToAntigravityRequest, null);
-diff --git a/open-sse/translator/request/openai-to-vertex.js b/open-sse/translator/request/openai-to-vertex.js
-index 8fe8e637..70216295 100644
---- a/open-sse/translator/request/openai-to-vertex.js
-+++ b/open-sse/translator/request/openai-to-vertex.js
-@@ -1,7 +1,7 @@
- import { register } from "../index.js";
- import { FORMATS } from "../formats.js";
- import { openaiToGeminiRequest } from "./openai-to-gemini.js";
--import { DEFAULT_THINKING_VERTEX_SIGNATURE } from "../../config/defaultThinkingSignature.js";
-+import { DEFAULT_THINKING_VERTEX_SIGNATURE, SYNTHETIC_THINKING_SIGNATURES } from "../../config/defaultThinkingSignature.js";
- 
- /**
-  * Post-process a Gemini-format body for Vertex AI compatibility:
-@@ -17,7 +17,7 @@ function postProcessForVertex(body) {
- 
-     for (const part of turn.parts) {
-       // Replace any synthetic signature with Vertex-native one
--      if (part.thoughtSignature !== undefined) {
-+      if (part.thoughtSignature !== undefined && SYNTHETIC_THINKING_SIGNATURES.has(part.thoughtSignature)) {
-         part.thoughtSignature = DEFAULT_THINKING_VERTEX_SIGNATURE;
-       }
-       // Strip id from functionCall
 diff --git a/open-sse/translator/response/gemini-to-openai.js b/open-sse/translator/response/gemini-to-openai.js
-index 14c47939..1e9da0b0 100644
+index ca20cb1..93a5cf9 100644
 --- a/open-sse/translator/response/gemini-to-openai.js
 +++ b/open-sse/translator/response/gemini-to-openai.js
-@@ -6,7 +6,8 @@ import { toOpenAIUsage } from "../concerns/usage.js";
+@@ -6,6 +6,8 @@ import { toOpenAIUsage } from "../concerns/usage.js";
  import { reasoningDelta } from "../concerns/reasoning.js";
  import { encodeDataUri } from "../concerns/image.js";
  import { toOpenAIFinish } from "../concerns/finishReason.js";
--import { storeGeminiThoughtSignature } from "../../services/thoughtSignatureStore.js";
 +import { resolveToolName } from "../../utils/opencodeFingerprint.js";
 +import { storeGeminiThoughtSignature, storeGeminiTurnSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
  
  // Build chunk meta for current gemini state
  function chunkMeta(state) {
-@@ -17,13 +18,19 @@ function chunkMeta(state) {
- function emitFunctionCall(functionCall, state, signature = null) {
+@@ -16,10 +18,19 @@ function chunkMeta(state) {
+ function emitFunctionCall(functionCall, state) {
    const rawName = functionCall.name;
    // Restore original tool name from mapping (AG cloaking)
 -  const fcName = state.toolNameMap?.get(rawName) || rawName;
@@ -2471,9 +2588,9 @@ index 14c47939..1e9da0b0 100644
    const fcArgs = functionCall.args || {};
    const toolCallIndex = state.functionIndex++;
    const callId = functionCall.id || `${fcName}-${Date.now()}-${toolCallIndex}`;
-   if (signature) {
-     storeGeminiThoughtSignature(callId, signature, state.sessionId, state.model);
-   }
++  if (signature) {
++    storeGeminiThoughtSignature(callId, signature, state.sessionId, state.model);
++  }
 +  // Server-side parts accumulated so far in this turn belong to this call: they
 +  // must be replayed verbatim ahead of its functionCall on later requests.
 +  if (state.geminiServerParts?.length) {
@@ -2483,7 +2600,7 @@ index 14c47939..1e9da0b0 100644
    const toolCall = {
      id: callId,
      index: toolCallIndex,
-@@ -37,6 +44,17 @@ function emitFunctionCall(functionCall, state, signature = null) {
+@@ -33,6 +44,17 @@ function emitFunctionCall(functionCall, state) {
    return buildChunk(chunkMeta(state), { tool_calls: [toolCall] }, null);
  }
  
@@ -2501,7 +2618,7 @@ index 14c47939..1e9da0b0 100644
  // Convert Gemini response chunk to OpenAI format
  export function geminiToOpenAIResponse(chunk, state) {
    if (!chunk) return null;
-@@ -61,6 +79,13 @@ export function geminiToOpenAIResponse(chunk, state) {
+@@ -57,18 +79,46 @@ export function geminiToOpenAIResponse(chunk, state) {
    // Process parts
    if (content?.parts) {
      for (const part of content.parts) {
@@ -2512,23 +2629,35 @@ index 14c47939..1e9da0b0 100644
 +        (state.geminiServerParts ??= []).push(part);
 +        continue;
 +      }
-       const hasThoughtSig = part.thoughtSignature || part.thought_signature;
-       if (hasThoughtSig && typeof hasThoughtSig === "string") {
-         state.pendingThoughtSignature = hasThoughtSig;
-@@ -78,11 +103,7 @@ export function geminiToOpenAIResponse(chunk, state) {
-         }
++      const hasThoughtSig = part.thoughtSignature || part.thought_signature;
++      if (hasThoughtSig && typeof hasThoughtSig === "string") {
++        state.pendingThoughtSignature = hasThoughtSig;
++      }
+       const isThought = part.thought === true;
  
-         if (hasTextContent) {
--          results.push(buildChunk(
--            chunkMeta(state),
--            isThought ? reasoningDelta(part.text) : { content: part.text },
--            null
--          ));
++      // Handle thought signature (thinking mode)
++      if (hasThoughtSig) {
++        const hasTextContent = part.text !== undefined && part.text !== "";
++        const hasFunctionCall = !!part.functionCall;
++
++        // Standalone thoughtSignature part (no text, no functionCall): keep pending for next functionCall
++        if (!hasTextContent && !hasFunctionCall) {
++          continue;
++        }
++
++        if (hasTextContent) {
 +          results.push(emitText(part, isThought, state));
-         }
- 
-         if (hasFunctionCall) {
-@@ -97,11 +118,7 @@ export function geminiToOpenAIResponse(chunk, state) {
++        }
++
++        if (hasFunctionCall) {
++          results.push(emitFunctionCall(part.functionCall, state, hasThoughtSig));
++          state.pendingThoughtSignature = null;
++        }
++        continue;
++      }
++
+       // Text content. Gemini marks model-internal thinking with `thought: true`.
+       // Some responses include a thoughtSignature, but Google AI Studio/Gemini API
        // can also stream thought parts without a signature; those must not be
        // surfaced as normal assistant content in OpenAI-compatible clients.
        if (part.text !== undefined && part.text !== "") {
@@ -2541,7 +2670,7 @@ index 14c47939..1e9da0b0 100644
        }
  
        // Function call
-@@ -136,6 +153,26 @@ export function geminiToOpenAIResponse(chunk, state) {
+@@ -101,6 +151,26 @@ export function geminiToOpenAIResponse(chunk, state) {
  
    // Finish reason - include usage in final chunk
    if (candidate.finishReason) {
@@ -2569,7 +2698,7 @@ index 14c47939..1e9da0b0 100644
      if (finishReason === OPENAI_FINISH.STOP && state.geminiToolCallCount > 0) {
        finishReason = OPENAI_FINISH.TOOL_CALLS;
 diff --git a/open-sse/translator/response/openai-to-antigravity.js b/open-sse/translator/response/openai-to-antigravity.js
-index 506f8e5c..a9e11c27 100644
+index 506f8e5..a9e11c2 100644
 --- a/open-sse/translator/response/openai-to-antigravity.js
 +++ b/open-sse/translator/response/openai-to-antigravity.js
 @@ -1,6 +1,7 @@
@@ -2591,7 +2720,7 @@ index 506f8e5c..a9e11c27 100644
            name: originalName,
 diff --git a/open-sse/utils/antigravityNative.js b/open-sse/utils/antigravityNative.js
 new file mode 100644
-index 00000000..5761ed80
+index 0000000..5761ed8
 --- /dev/null
 +++ b/open-sse/utils/antigravityNative.js
 @@ -0,0 +1,505 @@
@@ -3101,7 +3230,7 @@ index 00000000..5761ed80
 +  });
 +}
 diff --git a/open-sse/utils/proxyFetch.js b/open-sse/utils/proxyFetch.js
-index 3342d7bc..36eb3bcf 100644
+index 3342d7b..36eb3bc 100644
 --- a/open-sse/utils/proxyFetch.js
 +++ b/open-sse/utils/proxyFetch.js
 @@ -537,6 +537,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
@@ -3121,10 +3250,10 @@ index 3342d7bc..36eb3bcf 100644
        if (proxyOptions?.strictProxy === true) {
          throw new Error(`[ProxyFetch] Proxy required but failed (strictProxy=true): ${proxyError.message}`);
 diff --git a/open-sse/utils/sessionManager.js b/open-sse/utils/sessionManager.js
-index 4f701b88..8fb60815 100644
+index 29573f9..d93538d 100644
 --- a/open-sse/utils/sessionManager.js
 +++ b/open-sse/utils/sessionManager.js
-@@ -220,6 +220,22 @@ export function resolveSessionIdentity({ headers, body, connectionId, workspaceI
+@@ -221,6 +221,22 @@ export function resolveSessionIdentity({ headers, body, connectionId, workspaceI
      return { sessionId: deriveSessionId(connectionId), ephemeral: false };
  }
  
@@ -3148,7 +3277,7 @@ index 4f701b88..8fb60815 100644
      return resolveSessionIdentity(opts).sessionId;
  }
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 1e0b8e50..64104c90 100644
+index 1e0b8e5..64104c9 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -1,15 +1,20 @@
@@ -3734,7 +3863,7 @@ index 1e0b8e50..64104c90 100644
      reqLogger,
      toolNameMap,
 diff --git a/open-sse/utils/streamHandler.js b/open-sse/utils/streamHandler.js
-index 1643a8d0..ab004097 100644
+index 1643a8d..ab00409 100644
 --- a/open-sse/utils/streamHandler.js
 +++ b/open-sse/utils/streamHandler.js
 @@ -15,11 +15,23 @@ function getTimeString() {
@@ -3897,7 +4026,7 @@ index 1643a8d0..ab004097 100644
  }
 -
 diff --git a/open-sse/utils/streamHelpers.js b/open-sse/utils/streamHelpers.js
-index fd4d0847..571d03df 100644
+index a378a47..54e4018 100644
 --- a/open-sse/utils/streamHelpers.js
 +++ b/open-sse/utils/streamHelpers.js
 @@ -2,9 +2,50 @@ import { FORMATS } from "../translator/formats.js";
@@ -3976,7 +4105,7 @@ index fd4d0847..571d03df 100644
      ? formatSSE({ type: "error", error }, FORMATS.CLAUDE)
      : formatSSE({ error }, clientFormat) + SSE_DONE;
 diff --git a/open-sse/utils/usageTracking.js b/open-sse/utils/usageTracking.js
-index c3441222..64ea092f 100644
+index c344122..64ea092 100644
 --- a/open-sse/utils/usageTracking.js
 +++ b/open-sse/utils/usageTracking.js
 @@ -83,7 +83,7 @@ export function filterUsageForFormat(usage, targetFormat) {
@@ -3988,32 +4117,8 @@ index c3441222..64ea092f 100644
        'input_tokens_details', 'output_tokens_details',
        'estimated'
      ],
-diff --git a/src/app/api/providers/[id]/models/route.js b/src/app/api/providers/[id]/models/route.js
-index 9d794461..ae6ca5da 100644
---- a/src/app/api/providers/[id]/models/route.js
-+++ b/src/app/api/providers/[id]/models/route.js
-@@ -10,6 +10,7 @@ import { resolveKiroModels } from "open-sse/services/kiroModels.js";
- import { resolveKimchiModels } from "open-sse/services/kimchiModels.js";
- import { resolveQoderModels } from "open-sse/services/qoderModels.js";
- import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
-+import { resolveAIStudioModels } from "open-sse/services/aistudioModels.js";
- import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
- import { resolveCursorModels } from "open-sse/services/cursorModels.js";
- import { resolveZedModels } from "open-sse/shared/zedAuth.js";
-@@ -216,6 +217,11 @@ function buildQoderModelsResolver(providerId) {
- 
- // Provider models endpoints configuration
- const PROVIDER_MODELS_CONFIG = {
-+  aistudio: {
-+    customResolver: async (connection) => resolveAIStudioModels(connection, {
-+      proxyOptions: await resolveConnectionProxyConfig(connection.providerSpecificData || {}),
-+    }),
-+  },
-   "muse": {
-     url: "https://api.meta.ai/v1/models",
-     method: "GET",
 diff --git a/src/app/api/providers/[id]/test/testUtils.js b/src/app/api/providers/[id]/test/testUtils.js
-index 556124b3..57ef556a 100644
+index 556124b..57ef556 100644
 --- a/src/app/api/providers/[id]/test/testUtils.js
 +++ b/src/app/api/providers/[id]/test/testUtils.js
 @@ -853,6 +853,7 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
@@ -4025,7 +4130,7 @@ index 556124b3..57ef556a 100644
        case "runcrate":
        case "synthetic": {
 diff --git a/src/app/api/providers/validate/route.js b/src/app/api/providers/validate/route.js
-index 2e27bd74..b30e28a6 100644
+index 2e27bd7..b30e28a 100644
 --- a/src/app/api/providers/validate/route.js
 +++ b/src/app/api/providers/validate/route.js
 @@ -412,6 +412,7 @@ export async function POST(request) {
@@ -4037,7 +4142,7 @@ index 2e27bd74..b30e28a6 100644
          case "groq":
          case "xai":
 diff --git a/src/app/api/v1/models/[...model]/route.js b/src/app/api/v1/models/[...model]/route.js
-index 77df20f3..8ffcecc0 100644
+index 77df20f..8ffcecc 100644
 --- a/src/app/api/v1/models/[...model]/route.js
 +++ b/src/app/api/v1/models/[...model]/route.js
 @@ -17,12 +17,26 @@ export async function OPTIONS() {
@@ -4069,41 +4174,16 @@ index 77df20f3..8ffcecc0 100644
  function json(data, options = {}) {
    return Response.json(data, {
      ...options,
-diff --git a/src/app/api/v1/models/route.js b/src/app/api/v1/models/route.js
-index 6fcad48c..61b21485 100644
---- a/src/app/api/v1/models/route.js
-+++ b/src/app/api/v1/models/route.js
-@@ -17,6 +17,7 @@ import { resolveCopilotModels } from "open-sse/services/copilotModels.js";
- import { resolveClinepassModels, resolveClineModels } from "open-sse/services/clinepassModels.js";
- import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
- import { resolveCursorModels } from "open-sse/services/cursorModels.js";
-+import { resolveAIStudioModels } from "open-sse/services/aistudioModels.js";
- import { resolveZedModels } from "open-sse/shared/zedAuth.js";
- import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
- import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
-@@ -104,6 +105,12 @@ const LIVE_MODEL_RESOLVERS = {
-       return null;
-     }
-   },
-+  aistudio: async (conn) => {
-+    const result = await resolveAIStudioModels(conn, {
-+      proxyOptions: await resolveConnectionProxyConfig(conn.providerSpecificData || {}),
-+    });
-+    return result?.models?.length ? { models: result.models } : null;
-+  },
-   kiro: async (conn) => {
-     const result = await resolveKiroModels({
-       accessToken: conn.accessToken,
 diff --git a/src/app/api/v1alpha/models/[...path]/route.js b/src/app/api/v1alpha/models/[...path]/route.js
 new file mode 100644
-index 00000000..a4a2e714
+index 0000000..a4a2e71
 --- /dev/null
 +++ b/src/app/api/v1alpha/models/[...path]/route.js
 @@ -0,0 +1,2 @@
 +// Alpha generation uses the same native request, auth and streaming handler.
 +export { POST, OPTIONS } from "../../../v1beta/models/[...path]/route.js";
 diff --git a/src/app/api/v1beta/models/[...path]/route.js b/src/app/api/v1beta/models/[...path]/route.js
-index 19925a5c..203cac04 100644
+index 19925a5..203cac0 100644
 --- a/src/app/api/v1beta/models/[...path]/route.js
 +++ b/src/app/api/v1beta/models/[...path]/route.js
 @@ -9,7 +9,10 @@ import { getSettings } from "@/lib/localDb";
@@ -4395,7 +4475,7 @@ index 19925a5c..203cac04 100644
        credentials.connectionId,
        upstreamResponse.status,
 diff --git a/src/dashboardGuard.js b/src/dashboardGuard.js
-index 5b817750..2c65331a 100644
+index 5b81775..2c65331 100644
 --- a/src/dashboardGuard.js
 +++ b/src/dashboardGuard.js
 @@ -13,7 +13,7 @@ async function getCliToken() {
@@ -4427,8 +4507,29 @@ index 5b817750..2c65331a 100644
  }
  
  async function hasValidApiKey(request) {
+diff --git a/src/lib/modelCatalog/discovery.js b/src/lib/modelCatalog/discovery.js
+index a36f78e..84b4d52 100644
+--- a/src/lib/modelCatalog/discovery.js
++++ b/src/lib/modelCatalog/discovery.js
+@@ -1,3 +1,4 @@
++import { resolveAIStudioModels } from "open-sse/services/aistudioModels.js";
+ import { REGISTRY_MODEL_ENDPOINTS } from "@/shared/utils/selectableModels";
+ import { AI_PROVIDERS } from "@/shared/constants/providers";
+ import { FILTERS } from "@/app/api/providers/suggested-models/filters.js";
+@@ -225,6 +226,11 @@ function buildCodeBuddyModelsResolver(providerId) {
+ 
+ // Provider models endpoints configuration
+ const PROVIDER_MODELS_CONFIG = {
++  aistudio: {
++    customResolver: async (connection) => resolveAIStudioModels(connection, {
++      proxyOptions: await resolveConnectionProxyConfig(connection.providerSpecificData || {}),
++    }),
++  },
+   ...Object.fromEntries(REGISTRY_MODEL_ENDPOINTS.map((id) => [
+     id, createOpenAIModelsConfig(PROVIDERS[id]?.validateUrl),
+   ])),
 diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
-index 38645f89..02635145 100644
+index b9d2d51..ba6e613 100644
 --- a/src/sse/handlers/chat.js
 +++ b/src/sse/handlers/chat.js
 @@ -1,4 +1,6 @@
@@ -4438,7 +4539,7 @@ index 38645f89..02635145 100644
  
  import {
    getProviderCredentials,
-@@ -27,7 +29,7 @@ import * as log from "../utils/logger.js";
+@@ -31,7 +33,7 @@ import * as log from "../utils/logger.js";
  import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
  import { getProjectIdForConnection } from "open-sse/services/projectId.js";
  import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
@@ -4447,7 +4548,7 @@ index 38645f89..02635145 100644
  import { resolveSmartChoice } from "../services/systemoneRouter.js";
  import { detectClientTool } from "open-sse/utils/clientDetector.js";
  import { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } from "@/shared/constants/cliTools.js";
-@@ -43,18 +45,75 @@ function getClaudeCompactModel({ headers, endpoint }, body) {
+@@ -47,18 +49,75 @@ function getClaudeCompactModel({ headers, endpoint }, body) {
    return model.trim();
  }
  
@@ -4525,7 +4626,7 @@ index 38645f89..02635145 100644
    }
  
    // Build clientRawRequest for logging (if not provided)
-@@ -96,41 +155,73 @@ export async function handleChat(request, clientRawRequest = null) {
+@@ -100,43 +159,75 @@ export async function handleChat(request, clientRawRequest = null) {
  
    // Enforce API key if enabled in settings
    const settings = await getSettings();
@@ -4603,61 +4704,47 @@ index 38645f89..02635145 100644
 -  if (bypassResponse) return bypassResponse.response || bypassResponse;
 +  if (bypassResponse) return responseErrorForClient(bypassResponse.response || bypassResponse, options);
  
-   const requiredCapabilities = detectRequiredCapabilities(body);
+-  const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId };
++  const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, options };
+   const comboModels = await getComboModels(modelStr);
+   if (comboModels) return handleChatCombo(body, modelStr, comboModels, context);
  
-@@ -155,7 +246,7 @@ export async function handleChat(request, clientRawRequest = null) {
-             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-             cleanRawReq = { ...clientRawRequest, body: cleanBody };
-           }
--          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
-+          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, options);
-         },
-         log,
-         comboName: modelStr,
-@@ -203,7 +294,7 @@ export async function handleChat(request, clientRawRequest = null) {
-       body,
-       models: soloAugmented,
-       handleSingleModel: withCapacityAdapterStripping(
--        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
-+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, options),
-         adapterAdded
-       ),
-       log,
-@@ -212,13 +303,13 @@ export async function handleChat(request, clientRawRequest = null) {
-     });
-   }
+@@ -165,7 +256,7 @@ export async function handleChat(request, clientRawRequest = null) {
  
--  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
-+  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null, options);
+ // Top-level and nested combos share one request snapshot, but never share an active path.
+ async function handleChatCombo(body, modelStr, comboModels, context) {
+-  const { clientRawRequest, settings, keyAccess, sessionId, deferUnsupported } = context;
++  const { clientRawRequest, settings, keyAccess, sessionId, deferUnsupported, options } = context;
+   if (!Array.isArray(comboModels)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid combo members");
+   const path = new Set(context.path).add(modelStr);
+   const members = comboModels.filter((m) => typeof m === "string" && m && !path.has(m));
+@@ -230,6 +321,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
+   log.info("CHAT", `Combo "${modelStr}" with ${models.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+   return handleComboChat({
+     body, models, comboLookup, capabilityRank, deferUnsupported,
++    nativeResponseProjection: isNativeGeminiRequest(options) ? getNativeGeminiResponseProjection(clientRawRequest) : null,
+     handleSingleModel: withCapacityAdapterStripping(
+       (b, m, defer) => handleSingleModelChat(b, m, defer ? { ...child, deferUnsupported: defer } : child),
+       adapterAdded
+@@ -249,7 +341,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
  }
  
- /**
-  * Handle single model chat request
-  */
--async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
-+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, options = {}) {
-   const modelInfo = await getModelInfo(modelStr);
- 
-   // If provider is null, this might be a combo name - check and handle
-@@ -248,7 +339,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
-               const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-               cleanRawReq = { ...clientRawRequest, body: cleanBody };
-             }
--            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
-+            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, options);
-           },
-           log,
-           comboName: modelStr,
-@@ -288,7 +379,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
-       });
-     }
+ async function handleSingleModelChat(body, modelStr, context, requestedModel = null) {
+-  const { clientRawRequest, request, apiKey, comboLookup, path } = context;
++  const { clientRawRequest, request, apiKey, comboLookup, path, options } = context;
+   if (path?.has(modelStr)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Circular combo reference");
+   if (comboLookup && Object.hasOwn(comboLookup, modelStr) && !modelStr.includes("/")) {
+     return handleChatCombo(body, modelStr, comboLookup[modelStr], context);
+@@ -259,7 +351,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+     const comboModels = await getComboModels(modelStr);
+     if (comboModels) return handleChatCombo(body, modelStr, comboModels, context);
      log.warn("CHAT", "Invalid model format", { model: modelStr });
 -    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 +    return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Invalid model format", options);
    }
  
    const { provider, model } = modelInfo;
-@@ -303,24 +394,27 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -274,24 +366,27 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
    let lastError = null;
    let lastStatus = null;
    let lastHeaders = null;
@@ -4688,7 +4775,7 @@ index 38645f89..02635145 100644
      }
  
      // Account selection shown in the unified "▶" line (acc:...)
-@@ -373,8 +467,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -345,8 +440,10 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
        providerThinking,
        // Per-provider user overrides (custom headers / connect timeout) from settings
        providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
@@ -4700,7 +4787,7 @@ index 38645f89..02635145 100644
        onCredentialsRefreshed: async (newCreds) => {
          await updateProviderCredentials(credentials.connectionId, {
            ...newCreds,
-@@ -386,10 +482,23 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -358,10 +455,23 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
          await clearAccountError(credentials.connectionId, credentials, model);
          // "Consecutive" strikes: a success clears the breaker for this pair.
          clearAntigravityStrikes(credentials.connectionId, model);
@@ -4724,7 +4811,7 @@ index 38645f89..02635145 100644
  
      // A request-scoped Claude failure (model-level 429, entitlement refusal,
      // transport error) belongs to this request. Rotating accounts or cooling
-@@ -422,9 +531,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+@@ -394,9 +504,10 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
        lastError = result.error;
        lastStatus = result.status;
        lastHeaders = upstreamResponseHeaders(result.response?.headers);
@@ -4737,7 +4824,7 @@ index 38645f89..02635145 100644
    }
  }
 diff --git a/src/sse/services/keyAccess.js b/src/sse/services/keyAccess.js
-index b4feebbc..ef677b3c 100644
+index b4feebb..ef677b3 100644
 --- a/src/sse/services/keyAccess.js
 +++ b/src/sse/services/keyAccess.js
 @@ -46,7 +46,7 @@ const canonicalModel = (provider, model) => lower(`${provider}/${model}`);
@@ -4760,7 +4847,7 @@ index b4feebbc..ef677b3c 100644
      return null;
    }
 diff --git a/tests/translator/__snapshots__/golden-request.test.js.snap b/tests/translator/__snapshots__/golden-request.test.js.snap
-index 7dfd4c5b..6e4baee3 100644
+index 7dfd4c5..6e4baee 100644
 --- a/tests/translator/__snapshots__/golden-request.test.js.snap
 +++ b/tests/translator/__snapshots__/golden-request.test.js.snap
 @@ -168,9 +168,7 @@ exports[`GOLDEN request: OpenAI → Gemini > full body (system/image/tool/tool_r
@@ -4775,7 +4862,7 @@ index 7dfd4c5b..6e4baee3 100644
            },
          },
 diff --git a/tests/translator/bugs-gemini-cursor-commandcode.test.js b/tests/translator/bugs-gemini-cursor-commandcode.test.js
-index a4080e78..5e92bdf8 100644
+index a4080e7..5e92bdf 100644
 --- a/tests/translator/bugs-gemini-cursor-commandcode.test.js
 +++ b/tests/translator/bugs-gemini-cursor-commandcode.test.js
 @@ -9,9 +9,9 @@ const O2C = (body) => translateRequest(FORMATS.OPENAI, FORMATS.CURSOR, "m", body
@@ -4800,7 +4887,7 @@ index a4080e78..5e92bdf8 100644
  });
  
 diff --git a/tests/translator/golden-request.test.js b/tests/translator/golden-request.test.js
-index def04d72..edd6548e 100644
+index def04d7..edd6548 100644
 --- a/tests/translator/golden-request.test.js
 +++ b/tests/translator/golden-request.test.js
 @@ -93,6 +93,24 @@ describe("GOLDEN request: OpenAI → Gemini", () => {
@@ -4829,7 +4916,7 @@ index def04d72..edd6548e 100644
  
  describe("GOLDEN request: OpenAI → Kiro", () => {
 diff --git a/tests/translator/thinking-unified.test.js b/tests/translator/thinking-unified.test.js
-index f59e2bfd..eab7725a 100644
+index f59e2bf..eab7725 100644
 --- a/tests/translator/thinking-unified.test.js
 +++ b/tests/translator/thinking-unified.test.js
 @@ -5,7 +5,9 @@ import {
@@ -4863,7 +4950,7 @@ index f59e2bfd..eab7725a 100644
 +});
 diff --git a/tests/unit/aistudio-discovery.test.js b/tests/unit/aistudio-discovery.test.js
 new file mode 100644
-index 00000000..79e87264
+index 0000000..79e8726
 --- /dev/null
 +++ b/tests/unit/aistudio-discovery.test.js
 @@ -0,0 +1,239 @@
@@ -5108,7 +5195,7 @@ index 00000000..79e87264
 +});
 diff --git a/tests/unit/aistudio-native-response-format.test.js b/tests/unit/aistudio-native-response-format.test.js
 new file mode 100644
-index 00000000..3b542347
+index 0000000..3b54234
 --- /dev/null
 +++ b/tests/unit/aistudio-native-response-format.test.js
 @@ -0,0 +1,191 @@
@@ -5305,7 +5392,7 @@ index 00000000..3b542347
 +});
 diff --git a/tests/unit/aistudio-provider.test.js b/tests/unit/aistudio-provider.test.js
 new file mode 100644
-index 00000000..a443db61
+index 0000000..a443db6
 --- /dev/null
 +++ b/tests/unit/aistudio-provider.test.js
 @@ -0,0 +1,78 @@
@@ -5389,7 +5476,7 @@ index 00000000..a443db61
 +});
 diff --git a/tests/unit/antigravity-native-disabled-functions.test.js b/tests/unit/antigravity-native-disabled-functions.test.js
 new file mode 100644
-index 00000000..f6b0b072
+index 0000000..f6b0b07
 --- /dev/null
 +++ b/tests/unit/antigravity-native-disabled-functions.test.js
 @@ -0,0 +1,387 @@
@@ -5782,7 +5869,7 @@ index 00000000..f6b0b072
 +});
 diff --git a/tests/unit/antigravity-native-gemini.test.js b/tests/unit/antigravity-native-gemini.test.js
 new file mode 100644
-index 00000000..5ead2d10
+index 0000000..5ead2d1
 --- /dev/null
 +++ b/tests/unit/antigravity-native-gemini.test.js
 @@ -0,0 +1,744 @@
@@ -6532,7 +6619,7 @@ index 00000000..5ead2d10
 +});
 diff --git a/tests/unit/antigravity-native-json-output.test.js b/tests/unit/antigravity-native-json-output.test.js
 new file mode 100644
-index 00000000..3e9d619d
+index 0000000..3e9d619
 --- /dev/null
 +++ b/tests/unit/antigravity-native-json-output.test.js
 @@ -0,0 +1,614 @@
@@ -7152,7 +7239,7 @@ index 00000000..3e9d619d
 +});
 diff --git a/tests/unit/antigravity-native-sdk-heartbeat.test.js b/tests/unit/antigravity-native-sdk-heartbeat.test.js
 new file mode 100644
-index 00000000..e3acccd7
+index 0000000..e3acccd
 --- /dev/null
 +++ b/tests/unit/antigravity-native-sdk-heartbeat.test.js
 @@ -0,0 +1,38 @@
@@ -7196,7 +7283,7 @@ index 00000000..e3acccd7
 +});
 diff --git a/tests/unit/chat-to-gemini-contract.test.js b/tests/unit/chat-to-gemini-contract.test.js
 new file mode 100644
-index 00000000..a9bb1971
+index 0000000..a9bb197
 --- /dev/null
 +++ b/tests/unit/chat-to-gemini-contract.test.js
 @@ -0,0 +1,935 @@
@@ -8137,7 +8224,7 @@ index 00000000..a9bb1971
 +});
 diff --git a/tests/unit/downstream-translator-history-regressions.test.js b/tests/unit/downstream-translator-history-regressions.test.js
 new file mode 100644
-index 00000000..6c895f3d
+index 0000000..6c895f3
 --- /dev/null
 +++ b/tests/unit/downstream-translator-history-regressions.test.js
 @@ -0,0 +1,153 @@
@@ -8295,7 +8382,7 @@ index 00000000..6c895f3d
 +  });
 +});
 diff --git a/tests/unit/gemini-contents-normalization.test.js b/tests/unit/gemini-contents-normalization.test.js
-index 6b8a94c8..e446e522 100644
+index 6b8a94c..e446e52 100644
 --- a/tests/unit/gemini-contents-normalization.test.js
 +++ b/tests/unit/gemini-contents-normalization.test.js
 @@ -190,7 +190,7 @@ describe("functionResponse `$ref` sanitization", () => {
@@ -8310,7 +8397,7 @@ index 6b8a94c8..e446e522 100644
 -
 diff --git a/tests/unit/gemini-native-alpha-contract.test.js b/tests/unit/gemini-native-alpha-contract.test.js
 new file mode 100644
-index 00000000..5904adc6
+index 0000000..5904adc
 --- /dev/null
 +++ b/tests/unit/gemini-native-alpha-contract.test.js
 @@ -0,0 +1,221 @@
@@ -8537,7 +8624,7 @@ index 00000000..5904adc6
 +});
 diff --git a/tests/unit/gemini-native-api-version.test.js b/tests/unit/gemini-native-api-version.test.js
 new file mode 100644
-index 00000000..31c06c46
+index 0000000..31c06c4
 --- /dev/null
 +++ b/tests/unit/gemini-native-api-version.test.js
 @@ -0,0 +1,203 @@
@@ -8746,7 +8833,7 @@ index 00000000..31c06c46
 +});
 diff --git a/tests/unit/gemini-native-core.test.js b/tests/unit/gemini-native-core.test.js
 new file mode 100644
-index 00000000..3d8e7538
+index 0000000..3d8e753
 --- /dev/null
 +++ b/tests/unit/gemini-native-core.test.js
 @@ -0,0 +1,497 @@
@@ -9248,7 +9335,7 @@ index 00000000..3d8e7538
 +  });
 +});
 diff --git a/tests/unit/gemini-native-endpoint.test.js b/tests/unit/gemini-native-endpoint.test.js
-index 83a8716c..9a487101 100644
+index 83a8716..9a48710 100644
 --- a/tests/unit/gemini-native-endpoint.test.js
 +++ b/tests/unit/gemini-native-endpoint.test.js
 @@ -1,4 +1,5 @@
@@ -9399,7 +9486,7 @@ index 83a8716c..9a487101 100644
        params: Promise.resolve({ path: ["openai", "gpt-4o-mini-tts:generateContent"] }),
 diff --git a/tests/unit/gemini-native-entry-contract.test.js b/tests/unit/gemini-native-entry-contract.test.js
 new file mode 100644
-index 00000000..be9651ba
+index 0000000..be9651b
 --- /dev/null
 +++ b/tests/unit/gemini-native-entry-contract.test.js
 @@ -0,0 +1,387 @@
@@ -9792,7 +9879,7 @@ index 00000000..be9651ba
 +});
 diff --git a/tests/unit/gemini-native-proxy-abort.test.js b/tests/unit/gemini-native-proxy-abort.test.js
 new file mode 100644
-index 00000000..580d7b0a
+index 0000000..580d7b0
 --- /dev/null
 +++ b/tests/unit/gemini-native-proxy-abort.test.js
 @@ -0,0 +1,88 @@
@@ -9886,7 +9973,7 @@ index 00000000..580d7b0a
 +});
 diff --git a/tests/unit/gemini-native-stream.test.js b/tests/unit/gemini-native-stream.test.js
 new file mode 100644
-index 00000000..79af4d21
+index 0000000..79af4d2
 --- /dev/null
 +++ b/tests/unit/gemini-native-stream.test.js
 @@ -0,0 +1,1007 @@
@@ -10899,7 +10986,7 @@ index 00000000..79af4d21
 +});
 diff --git a/tests/unit/gemini-nonstream-source-format.test.js b/tests/unit/gemini-nonstream-source-format.test.js
 new file mode 100644
-index 00000000..225c30b1
+index 0000000..225c30b
 --- /dev/null
 +++ b/tests/unit/gemini-nonstream-source-format.test.js
 @@ -0,0 +1,65 @@
@@ -10970,7 +11057,7 @@ index 00000000..225c30b1
 +});
 diff --git a/tests/unit/gemini-server-parts-isolation.test.js b/tests/unit/gemini-server-parts-isolation.test.js
 new file mode 100644
-index 00000000..e2949f2e
+index 0000000..e2949f2
 --- /dev/null
 +++ b/tests/unit/gemini-server-parts-isolation.test.js
 @@ -0,0 +1,130 @@
@@ -11106,7 +11193,7 @@ index 00000000..e2949f2e
 +});
 diff --git a/tests/unit/gemini-tool-call-id-fifo.test.js b/tests/unit/gemini-tool-call-id-fifo.test.js
 new file mode 100644
-index 00000000..c1930f9f
+index 0000000..c1930f9
 --- /dev/null
 +++ b/tests/unit/gemini-tool-call-id-fifo.test.js
 @@ -0,0 +1,118 @@
@@ -11230,7 +11317,7 @@ index 00000000..c1930f9f
 +});
 diff --git a/tests/unit/gemini-turn-signature.test.js b/tests/unit/gemini-turn-signature.test.js
 new file mode 100644
-index 00000000..5053c4a8
+index 0000000..5053c4a
 --- /dev/null
 +++ b/tests/unit/gemini-turn-signature.test.js
 @@ -0,0 +1,195 @@
@@ -11431,7 +11518,7 @@ index 00000000..5053c4a8
 +});
 diff --git a/tests/unit/native-public-gemini-rewrite.test.js b/tests/unit/native-public-gemini-rewrite.test.js
 new file mode 100644
-index 00000000..faa3a3d9
+index 0000000..faa3a3d
 --- /dev/null
 +++ b/tests/unit/native-public-gemini-rewrite.test.js
 @@ -0,0 +1,133 @@
@@ -11570,7 +11657,7 @@ index 00000000..faa3a3d9
 +});
 diff --git a/tests/unit/translated-chat-stream-done.test.js b/tests/unit/translated-chat-stream-done.test.js
 new file mode 100644
-index 00000000..63b74532
+index 0000000..63b7453
 --- /dev/null
 +++ b/tests/unit/translated-chat-stream-done.test.js
 @@ -0,0 +1,57 @@
@@ -11632,7 +11719,7 @@ index 00000000..63b74532
 +  });
 +});
 diff --git a/tests/unit/zed-completions-wire.test.js b/tests/unit/zed-completions-wire.test.js
-index 38f04d81..640105d9 100644
+index 38f04d8..640105d 100644
 --- a/tests/unit/zed-completions-wire.test.js
 +++ b/tests/unit/zed-completions-wire.test.js
 @@ -5,6 +5,13 @@

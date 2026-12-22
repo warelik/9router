@@ -10,29 +10,23 @@ Previous carriers in overlay a97b678d:
 
 The historical migration source and cutoff are recorded in patches/source.json.
 ---
- open-sse/translator/formats/claude.js         |  27 ++-
- .../translator/response/claude-to-openai.js   |   3 +-
- .../translator/response/kiro-to-claude.js     |  92 +++++---
- .../translator/response/kiro-to-openai.js     |   3 +-
- .../translator/response/openai-to-claude.js   |  99 +++++---
- open-sse/utils/claudeCloaking.js              |   6 +-
- open-sse/utils/claudeSignature.js             | 219 +++++++-----------
- .../claude-adaptive-display.test.js           |  70 ++++++
- .../parallel-tool-blocks-sequential.test.js   | 136 +++++++++++
- tests/unit/claude-same-format-stream.test.js  | 217 +++++++++++++++++
- .../claude-signature-foreign-opaque.test.js   |  69 ++++++
- .../claude-signature-versioned-form.test.js   | 138 +++++++++++
- tests/unit/kiro-namespace-descriptors.test.js |  40 ++++
- 13 files changed, 898 insertions(+), 221 deletions(-)
- create mode 100644 tests/translator/claude-adaptive-display.test.js
- create mode 100644 tests/translator/parallel-tool-blocks-sequential.test.js
- create mode 100644 tests/unit/claude-same-format-stream.test.js
- create mode 100644 tests/unit/claude-signature-foreign-opaque.test.js
- create mode 100644 tests/unit/claude-signature-versioned-form.test.js
- create mode 100644 tests/unit/kiro-namespace-descriptors.test.js
+ open-sse/translator/formats/claude.js              |  10 +-
+ open-sse/translator/response/claude-to-openai.js   |   3 +-
+ open-sse/translator/response/kiro-to-claude.js     |  92 ++++++---
+ open-sse/translator/response/kiro-to-openai.js     |   3 +-
+ open-sse/translator/response/openai-to-claude.js   |  99 ++++++----
+ open-sse/utils/claudeCloaking.js                   |   6 +-
+ open-sse/utils/claudeSignature.js                  | 219 ++++++++-------------
+ tests/translator/claude-adaptive-display.test.js   |  70 +++++++
+ .../parallel-tool-blocks-sequential.test.js        | 136 +++++++++++++
+ tests/unit/claude-same-format-stream.test.js       | 217 ++++++++++++++++++++
+ tests/unit/claude-signature-foreign-opaque.test.js |  69 +++++++
+ tests/unit/claude-signature-versioned-form.test.js | 138 +++++++++++++
+ tests/unit/kiro-namespace-descriptors.test.js      |  40 ++++
+ 13 files changed, 891 insertions(+), 211 deletions(-)
 
 diff --git a/open-sse/translator/formats/claude.js b/open-sse/translator/formats/claude.js
-index 7cf91bf5..eafb634b 100644
+index eb904de..350089a 100644
 --- a/open-sse/translator/formats/claude.js
 +++ b/open-sse/translator/formats/claude.js
 @@ -4,7 +4,7 @@ import { ROLE, CLAUDE_BLOCK } from "../schema/index.js";
@@ -41,71 +35,26 @@ index 7cf91bf5..eafb634b 100644
  import { resolveSessionId } from "../../utils/sessionManager.js";
 -import { isValidClaudeSignature } from "../../utils/claudeSignature.js";
 +import { normalizeClaudeSignature } from "../../utils/claudeSignature.js";
- import { restoreClaudeThinking, isKnownClaudeSignature } from "../../services/claudeThinkingStore.js";
+ import { restoreClaudeThinking, claudeSignatureMatch } from "../../services/claudeThinkingStore.js";
  import { PROVIDERS } from "../../providers/index.js";
  import { getCapabilitiesForModel } from "../../providers/capabilities.js";
-@@ -189,15 +189,16 @@ const warnedSignaturePrefixes = new Set();
- const SIGNATURE_WARN_PREFIX_LEN = 4;
- const MAX_WARNED_SIGNATURE_PREFIXES = 100;
- 
--function isKeepableClaudeSignature(signature, provider, model) {
--  if (isKnownClaudeSignature({ signature, provider, model })) return true;
--  if (isValidClaudeSignature(signature)) return true;
--  const prefix = typeof signature === "string" ? signature.trim().slice(0, SIGNATURE_WARN_PREFIX_LEN) : "";
-+function normalizeKeepableClaudeSignature(rawSignature, provider, model) {
-+  if (isKnownClaudeSignature({ signature: rawSignature, provider, model })) return rawSignature;
-+  const normalized = normalizeClaudeSignature(rawSignature);
-+  if (normalized !== null) return normalized;
-+  const prefix = typeof rawSignature === "string" ? rawSignature.trim().slice(0, SIGNATURE_WARN_PREFIX_LEN) : "";
-   if (prefix && !warnedSignaturePrefixes.has(prefix) && warnedSignaturePrefixes.size < MAX_WARNED_SIGNATURE_PREFIXES) {
-     warnedSignaturePrefixes.add(prefix);
-     console.warn(`[THINKING] ${provider}/${model}: dropped thinking with unrecognized signature (prefix "${prefix}")`);
-   }
--  return false;
-+  return null;
+@@ -193,7 +193,13 @@ function isKeepableClaudeBlock(block, binding) {
+   const redacted = block.type === CLAUDE_BLOCK.REDACTED_THINKING;
+   const value = redacted ? block.data : block.signature;
+   if (typeof value !== "string" || !value) return false;
+-  return claudeSignatureMatch(value, binding) ?? (redacted || isValidClaudeSignature(value));
++  const issuer = claudeSignatureMatch(value, binding);
++  if (issuer !== null && issuer !== undefined) return issuer;
++  if (redacted) return true;
++  const normalized = normalizeClaudeSignature(value);
++  if (normalized === null || claudeSignatureMatch(normalized, binding) === false) return false;
++  block.signature = normalized;
++  return true;
  }
  
  // Splice stored signed thinking back in front of the tool_use it preceded. Only when thinking
-@@ -349,9 +350,10 @@ export function normalizeClaudePassthrough(body, model = "", provider = null) {
-       const kept = [];
-       for (const block of msg.content) {
-         if (block.type === CLAUDE_BLOCK.THINKING || block.type === CLAUDE_BLOCK.REDACTED_THINKING) {
--          if (isKeepableClaudeSignature(block.signature, provider, model)) {
-+          const signature = normalizeKeepableClaudeSignature(block.signature, provider, model);
-+          if (signature !== null) {
-             hasKeptThinking = true;
--            kept.push(block);
-+            kept.push(signature === block.signature ? block : { ...block, signature });
-           }
-           continue;
-         }
-@@ -400,7 +402,7 @@ export function normalizeClaudePassthrough(body, model = "", provider = null) {
-       msg.content = msg.content.filter(block =>
-         !(block?.type === CLAUDE_BLOCK.TEXT && !String(block.text ?? "").trim())
-         && !(block?.type === CLAUDE_BLOCK.THINKING && !String(block.thinking ?? "").trim()
--          && !(keepSignedEmptyThinking && isKeepableClaudeSignature(block.signature, provider, model))));
-+          && !(keepSignedEmptyThinking && normalizeKeepableClaudeSignature(block.signature, provider, model) !== null)));
-       return msg.content.length > 0;
-     });
-     body.messages = ensureTrailingUserTurn(body.messages, originalLastRole);
-@@ -707,11 +709,12 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
-             if (isThinking) {
-               // Anthropic accepts an empty-text block when its signature is genuine (newest models stream no thinking text).
-               const hasText = !!String(block.thinking ?? "").trim();
--              if (!hasText && !(isClaudeNative && isKeepableClaudeSignature(block.signature, provider, body.model))) continue;
-+              if (!hasText && !(isClaudeNative && normalizeKeepableClaudeSignature(block.signature, provider, body.model) !== null)) continue;
-               if (isClaudeNative) {
--                if (isKeepableClaudeSignature(block.signature, provider, body.model)) {
-+                const signature = normalizeKeepableClaudeSignature(block.signature, provider, body.model);
-+                if (signature !== null) {
-                   hasKeptThinking = true;
--                  kept.push(block);
-+                  kept.push(signature === block.signature ? block : { ...block, signature });
-                 }
-               } else if (deepSeekServed) {
-                 hasKeptThinking = true;
 diff --git a/open-sse/translator/response/claude-to-openai.js b/open-sse/translator/response/claude-to-openai.js
-index 43b68046..9dbe0d5f 100644
+index 43b6804..9dbe0d5 100644
 --- a/open-sse/translator/response/claude-to-openai.js
 +++ b/open-sse/translator/response/claude-to-openai.js
 @@ -5,6 +5,7 @@ import { buildChunk } from "../concerns/chunk.js";
@@ -126,7 +75,7 @@ index 43b68046..9dbe0d5f 100644
            index: toolCallIndex,
            id: block.id,
 diff --git a/open-sse/translator/response/kiro-to-claude.js b/open-sse/translator/response/kiro-to-claude.js
-index d9fc0aab..40d9919f 100644
+index d9fc0aa..40d9919 100644
 --- a/open-sse/translator/response/kiro-to-claude.js
 +++ b/open-sse/translator/response/kiro-to-claude.js
 @@ -15,17 +15,49 @@
@@ -292,7 +241,7 @@ index d9fc0aab..40d9919f 100644
      state.finishReason = choice.finish_reason;
      const finalUsage = state.usage || { input_tokens: 0, output_tokens: 0 };
 diff --git a/open-sse/translator/response/kiro-to-openai.js b/open-sse/translator/response/kiro-to-openai.js
-index 8e713fd7..c0f2f7cf 100644
+index 8e713fd..c0f2f7c 100644
 --- a/open-sse/translator/response/kiro-to-openai.js
 +++ b/open-sse/translator/response/kiro-to-openai.js
 @@ -10,6 +10,7 @@ import { toOpenAIUsage } from "../concerns/usage.js";
@@ -313,7 +262,7 @@ index 8e713fd7..c0f2f7cf 100644
  
  export function kiroToOpenAIResponse(chunk, state) {
 diff --git a/open-sse/translator/response/openai-to-claude.js b/open-sse/translator/response/openai-to-claude.js
-index 4d96fb92..7efb1cf9 100644
+index 4d96fb9..7efb1cf 100644
 --- a/open-sse/translator/response/openai-to-claude.js
 +++ b/open-sse/translator/response/openai-to-claude.js
 @@ -47,10 +47,46 @@ function isValidPdfPagesArg(filePath, pages) {
@@ -476,7 +425,7 @@ index 4d96fb92..7efb1cf9 100644
      // Mark finish for later usage injection in stream.js
      state.finishReason = choice.finish_reason;
 diff --git a/open-sse/utils/claudeCloaking.js b/open-sse/utils/claudeCloaking.js
-index c014b5ab..1a8cd863 100644
+index c014b5a..1a8cd86 100644
 --- a/open-sse/utils/claudeCloaking.js
 +++ b/open-sse/utils/claudeCloaking.js
 @@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "crypto";
@@ -507,7 +456,7 @@ index c014b5ab..1a8cd863 100644
    return { ...chunk, content_block: { ...block, name: original } };
  }
 diff --git a/open-sse/utils/claudeSignature.js b/open-sse/utils/claudeSignature.js
-index 14ff1846..20bb634e 100644
+index 14ff184..20bb634 100644
 --- a/open-sse/utils/claudeSignature.js
 +++ b/open-sse/utils/claudeSignature.js
 @@ -1,178 +1,117 @@
@@ -770,7 +719,7 @@ index 14ff1846..20bb634e 100644
  }
 diff --git a/tests/translator/claude-adaptive-display.test.js b/tests/translator/claude-adaptive-display.test.js
 new file mode 100644
-index 00000000..390c3f9a
+index 0000000..390c3f9
 --- /dev/null
 +++ b/tests/translator/claude-adaptive-display.test.js
 @@ -0,0 +1,70 @@
@@ -846,7 +795,7 @@ index 00000000..390c3f9a
 +});
 diff --git a/tests/translator/parallel-tool-blocks-sequential.test.js b/tests/translator/parallel-tool-blocks-sequential.test.js
 new file mode 100644
-index 00000000..4345f3ec
+index 0000000..4345f3e
 --- /dev/null
 +++ b/tests/translator/parallel-tool-blocks-sequential.test.js
 @@ -0,0 +1,136 @@
@@ -988,7 +937,7 @@ index 00000000..4345f3ec
 +});
 diff --git a/tests/unit/claude-same-format-stream.test.js b/tests/unit/claude-same-format-stream.test.js
 new file mode 100644
-index 00000000..eb42c44a
+index 0000000..eb42c44
 --- /dev/null
 +++ b/tests/unit/claude-same-format-stream.test.js
 @@ -0,0 +1,217 @@
@@ -1211,7 +1160,7 @@ index 00000000..eb42c44a
 +});
 diff --git a/tests/unit/claude-signature-foreign-opaque.test.js b/tests/unit/claude-signature-foreign-opaque.test.js
 new file mode 100644
-index 00000000..9717158f
+index 0000000..9717158
 --- /dev/null
 +++ b/tests/unit/claude-signature-foreign-opaque.test.js
 @@ -0,0 +1,69 @@
@@ -1286,7 +1235,7 @@ index 00000000..9717158f
 +});
 diff --git a/tests/unit/claude-signature-versioned-form.test.js b/tests/unit/claude-signature-versioned-form.test.js
 new file mode 100644
-index 00000000..ab81dbc7
+index 0000000..ab81dbc
 --- /dev/null
 +++ b/tests/unit/claude-signature-versioned-form.test.js
 @@ -0,0 +1,138 @@
@@ -1430,7 +1379,7 @@ index 00000000..ab81dbc7
 +});
 diff --git a/tests/unit/kiro-namespace-descriptors.test.js b/tests/unit/kiro-namespace-descriptors.test.js
 new file mode 100644
-index 00000000..a7104c88
+index 0000000..a7104c8
 --- /dev/null
 +++ b/tests/unit/kiro-namespace-descriptors.test.js
 @@ -0,0 +1,40 @@

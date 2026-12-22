@@ -4,31 +4,39 @@ Date: Fri, 27 Nov 2026 20:03:43 +0000
 Subject: [PATCH 11/26] fix(antigravity): preserve translated execute lifecycle
 
 ---
- open-sse/executors/antigravity.js     | 22 +++++++++-------------
+ open-sse/executors/antigravity.js     | 23 ++++++++++-------------
  tests/unit/gemini-long-decode.test.js | 17 +++++++++++++++++
- 2 files changed, 26 insertions(+), 13 deletions(-)
+ 2 files changed, 27 insertions(+), 13 deletions(-)
 
 diff --git a/open-sse/executors/antigravity.js b/open-sse/executors/antigravity.js
-index 91453ceb..23142f8d 100644
+index b1150ad..421e869 100644
 --- a/open-sse/executors/antigravity.js
 +++ b/open-sse/executors/antigravity.js
-@@ -357,6 +357,15 @@ export class AntigravityExecutor extends BaseExecutor {
+@@ -355,6 +355,11 @@ export class AntigravityExecutor extends BaseExecutor {
    }
  
    async execute(args) {
-+    if (args.credentials?.nativeGeminiPassthrough) {
-+      const nativeRequest = args.credentials.nativeGeminiRequest;
++    const nativeRequest = args.credentials?.nativeGeminiPassthrough ? args.credentials.nativeGeminiRequest : null;
++    if (nativeRequest) {
 +      const error = validateAntigravityFieldMask(nativeRequest);
 +      if (error) return { response: Response.json(error, { status: HTTP_STATUS.BAD_REQUEST }), headers: {}, url: null, transformedBody: null };
-+      const jsonOutput = nativeGeminiRequestsJsonOutput(args.body);
-+      const result = await super.execute(args);
-+      result.response = await unwrapAntigravityResponse(result.response, args.stream, nativeRequest, { jsonOutput });
++    }
+     let result = await super.execute(args);
+     // A bare 429 RESOURCE_EXHAUSTED (no quota detail) means the upstream refused the
+     // request content. Remember that exact envelope so an identical re-send is answered
+@@ -387,6 +392,11 @@ export class AntigravityExecutor extends BaseExecutor {
+         }
+       }
+     }
++    if (nativeRequest) {
++      result.response = await unwrapAntigravityResponse(result.response, args.stream, nativeRequest,
++        { jsonOutput: nativeGeminiRequestsJsonOutput(args.body) });
 +      return result;
 +    }
-     const contents = args.body?.request?.contents;
-     if (Array.isArray(contents) && !isImageModel(args.model)) {
-       const sessionId = args.credentials?._clientSessionId || args.body.request.sessionId;
-@@ -796,19 +805,6 @@ export class AntigravityExecutor extends BaseExecutor {
+     if (!result?.response?.ok) return result;
+ 
+     // Headers arriving is not a stream: a stalled upstream should fail over instead of
+@@ -747,19 +757,6 @@ export class AntigravityExecutor extends BaseExecutor {
      };
    }
  
@@ -49,7 +57,7 @@ index 91453ceb..23142f8d 100644
      if (!credentials.refreshToken) return null;
  
 diff --git a/tests/unit/gemini-long-decode.test.js b/tests/unit/gemini-long-decode.test.js
-index da0e09d7..2d7c95c3 100644
+index da0e09d..2d7c95c 100644
 --- a/tests/unit/gemini-long-decode.test.js
 +++ b/tests/unit/gemini-long-decode.test.js
 @@ -195,6 +195,23 @@ describe("Antigravity (Cloud Code envelope) long decode", () => {

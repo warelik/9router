@@ -4,74 +4,41 @@ Date: Fri, 4 Dec 2026 11:29:39 +0000
 Subject: [PATCH 17/26] Isolate conversation and combo request state
 
 ---
- open-sse/executors/antigravity.js             |   6 +-
- open-sse/handlers/chatCore.js                 |   2 +-
- .../handlers/chatCore/nonStreamingHandler.js  |   9 +-
- open-sse/services/combo.js                    |  41 ++--
- open-sse/services/thoughtSignatureStore.js    | 208 ++++++++----------
- open-sse/translator/index.js                  |   4 +-
- open-sse/translator/request/claude-to-kiro.js |   1 +
- .../translator/request/openai-to-gemini.js    |  11 +-
- open-sse/translator/request/openai-to-kiro.js |   1 +
- .../translator/response/gemini-to-openai.js   |   5 +-
- open-sse/utils/kiroSessionReplay.js           |  13 +-
- src/sse/handlers/chat.js                      |   2 +
- tests/unit/combo-body-isolation.test.js       |  75 +++++++
- .../gemini-server-parts-isolation.test.js     |   2 +-
- .../gemini-thought-signature-scoping.test.js  | 136 ++++++++++++
- .../kiro-session-replay-compaction.test.js    |  35 +++
- 16 files changed, 388 insertions(+), 163 deletions(-)
- create mode 100644 tests/unit/combo-body-isolation.test.js
- create mode 100644 tests/unit/gemini-thought-signature-scoping.test.js
+ open-sse/handlers/chatCore.js                      |   2 +-
+ open-sse/handlers/chatCore/nonStreamingHandler.js  |   9 +-
+ open-sse/services/combo.js                         |  29 +--
+ open-sse/services/geminiTurnStore.js               | 208 +++++++++------------
+ open-sse/translator/index.js                       |   4 +-
+ open-sse/translator/request/claude-to-kiro.js      |   1 +
+ open-sse/translator/request/openai-to-gemini.js    |   6 +-
+ open-sse/translator/request/openai-to-kiro.js      |   1 +
+ open-sse/translator/response/gemini-to-openai.js   |   5 +-
+ open-sse/utils/kiroSessionReplay.js                |  13 +-
+ src/sse/handlers/chat.js                           |   1 +
+ tests/unit/combo-body-isolation.test.js            |  75 ++++++++
+ tests/unit/gemini-server-parts-isolation.test.js   |   2 +-
+ .../unit/gemini-thought-signature-scoping.test.js  | 136 ++++++++++++++
+ tests/unit/kiro-session-replay-compaction.test.js  |  35 ++++
+ 15 files changed, 376 insertions(+), 151 deletions(-)
 
-diff --git a/open-sse/executors/antigravity.js b/open-sse/executors/antigravity.js
-index 23142f8d..be86e0ef 100644
---- a/open-sse/executors/antigravity.js
-+++ b/open-sse/executors/antigravity.js
-@@ -370,15 +370,13 @@ export class AntigravityExecutor extends BaseExecutor {
-     if (Array.isArray(contents) && !isImageModel(args.model)) {
-       const sessionId = args.credentials?._clientSessionId || args.body.request.sessionId;
-       const model = args.body.model || args.model;
--      const lookups = new Map();
-       const restored = await Promise.all(contents.map(async (content) => ({
-         ...content,
-         parts: await Promise.all((content.parts || []).map(async (part) => {
-           const id = part.functionCall?.id;
-           const signature = part.thoughtSignature;
-           if (!id || (signature && signature !== DEFAULT_THINKING_AG_SIGNATURE && signature !== DEFAULT_THINKING_GEMINI_CLI_SIGNATURE)) return part;
--          if (!lookups.has(id)) lookups.set(id, getGeminiThoughtSignature(id, sessionId, model));
--          const saved = await lookups.get(id);
-+          const saved = await getGeminiThoughtSignature(id, sessionId, model, part.functionCall);
-           return saved ? { ...part, thoughtSignature: saved } : part;
-         })),
-       })));
-@@ -672,7 +670,7 @@ export class AntigravityExecutor extends BaseExecutor {
-       const modifiedParts = parts?.map(p => {
-         if (!p.functionCall) return p;
-         const callId = p.functionCall.id;
--        const cachedSig = callId ? getGeminiThoughtSignatureSync(callId, sessionId, body.model || model) : null;
-+        const cachedSig = callId ? getGeminiThoughtSignatureSync(callId, sessionId, body.model || model, p.functionCall) : null;
-         const callSig = p.thoughtSignature || cachedSig || (!firstFunctionCallSeen ? DEFAULT_THINKING_AG_SIGNATURE : undefined);
-         firstFunctionCallSeen = true;
-         if (callSig) {
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 1cc94e84..319ff2b8 100644
+index 3dbe8f5..5e30504 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
-@@ -68,7 +68,7 @@ export function stripContinuityFields(body) {
-   return body;
- }
- 
--export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
-+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
+@@ -58,7 +58,7 @@ export function stripContinuityFields(body) {
+  * @param {object} options.credentials - Provider credentials
+  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
+  */
+-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
++export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
    if (credentials) credentials._geminiServerPartsSessionId = null;
    const { provider, model } = modelInfo;
    if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index cb2bc00c..cdab16d2 100644
+index 02d7957..951bcb7 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
-@@ -165,20 +165,21 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
+@@ -137,20 +137,21 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
          if (part.thought === true && part.text) reasoningContent += part.text;
          else if (part.text !== undefined) textContent += part.text;
          if (part.functionCall) {
@@ -98,26 +65,26 @@ index cb2bc00c..cdab16d2 100644
          }
          // Handle inline image data (from image generation models)
 diff --git a/open-sse/services/combo.js b/open-sse/services/combo.js
-index 27dcfe68..d7a2adc3 100644
+index 89464b8..c530677 100644
 --- a/open-sse/services/combo.js
 +++ b/open-sse/services/combo.js
-@@ -356,6 +356,7 @@ export function isZeroContentResponse(data, nativeResponseProjection = null) {
-  * @param {number|string} [options.comboStickyLimit=1] - Requests per combo model before switching
-  * @param {boolean} [options.autoSwitch=true] - Capability auto-switching
+@@ -366,6 +366,7 @@ export function isZeroContentResponse(data, nativeResponseProjection = null) {
+  * @param {Function} [options.capabilityRank] - Shared adapter and routing rank for this branch
+  * @param {Function} [options.deferUnsupported] - Queue last-resort attempts behind capable siblings
   * @param {string|null} [options.sessionId=null] - Client session identifier for prompt cache retention
 + * @param {string|null} [options.tenant] - Trusted scope for sticky routing; null disables it
   * @param {string} [options.smartPolicy="smart"] - Policy: "smart" (adaptive ≥80%), "strict" (lock 1st model), "per-turn", or "custom"
   * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
   * @param {number} [options.confidenceThreshold=0.8] - Minimum confidence required for model switch (0-1)
-@@ -382,6 +383,7 @@ export async function handleComboChat({
-   comboStickyLimit = 1,
-   autoSwitch = true,
+@@ -395,6 +396,7 @@ export async function handleComboChat({
+   capabilityRank = null,
+   deferUnsupported = null,
    sessionId = null,
 +  tenant,
    smartPolicy = "smart",
    sessionSticky = true,
    confidenceThreshold = 0.8,
-@@ -395,6 +397,7 @@ export async function handleComboChat({
+@@ -408,6 +410,7 @@ export async function handleComboChat({
    let sawAccountFailure = false;
    let rotatedModels = models;
    let activeStickyModel = null;
@@ -125,7 +92,7 @@ index 27dcfe68..d7a2adc3 100644
  
    if (comboStrategy === "smart") {
      const policy = (typeof smartPolicy === "string" ? smartPolicy : "smart").toLowerCase();
-@@ -412,8 +415,8 @@ export async function handleComboChat({
+@@ -425,8 +428,8 @@ export async function handleComboChat({
        if (Number.isFinite(custom) && custom > 0) switchThreshold = custom;
      }
  
@@ -136,7 +103,7 @@ index 27dcfe68..d7a2adc3 100644
      }
  
      if (activeStickyModel) {
-@@ -432,8 +435,8 @@ export async function handleComboChat({
+@@ -445,8 +448,8 @@ export async function handleComboChat({
              // Task changed with high confidence: switch model and update session
              rotatedModels = orderModelsByChoice(models, smartResult);
              log.info("COMBO", `smart-router [smart-switch] task changed → switched from ${activeStickyModel} to ${newChoice} (confidence: ${conf} >= ${switchThreshold})`);
@@ -147,7 +114,7 @@ index 27dcfe68..d7a2adc3 100644
                activeStickyModel = newChoice;
              }
            } else {
-@@ -461,8 +464,8 @@ export async function handleComboChat({
+@@ -474,8 +477,8 @@ export async function handleComboChat({
            } else {
              rotatedModels = orderModelsByChoice(models, smartResult);
              log.info("COMBO", `smart-router selected ${smartResult.choice} (confidence: ${conf ?? "N/A"})`);
@@ -158,60 +125,27 @@ index 27dcfe68..d7a2adc3 100644
                activeStickyModel = smartResult.choice;
              }
            }
-@@ -508,7 +511,7 @@ export async function handleComboChat({
+@@ -512,8 +515,8 @@ export async function handleComboChat({
+   let skippedEmptyStream = false;
+   let requestScopedResult = null;
+ 
+-  const clearSticky = activeStickyModel && sessionId ? (model) => {
+-    if (model === activeStickyModel) clearStickyComboSession(comboName, sessionId);
++  const clearSticky = activeStickyModel && stickySessionId ? (model) => {
++    if (model === activeStickyModel) clearStickyComboSession(comboName, stickySessionId);
+   } : null;
+   const attempts = planComboAttempts(rotatedModels, handleSingleModel, clearSticky, comboLookup, rank, deferUnsupported);
+   for (let i = 0; i < attempts.length; i++) {
+@@ -532,7 +535,7 @@ export async function handleComboChat({
        const holdMs = holdDeadlineAt
          ? Math.max(0, Math.min(COMBO_MODEL_WAIT_MS, holdDeadlineAt - Date.now()))
          : undefined;
--      const result = await handleSingleModel(body, modelStr, holdMs);
-+      const result = await handleSingleModel(structuredClone(body), modelStr, holdMs);
+-      const result = await run(body, modelStr, defer, holdMs);
++      const result = await run(structuredClone(body), modelStr, defer, holdMs);
        
        // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
        // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
-@@ -541,8 +544,8 @@ export async function handleComboChat({
-                 const peekBody = await result.clone().json();
-                 if (isZeroContentResponse(peekBody, nativeResponseProjection)) {
-                   log.warn("COMBO", `Model ${modelStr} returned HTTP 200 with zero usable content, falling back to next model`);
--                  if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
--                    clearStickyComboSession(comboName, sessionId);
-+                  if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
-+                    clearStickyComboSession(comboName, stickySessionId);
-                   }
-                   lastEmptyError = "Zero usable content";
-                   continue;
-@@ -573,8 +576,8 @@ export async function handleComboChat({
-         }
- 
-         log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — falling through to next candidate`);
--        if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
--          clearStickyComboSession(comboName, sessionId);
-+        if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
-+          clearStickyComboSession(comboName, stickySessionId);
-         }
-         // Drain/close the discarded stream in the background so its usage logging still runs.
-         peeked.response.body?.cancel?.().catch(() => {});
-@@ -584,8 +587,8 @@ export async function handleComboChat({
-       }
- 
-       // If the model that failed was the session-sticky model, clear it so next turns re-evaluate
--      if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
--        clearStickyComboSession(comboName, sessionId);
-+      if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
-+        clearStickyComboSession(comboName, stickySessionId);
-       }
- 
-       // Extract error info from response
-@@ -654,8 +657,8 @@ export async function handleComboChat({
-       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
-     } catch (error) {
-       // Catch unexpected exceptions to ensure fallback continues
--      if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
--        clearStickyComboSession(comboName, sessionId);
-+      if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
-+        clearStickyComboSession(comboName, stickySessionId);
-       }
-       sawAccountFailure = true;
-       lastError = error.message || String(error);
-@@ -887,7 +890,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
+@@ -903,7 +906,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
  
    // A single-model fusion has nothing to fuse — just answer directly.
    if (panel.length === 1) {
@@ -220,7 +154,7 @@ index 27dcfe68..d7a2adc3 100644
    }
  
    const cfg = { ...FUSION_DEFAULTS, ...(tuning || {}) };
-@@ -910,7 +913,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
+@@ -926,7 +929,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
    }
  
    const t0 = Date.now();
@@ -229,7 +163,7 @@ index 27dcfe68..d7a2adc3 100644
    const settled = await collectPanel(calls, { ...cfg, minPanel });
    log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
  
-@@ -947,11 +950,11 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
+@@ -963,11 +966,11 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
    }
    if (answers.length === 1) {
      log.info("FUSION", `Only ${answers[0].model} succeeded — answering directly (no fusion)`);
@@ -243,10 +177,10 @@ index 27dcfe68..d7a2adc3 100644
    log.info("FUSION", `Judging ${answers.length} answers with ${judge}`);
    return handleSingleModel(judgeBody, judge);
  }
-diff --git a/open-sse/services/thoughtSignatureStore.js b/open-sse/services/thoughtSignatureStore.js
-index f11fc828..319ed417 100644
---- a/open-sse/services/thoughtSignatureStore.js
-+++ b/open-sse/services/thoughtSignatureStore.js
+diff --git a/open-sse/services/geminiTurnStore.js b/open-sse/services/geminiTurnStore.js
+index f11fc82..319ed41 100644
+--- a/open-sse/services/geminiTurnStore.js
++++ b/open-sse/services/geminiTurnStore.js
 @@ -7,6 +7,10 @@ const MAX_PERSISTED_SIGNATURES = 10_000;
  const MEMORY_TTL_MS = 1000 * 60 * 60; // 1 hour
  const PERSISTED_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
@@ -533,19 +467,19 @@ index f11fc828..319ed417 100644
    }
    return null;
 diff --git a/open-sse/translator/index.js b/open-sse/translator/index.js
-index 64282020..eda70a14 100644
+index a8376f5..9f72330 100644
 --- a/open-sse/translator/index.js
 +++ b/open-sse/translator/index.js
-@@ -70,7 +70,7 @@ function detectClientLastRole(body) {
+@@ -72,7 +72,7 @@ function detectClientLastRole(body) {
  }
  
  // Translate request: source -> openai -> target
--export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, serverPartsTenant = null) {
-+export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, serverPartsTenant = undefined) {
+-export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, claudeBinding = null, serverPartsTenant = null) {
++export function translateRequest(sourceFormat, targetFormat, model, body, stream = true, credentials = null, provider = null, reqLogger = null, stripList = [], connectionId = null, clientTool = null, claudeBinding = null, serverPartsTenant = undefined) {
    ensureInitialized();
    let result = body;
    // Role the client actually ended on, before any translator drops an emptied turn.
-@@ -108,6 +108,8 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -110,6 +110,8 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
    if (credentials) credentials._clientSessionId = clientSessionId;
    const conversationId = captureConversationId(result, credentials);
    if (credentials) {
@@ -555,7 +489,7 @@ index 64282020..eda70a14 100644
        ? JSON.stringify([serverPartsTenant, conversationId])
        : null;
 diff --git a/open-sse/translator/request/claude-to-kiro.js b/open-sse/translator/request/claude-to-kiro.js
-index cffe59ec..4eae33c6 100644
+index cffe59e..4eae33c 100644
 --- a/open-sse/translator/request/claude-to-kiro.js
 +++ b/open-sse/translator/request/claude-to-kiro.js
 @@ -283,6 +283,7 @@ export function claudeToKiroRequest(model, body, stream, credentials) {
@@ -567,40 +501,24 @@ index cffe59ec..4eae33c6 100644
      connectionId: credentials?.connectionId,
      modelId: upstreamModel,
 diff --git a/open-sse/translator/request/openai-to-gemini.js b/open-sse/translator/request/openai-to-gemini.js
-index 8ef8460a..8de3bac3 100644
+index 1ad5199..3bedaab 100644
 --- a/open-sse/translator/request/openai-to-gemini.js
 +++ b/open-sse/translator/request/openai-to-gemini.js
-@@ -254,13 +254,15 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
+@@ -227,8 +227,10 @@ function openaiToGeminiBase(model, body, stream, serverPartsSessionId = null) {
              if (tc.type !== OPENAI_BLOCK.FUNCTION) continue;
              if (tc.id && tc.function?.name) tcID2Name.set(tc.id, tc.function.name);
  
 -            const args = tryParseJSON(tc.function?.arguments || "{}");
--            const cachedSig = tc.id ? getGeminiThoughtSignatureSync(tc.id, sessionId, model) : null;
+-            const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope) : null;
 +            const rawArgs = tc.function?.arguments;
 +            const args = tryParseJSON(rawArgs || "{}");
 +            const call = { name: tc.function?.name, args: rawArgs ? args : null };
-+            const cachedSig = tc.id ? getGeminiThoughtSignatureSync(tc.id, sessionId, model, call) : null;
-             // First call gets cached signature or fallback; sibling calls remain unsigned if no cached sig
-             const callSig = cachedSig || (!firstFunctionCallSeen ? signature : undefined);
-             firstFunctionCallSeen = true;
- 
--            const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope) : null;
 +            const serverParts = tc.id ? getGeminiServerPartsSync(tc.id, serverPartsSessionId, model, turnScope, call) : null;
              if (serverParts) parts.push(...serverParts);
-             // Emitted id is uniquified; signature and server-part lookups stay on
-             // the ORIGINAL id so cached entries are still found.
-@@ -482,7 +484,8 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
-           if (block.type === CLAUDE_BLOCK.TEXT) {
-             parts.push({ text: block.text });
-           } else if (block.type === CLAUDE_BLOCK.TOOL_USE) {
--            const cachedSig = block.id ? getGeminiThoughtSignatureSync(block.id, credentials?._clientSessionId, model) : null;
-+            const call = { name: block.name, args: block.input };
-+            const cachedSig = block.id ? getGeminiThoughtSignatureSync(block.id, credentials?._clientSessionId, model, call) : null;
-             const callSig = cachedSig || (!firstToolUseSeen ? signature : undefined);
-             firstToolUseSeen = true;
+             const emitId = toolCallIdUniquifier.next(tc.id);
  
 diff --git a/open-sse/translator/request/openai-to-kiro.js b/open-sse/translator/request/openai-to-kiro.js
-index b8846660..54cc7757 100644
+index b884666..54cc775 100644
 --- a/open-sse/translator/request/openai-to-kiro.js
 +++ b/open-sse/translator/request/openai-to-kiro.js
 @@ -365,6 +365,7 @@ export function openaiToKiroRequest(model, body, stream, credentials) {
@@ -612,10 +530,10 @@ index b8846660..54cc7757 100644
      connectionId: credentials?.connectionId,
      modelId: upstreamModel,
 diff --git a/open-sse/translator/response/gemini-to-openai.js b/open-sse/translator/response/gemini-to-openai.js
-index 1e9da0b0..581646be 100644
+index 93a5cf9..f268bbb 100644
 --- a/open-sse/translator/response/gemini-to-openai.js
 +++ b/open-sse/translator/response/gemini-to-openai.js
-@@ -20,15 +20,16 @@ function emitFunctionCall(functionCall, state, signature = null) {
+@@ -20,15 +20,16 @@ function emitFunctionCall(functionCall, state) {
    // Restore original tool name from mapping (AG cloaking)
    const fcName = state.toolNameMap ? resolveToolName(rawName, state.toolNameMap).name : rawName;
    const fcArgs = functionCall.args || {};
@@ -635,7 +553,7 @@ index 1e9da0b0..581646be 100644
    }
    const toolCall = {
 diff --git a/open-sse/utils/kiroSessionReplay.js b/open-sse/utils/kiroSessionReplay.js
-index f8931800..8f13479d 100644
+index f893180..8f13479 100644
 --- a/open-sse/utils/kiroSessionReplay.js
 +++ b/open-sse/utils/kiroSessionReplay.js
 @@ -8,10 +8,6 @@ function clone(value) {
@@ -680,28 +598,20 @@ index f8931800..8f13479d 100644
        sessionStart: clone(sessionStart),
        sessionStartFingerprint,
 diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
-index a4ecd6e2..b2f005f3 100644
+index e9832ee..c69281d 100644
 --- a/src/sse/handlers/chat.js
 +++ b/src/sse/handlers/chat.js
-@@ -326,6 +326,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
-       comboStrategy,
-       comboStickyLimit,
-       sessionId,
-+      tenant: serverPartsTenant,
-       smartPolicy: comboCfg.smartPolicy || "smart",
-       sessionSticky: comboCfg.sessionSticky !== false,
-       confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
-@@ -435,6 +436,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
-         comboStrategy,
-         comboStickyLimit,
-         sessionId: nestedSessionId,
-+        tenant: options.serverPartsTenant,
-         smartPolicy: comboCfg.smartPolicy || "smart",
-         sessionSticky: comboCfg.sessionSticky !== false,
-         confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
+@@ -381,6 +381,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
+     comboStrategy,
+     comboStickyLimit,
+     sessionId,
++    tenant: options.serverPartsTenant,
+     smartPolicy: comboCfg.smartPolicy || "smart",
+     sessionSticky: comboCfg.sessionSticky !== false,
+     confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
 diff --git a/tests/unit/combo-body-isolation.test.js b/tests/unit/combo-body-isolation.test.js
 new file mode 100644
-index 00000000..f8d5e7f1
+index 0000000..f8d5e7f
 --- /dev/null
 +++ b/tests/unit/combo-body-isolation.test.js
 @@ -0,0 +1,75 @@
@@ -781,7 +691,7 @@ index 00000000..f8d5e7f1
 +  expect(chosen).toEqual(["p/first", "p/second", "p/first"]);
 +});
 diff --git a/tests/unit/gemini-server-parts-isolation.test.js b/tests/unit/gemini-server-parts-isolation.test.js
-index e2949f2e..4cf08b8e 100644
+index e2949f2..4cf08b8 100644
 --- a/tests/unit/gemini-server-parts-isolation.test.js
 +++ b/tests/unit/gemini-server-parts-isolation.test.js
 @@ -83,7 +83,7 @@ describe("server-side tool parts are bound to session and scope", () => {
@@ -795,7 +705,7 @@ index e2949f2e..4cf08b8e 100644
  
 diff --git a/tests/unit/gemini-thought-signature-scoping.test.js b/tests/unit/gemini-thought-signature-scoping.test.js
 new file mode 100644
-index 00000000..90bb5a6f
+index 0000000..90bb5a6
 --- /dev/null
 +++ b/tests/unit/gemini-thought-signature-scoping.test.js
 @@ -0,0 +1,136 @@
@@ -936,7 +846,7 @@ index 00000000..90bb5a6f
 +  expect(rewritten.find((part) => part.functionCall).thoughtSignature).not.toBe(SIG);
 +});
 diff --git a/tests/unit/kiro-session-replay-compaction.test.js b/tests/unit/kiro-session-replay-compaction.test.js
-index ae2c3db3..fe108b3f 100644
+index ae2c3db..fe108b3 100644
 --- a/tests/unit/kiro-session-replay-compaction.test.js
 +++ b/tests/unit/kiro-session-replay-compaction.test.js
 @@ -1,4 +1,7 @@

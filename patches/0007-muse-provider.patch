@@ -15,35 +15,29 @@ Previous carriers in overlay a97b678d:
 
 The historical migration source and cutoff are recorded in patches/source.json.
 ---
- open-sse/config/errorConfig.js                |   8 +
- open-sse/executors/index.js                   |   3 +
- open-sse/executors/muse.js                    | 323 +++++++++++++
- open-sse/handlers/chatCore.js                 |  13 +-
- .../handlers/chatCore/nonStreamingHandler.js  |   3 +-
- .../handlers/chatCore/sseToJsonHandler.js     |   3 +-
- .../handlers/chatCore/streamingHandler.js     |   4 +-
- open-sse/providers/capabilities.js            |  16 +-
- open-sse/providers/pricing.js                 |   5 +
- open-sse/providers/registry/muse.js           |  13 +-
- open-sse/providers/thinkingLevels.js          |   3 +
- open-sse/translator/index.js                  |  52 ++-
- open-sse/utils/museCloaking.js                | 396 ++++++++++++++++
- open-sse/utils/stream.js                      |  67 ++-
- tests/unit/muse-cloaking.test.js              | 276 +++++++++++
- tests/unit/muse-custom-tools.test.js          | 437 ++++++++++++++++++
- .../unit/muse-foreign-reasoning-retry.test.js | 372 +++++++++++++++
- tests/unit/muse-responses-wire.test.js        |  37 ++
- .../unit/provider-pricing-muse-wonder.test.js |  29 ++
- 19 files changed, 2038 insertions(+), 22 deletions(-)
- create mode 100644 open-sse/executors/muse.js
- create mode 100644 open-sse/utils/museCloaking.js
- create mode 100644 tests/unit/muse-cloaking.test.js
- create mode 100644 tests/unit/muse-custom-tools.test.js
- create mode 100644 tests/unit/muse-foreign-reasoning-retry.test.js
- create mode 100644 tests/unit/provider-pricing-muse-wonder.test.js
+ open-sse/config/errorConfig.js                    |   8 +
+ open-sse/executors/index.js                       |   3 +
+ open-sse/executors/muse.js                        | 323 ++++++++++++++++
+ open-sse/handlers/chatCore.js                     |  13 +-
+ open-sse/handlers/chatCore/nonStreamingHandler.js |   7 +-
+ open-sse/handlers/chatCore/sseToJsonHandler.js    |   3 +-
+ open-sse/handlers/chatCore/streamingHandler.js    |   4 +-
+ open-sse/providers/capabilities.js                |  13 +-
+ open-sse/providers/pricing.js                     |   5 +
+ open-sse/providers/registry/muse.js               |  13 +-
+ open-sse/providers/thinkingLevels.js              |   3 +
+ open-sse/translator/index.js                      |  52 ++-
+ open-sse/utils/museCloaking.js                    | 396 ++++++++++++++++++++
+ open-sse/utils/stream.js                          |  67 +++-
+ tests/unit/muse-cloaking.test.js                  | 276 ++++++++++++++
+ tests/unit/muse-custom-tools.test.js              | 437 ++++++++++++++++++++++
+ tests/unit/muse-foreign-reasoning-retry.test.js   | 372 ++++++++++++++++++
+ tests/unit/muse-responses-wire.test.js            |  37 ++
+ tests/unit/provider-pricing-muse-wonder.test.js   |  29 ++
+ 19 files changed, 2040 insertions(+), 21 deletions(-)
 
 diff --git a/open-sse/config/errorConfig.js b/open-sse/config/errorConfig.js
-index 88ac5ead..e04a70f0 100644
+index 88ac5ea..e04a70f 100644
 --- a/open-sse/config/errorConfig.js
 +++ b/open-sse/config/errorConfig.js
 @@ -73,6 +73,14 @@ export const ERROR_RULES = [
@@ -62,7 +56,7 @@ index 88ac5ead..e04a70f0 100644
    { text: "request not allowed",      cooldownMs: COOLDOWN.short },
    { text: "improperly formed request", cooldownMs: COOLDOWN.long },
 diff --git a/open-sse/executors/index.js b/open-sse/executors/index.js
-index f3546d94..cbf3927e 100644
+index f3546d9..cbf3927 100644
 --- a/open-sse/executors/index.js
 +++ b/open-sse/executors/index.js
 @@ -22,6 +22,7 @@ import { PerplexityWebExecutor } from "./perplexity-web.js";
@@ -91,7 +85,7 @@ index f3546d94..cbf3927e 100644
  export { OllamaLocalExecutor } from "./ollama-local.js";
 diff --git a/open-sse/executors/muse.js b/open-sse/executors/muse.js
 new file mode 100644
-index 00000000..2bec85ca
+index 0000000..2bec85c
 --- /dev/null
 +++ b/open-sse/executors/muse.js
 @@ -0,0 +1,323 @@
@@ -419,7 +413,7 @@ index 00000000..2bec85ca
 +
 +export default MuseExecutor;
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index 49e25235..d6da1056 100644
+index 6cac9ac..b1c2a82 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -37,6 +37,7 @@ import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
@@ -427,10 +421,10 @@ index 49e25235..d6da1056 100644
  import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
  import { resolveSessionId } from "../utils/sessionManager.js";
 +import { isMuseCodeSubscription } from "../utils/museCloaking.js";
- 
- /**
-  * Core chat handler - shared between SSE and Worker
-@@ -106,9 +107,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+ import { captureReasoning, prepareReasoningInput } from "../services/codexThinkingStore.js";
+ import {
+   captureSignedTurns, cleanChatMessage, completeImportedToolHistory, isolateThinkingBlocks, prepareSignedTurns, reasoningScope,
+@@ -96,9 +97,15 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
    // translated to the Responses body (`input`) yet POSTed to the default Chat
    // Completions URL, and upstream rejects it: "unknown parameter `input`".
    const modelTargetTransport = modelTargetFormat ? resolveTransport(provider, modelTargetFormat) : null;
@@ -448,7 +442,7 @@ index 49e25235..d6da1056 100644
    // A source-format-matched endpoint keeps the request lossless. Prefer it
    // over a model-level targetFormat, which is only the fallback for clients
    // whose wire format has no supported transport (for example MiniMax-M3:
-@@ -276,7 +283,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+@@ -270,7 +277,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
      }
      toolNameMap = translatedBody._toolNameMap;
      delete translatedBody._toolNameMap;
@@ -456,9 +450,9 @@ index 49e25235..d6da1056 100644
 +    customToolNames = translatedBody._customToolNames ? new Set(translatedBody._customToolNames) : null;
      delete translatedBody._customToolNames;
      translatedBody.model = stripThinkingSuffix(upstreamModel);
-     stripContinuityFields(translatedBody);
+     // Strict Responses upstreams (quirks.portableResponsesInput) reject Codex
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index 3a38f613..cb2bc00c 100644
+index 9e12160..02d7957 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -14,6 +14,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
@@ -469,17 +463,22 @@ index 3a38f613..cb2bc00c 100644
  import { ROLE, RESPONSES_ITEM, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
  import { storeGeminiTurnSignature, storeGeminiThoughtSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
  import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
-@@ -450,7 +451,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+@@ -420,9 +421,11 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+     console.error("[RequestDetail] Failed to save:", err.message);
+   });
  
++  const restored = restoreMuseCustomToolCalls(
++    provider === "muse" ? restoreMuseNamespaceCalls(translatedResponse, toolNameMap) : translatedResponse, customToolNames);
+   const output = isResponsesResponse && targetFormat !== sourceFormat
+-    ? translatedResponse
+-    : restoreToolNames(translatedResponse, toolNameMap);
++    ? restored
++    : restoreToolNames(restored, toolNameMap);
    return {
      success: true,
--    response: new Response(JSON.stringify(restoreToolNames(translatedResponse, toolNameMap)), {
-+    response: new Response(JSON.stringify(restoreToolNames(restoreMuseCustomToolCalls(provider === "muse" ? restoreMuseNamespaceCalls(translatedResponse, toolNameMap) : translatedResponse, customToolNames), toolNameMap)), {
-       headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", ...upstreamResponseHeaders(providerResponse.headers) }
-     })
-   };
+     response: new Response(JSON.stringify(output), {
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index 31d0223f..79adcefb 100644
+index c8d1958..1ba5d89 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -1,5 +1,6 @@
@@ -489,7 +488,7 @@ index 31d0223f..79adcefb 100644
  import { createErrorResult } from "../../utils/error.js";
  import { HTTP_STATUS } from "../../config/runtimeConfig.js";
  import { ResponsesJsonIdleTimeoutError } from "../../utils/responsesJsonIdleTimeout.js";
-@@ -238,7 +239,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -213,7 +214,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
  
        // Client is Responses API → return as-is
        if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
@@ -499,7 +498,7 @@ index 31d0223f..79adcefb 100644
  
        // Build client-format response.
 diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
-index 7ec3025e..acbfd0f0 100644
+index 7ec3025..acbfd0f 100644
 --- a/open-sse/handlers/chatCore/streamingHandler.js
 +++ b/open-sse/handlers/chatCore/streamingHandler.js
 @@ -46,7 +46,9 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent,
@@ -514,10 +513,10 @@ index 7ec3025e..acbfd0f0 100644
  
  /**
 diff --git a/open-sse/providers/capabilities.js b/open-sse/providers/capabilities.js
-index 2cdb0c6f..8cd8a474 100644
+index 4f38539..8ec494b 100644
 --- a/open-sse/providers/capabilities.js
 +++ b/open-sse/providers/capabilities.js
-@@ -56,6 +56,7 @@ export const DEFAULT_CAPABILITIES = {
+@@ -61,6 +61,7 @@ export const DEFAULT_CAPABILITIES = {
    audioOutput: false,   // generate audio
    // features
    search: false,        // built-in web search tool / grounding
@@ -525,12 +524,9 @@ index 2cdb0c6f..8cd8a474 100644
    tools: true,          // function / tool calling
    reasoning: false,     // thinking / reasoning
    // thinking wire format (only meaningful when reasoning:true). null → derive from transport.format.
-@@ -588,13 +589,13 @@ export const PATTERN_CAPABILITIES = [
-   // Gemini 4 Hydrogen: text/image/video/audio/PDF in, 1M unified window, 64K per request
-   // (models/gemini-4-hydrogen: inputTokenLimit 1048576, outputTokenLimit 65536). Levels in thinkingLevels.js.
-   // longDecode: a max_tokens above 64K runs CONTINUATION hops up to 1M (utils/geminiLongDecode.js).
--  { pattern: "*gemini-4-hydrogen*", caps: { vision: true, pdf: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536, longDecode: true } },
-+  { pattern: "*gemini-4-hydrogen*", caps: { vision: true, pdf: true, audioInput: true, videoInput: true, reasoning: true, search: true, serverSideToolInvocations: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536, longDecode: true } },
+@@ -758,11 +759,11 @@ export const PATTERN_CAPABILITIES = [
+   { pattern: "*gemini-4-hydrogen*", caps: GEMINI_LONG_DECODE_CAPS },
+   { pattern: "*gemini-helium*", caps: GEMINI_LONG_DECODE_CAPS },
    // Gemini 4 (Carbon/Argon): no "minimal" tier (400) and no thinkingBudget — LOW/MEDIUM/HIGH only, cannot disable.
 -  { pattern: "*gemini-4*",      caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 } },
 -  { pattern: "*gemini-3.8*",    caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 } },
@@ -545,21 +541,20 @@ index 2cdb0c6f..8cd8a474 100644
    { pattern: "*gemini-2.5*",    caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-budget", thinkingRange: { min: 0, max: 24576 }, contextWindow: 1048576, maxOutput: 65536 } },
    { pattern: "*gemini-2*",      caps: { vision: true, audioInput: true, videoInput: true, search: true, contextWindow: 1048576, maxOutput: 65536 } },
    { pattern: "*gemini*",        caps: { vision: true, search: true, contextWindow: 1048576 } },
-@@ -750,7 +751,8 @@ export const PATTERN_CAPABILITIES = [
-   { pattern: "*laguna*",        caps: { reasoning: true, thinkingFormat: "openai", contextWindow: 200000, maxOutput: 32000 } },
- 
- 
--  // ── OpenCode Free Muse Spark (multimodal text+image; OpenAI Responses reasoning supports up to xhigh) ─
+@@ -923,6 +924,8 @@ export const PATTERN_CAPABILITIES = [
+   // ── OpenCode Free Muse Spark (multimodal text+image; OpenAI Responses reasoning supports up to xhigh) ─
+   // ── Meta Muse Ember (models.dev: 1048576 context, 524288 output, image/video/pdf input, reasoning) ─
+   { pattern: "*muse*ember*",    caps: { vision: true, videoInput: true, pdf: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 524288 } },
 +  // ── Muse (Meta): multimodal 1M models; Wonder reasons from minimal through max and cannot disable thinking ─
 +  { pattern: "*muse*wonder*",   caps: { vision: true, pdf: true, audioInput: true, videoInput: true, search: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 131072 } },
    { pattern: "*muse*spark*",    caps: { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 } },
    // ── Others ───────────────────────────────────────────────────────
    { pattern: "*hunyuan*",       caps: { reasoning: true, thinkingFormat: "hunyuan", contextWindow: 262144, maxOutput: 262144 } },
 diff --git a/open-sse/providers/pricing.js b/open-sse/providers/pricing.js
-index 5df061ae..ecd96940 100644
+index 8e9b830..80ce56f 100644
 --- a/open-sse/providers/pricing.js
 +++ b/open-sse/providers/pricing.js
-@@ -195,6 +195,11 @@ export const MODEL_PRICING = {
+@@ -201,6 +201,11 @@ export const MODEL_PRICING = {
    "muse-spark-1.1":                { input: 1.25, output: 4.25, cached: 0.15,  reasoning: 4.25,   cache_creation: 0 },
    "muse-spark-1.3-contributor":    { input: 0.10, output: 0.20, cached: 0.002, reasoning: 0.20,   cache_creation: 0 },
    "muse-spark-1.2-contributor":    { input: 0.10, output: 0.20, cached: 0.002, reasoning: 0.20,   cache_creation: 0 },
@@ -572,7 +567,7 @@ index 5df061ae..ecd96940 100644
    // === OpenRouter fallback ===
    "auto":                         { input: 2.00,  output: 8.00,  cached: 1.00,  reasoning: 12.00,  cache_creation: 2.00  },
 diff --git a/open-sse/providers/registry/muse.js b/open-sse/providers/registry/muse.js
-index a5f2728f..ed187a14 100644
+index 31fc8ce..74e009d 100644
 --- a/open-sse/providers/registry/muse.js
 +++ b/open-sse/providers/registry/muse.js
 @@ -36,9 +36,9 @@ export default {
@@ -603,13 +598,13 @@ index a5f2728f..ed187a14 100644
 +    { id: "muse-wonder-1.0", name: "Muse Wonder 1.0", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
 +    { id: "muse-wonder-1.0-contributor", name: "Muse Wonder 1.0 Contributor", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
      { id: "muse-spark-1.3", name: "Muse Spark 1.3", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
-     { id: "muse-spark-1.2", name: "Muse Spark 1.2", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
-     { id: "muse-spark-1.1", name: "Muse Spark 1.1", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
+     { id: "muse-ember-1.1", name: "Muse Ember 1.1", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
+     { id: "muse-ember-1.0", name: "Muse Ember 1.0", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
 diff --git a/open-sse/providers/thinkingLevels.js b/open-sse/providers/thinkingLevels.js
-index 63198f8c..8d3f0083 100644
+index 085813d..9ab449a 100644
 --- a/open-sse/providers/thinkingLevels.js
 +++ b/open-sse/providers/thinkingLevels.js
-@@ -45,6 +45,9 @@ const PATTERN_THINKING = [
+@@ -66,6 +66,9 @@ const PATTERN_THINKING = [
    // Gemini 4 Neon & Hydrogen support xhigh in addition to low/medium/high (no minimal/none).
    { pattern: "*gemini-4-neon*", levels: ["low", "medium", "high", "xhigh"] },
    { pattern: "*gemini-4-hydrogen*", levels: ["low", "medium", "high", "xhigh"] },
@@ -620,7 +615,7 @@ index 63198f8c..8d3f0083 100644
    { pattern: "*gemini-4*", levels: ["low", "medium", "high"] },
    // Antigravity Claude 5.5 supports low, medium, high, max (no xhigh, no none).
 diff --git a/open-sse/translator/index.js b/open-sse/translator/index.js
-index 243cade3..fd9ca402 100644
+index 4bab98d..508f9b4 100644
 --- a/open-sse/translator/index.js
 +++ b/open-sse/translator/index.js
 @@ -3,6 +3,7 @@ import { OPENAI_TOOL_CHOICE_NONE } from "./schema/index.js";
@@ -631,7 +626,7 @@ index 243cade3..fd9ca402 100644
  import { restoreToolNames } from "../utils/opencodeFingerprint.js";
  import { filterToOpenAIFormat } from "./formats/openai.js";
  import { adaptAIStudioStructuredOutput } from "./formats/gemini.js";
-@@ -228,6 +229,49 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -238,6 +239,49 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
      }
    }
  
@@ -681,7 +676,7 @@ index 243cade3..fd9ca402 100644
    if (sourceToolNameMap) {
      const targetMap = result._toolNameMap instanceof Map ? result._toolNameMap : null;
      const merged = new Map();
-@@ -254,10 +298,10 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -270,10 +314,10 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
  // Translate response chunk: target -> openai -> source
  export function translateResponse(targetFormat, sourceFormat, chunk, state) {
    ensureInitialized();
@@ -698,7 +693,7 @@ index 243cade3..fd9ca402 100644
      // client as-is. A fragment that opens a new tool-call index without an id
 diff --git a/open-sse/utils/museCloaking.js b/open-sse/utils/museCloaking.js
 new file mode 100644
-index 00000000..e2460925
+index 0000000..e246092
 --- /dev/null
 +++ b/open-sse/utils/museCloaking.js
 @@ -0,0 +1,396 @@
@@ -1099,7 +1094,7 @@ index 00000000..e2460925
 +  }
 +}
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 64104c90..2b2a80ca 100644
+index 64104c9..2b2a80c 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -11,6 +11,7 @@ import {
@@ -1257,7 +1252,7 @@ index 64104c90..2b2a80ca 100644
      body,
 diff --git a/tests/unit/muse-cloaking.test.js b/tests/unit/muse-cloaking.test.js
 new file mode 100644
-index 00000000..1a515509
+index 0000000..1a51550
 --- /dev/null
 +++ b/tests/unit/muse-cloaking.test.js
 @@ -0,0 +1,276 @@
@@ -1539,7 +1534,7 @@ index 00000000..1a515509
 +});
 diff --git a/tests/unit/muse-custom-tools.test.js b/tests/unit/muse-custom-tools.test.js
 new file mode 100644
-index 00000000..b2684700
+index 0000000..b268470
 --- /dev/null
 +++ b/tests/unit/muse-custom-tools.test.js
 @@ -0,0 +1,437 @@
@@ -1982,7 +1977,7 @@ index 00000000..b2684700
 +});
 diff --git a/tests/unit/muse-foreign-reasoning-retry.test.js b/tests/unit/muse-foreign-reasoning-retry.test.js
 new file mode 100644
-index 00000000..03a78fb7
+index 0000000..03a78fb
 --- /dev/null
 +++ b/tests/unit/muse-foreign-reasoning-retry.test.js
 @@ -0,0 +1,372 @@
@@ -2359,7 +2354,7 @@ index 00000000..03a78fb7
 +  });
 +});
 diff --git a/tests/unit/muse-responses-wire.test.js b/tests/unit/muse-responses-wire.test.js
-index 46b828d1..bdeef99d 100644
+index 46b828d..bdeef99 100644
 --- a/tests/unit/muse-responses-wire.test.js
 +++ b/tests/unit/muse-responses-wire.test.js
 @@ -18,6 +18,8 @@ import { getModelTargetFormat, getModelSupportedFormats, getModelUpstreamId, PRO
@@ -2415,7 +2410,7 @@ index 46b828d1..bdeef99d 100644
      const body = { input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] };
 diff --git a/tests/unit/provider-pricing-muse-wonder.test.js b/tests/unit/provider-pricing-muse-wonder.test.js
 new file mode 100644
-index 00000000..69c37cbf
+index 0000000..69c37cb
 --- /dev/null
 +++ b/tests/unit/provider-pricing-muse-wonder.test.js
 @@ -0,0 +1,29 @@

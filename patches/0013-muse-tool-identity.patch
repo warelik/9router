@@ -5,14 +5,14 @@ Subject: [PATCH 13/26] Preserve Muse top-level and namespace tool identity
 
 ---
  open-sse/translator/index.js         |  3 +-
- open-sse/utils/museCloaking.js       | 33 ++++++-----
+ open-sse/utils/museCloaking.js       | 33 +++++++++------
  open-sse/utils/stream.js             |  3 +-
- tests/unit/muse-cloaking.test.js     | 26 ++++++++-
- tests/unit/muse-custom-tools.test.js | 82 ++++++++++++++++++++++++++++
+ tests/unit/muse-cloaking.test.js     | 26 ++++++++++--
+ tests/unit/muse-custom-tools.test.js | 82 ++++++++++++++++++++++++++++++++++++
  5 files changed, 129 insertions(+), 18 deletions(-)
 
 diff --git a/open-sse/translator/index.js b/open-sse/translator/index.js
-index 13b02925..64282020 100644
+index dc7199d..a8376f5 100644
 --- a/open-sse/translator/index.js
 +++ b/open-sse/translator/index.js
 @@ -3,7 +3,7 @@ import { OPENAI_TOOL_CHOICE_NONE } from "./schema/index.js";
@@ -24,7 +24,7 @@ index 13b02925..64282020 100644
  import { restoreToolNames } from "../utils/opencodeFingerprint.js";
  import { filterToOpenAIFormat } from "./formats/openai.js";
  import { adaptAIStudioStructuredOutput } from "./formats/gemini.js";
-@@ -271,6 +271,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -281,6 +281,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
        for (const [dotted, descriptor] of normalized.namespaceToolNames) {
          if (!merged.has(dotted)) merged.set(dotted, descriptor);
        }
@@ -33,7 +33,7 @@ index 13b02925..64282020 100644
      }
    }
 diff --git a/open-sse/utils/museCloaking.js b/open-sse/utils/museCloaking.js
-index e2460925..c8e8e91e 100644
+index e246092..c8e8e91 100644
 --- a/open-sse/utils/museCloaking.js
 +++ b/open-sse/utils/museCloaking.js
 @@ -14,7 +14,7 @@ export function isMuseCodeSubscription(credentials) {
@@ -112,7 +112,7 @@ index e2460925..c8e8e91e 100644
    for (const [key, descriptor] of toolNameMap) {
      if (descriptor && typeof descriptor === "object" && descriptor.name === item.name) {
 diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
-index 776b9ec8..00c38a1e 100644
+index 776b9ec..00c38a1 100644
 --- a/open-sse/utils/stream.js
 +++ b/open-sse/utils/stream.js
 @@ -438,6 +438,8 @@ export function createSSEStream(options = {}) {
@@ -133,7 +133,7 @@ index 776b9ec8..00c38a1e 100644
                  if (restored !== parsed) {
                    parsed = restored;
 diff --git a/tests/unit/muse-cloaking.test.js b/tests/unit/muse-cloaking.test.js
-index 1a515509..5c5aea23 100644
+index 1a51550..5c5aea2 100644
 --- a/tests/unit/muse-cloaking.test.js
 +++ b/tests/unit/muse-cloaking.test.js
 @@ -88,14 +88,34 @@ describe("Muse Code request cloaking", () => {
@@ -175,7 +175,7 @@ index 1a515509..5c5aea23 100644
      const longName = "x".repeat(64);
      const { body, toolNameMap } = cloakMuseTools({
 diff --git a/tests/unit/muse-custom-tools.test.js b/tests/unit/muse-custom-tools.test.js
-index 8930dce3..397480a4 100644
+index 8930dce..397480a 100644
 --- a/tests/unit/muse-custom-tools.test.js
 +++ b/tests/unit/muse-custom-tools.test.js
 @@ -369,6 +369,88 @@ describe("Muse custom tool restore (streaming passthrough)", () => {

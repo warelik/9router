@@ -1,0 +1,460 @@
+From: downstream <downstream@local>
+Date: Tue, 22 Dec 2026 06:19:00 +0000
+Subject: [PATCH] Bind Gemini replay to its issuer and validate 0.6.5 history contracts
+
+Keep legacy regression coverage while exercising provider-issued history.
+---
+ open-sse/handlers/chatCore.js                      |  4 +-
+ open-sse/translator/request/openai-to-gemini.js    |  2 +-
+ .../__snapshots__/golden-request.test.js.snap      |  1 -
+ tests/translator/golden-request.test.js            | 16 ++++++
+ tests/unit/chat-to-gemini-contract.test.js         | 63 ++++++++++++++-------
+ tests/unit/codex-legacy-item-ids.test.js           | 12 +++-
+ tests/unit/gemini-server-parts-isolation.test.js   | 64 ++++++++++++++++++++++
+ tests/unit/gemini-turn-signature.test.js           |  6 +-
+ tests/unit/responses-reasoning-wire.test.js        | 46 +++++++++++++++-
+ tests/unit/undeclared-responses-sse.test.js        | 10 +++-
+ 10 files changed, 189 insertions(+), 35 deletions(-)
+
+diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
+index efe81f3..f02b283 100644
+--- a/open-sse/handlers/chatCore.js
++++ b/open-sse/handlers/chatCore.js
+@@ -274,7 +274,9 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model, provider, claudeBinding);
+   } else {
+     try {
+-      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, serverPartsTenant, claudeBinding);
++      const replayTenant = !reasoning.allowHistory ? null
++        : serverPartsTenant && reasoning.gemini ? JSON.stringify([serverPartsTenant, reasoning.owner]) : serverPartsTenant;
++      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, replayTenant, claudeBinding);
+     } catch (error) {
+       if (error instanceof AntigravityInlineDataError) return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message);
+       throw error;
+diff --git a/open-sse/translator/request/openai-to-gemini.js b/open-sse/translator/request/openai-to-gemini.js
+index 6ad5e9d..7a00b85 100644
+--- a/open-sse/translator/request/openai-to-gemini.js
++++ b/open-sse/translator/request/openai-to-gemini.js
+@@ -221,7 +221,7 @@ function openaiToGeminiBase(model, body, stream, serverPartsSessionId = null) {
+         const serverTurnParts = findGeminiServerPartsForTurn({ reasoning: msg.reasoning_content, content: text, scope: turnScope, sessionId: serverPartsSessionId }, model);
+ 
+         if (serverTurnParts) parts.push(...serverTurnParts);
+-        const visibleParts = convertOpenAIContentToParts(content);
++        const visibleParts = content ? convertOpenAIContentToParts(content) : [];
+         if (turnSig) {
+           const textPart = visibleParts.find(part => Object.hasOwn(part, "text"));
+           if (textPart) textPart.thoughtSignature = turnSig;
+diff --git a/tests/translator/__snapshots__/golden-request.test.js.snap b/tests/translator/__snapshots__/golden-request.test.js.snap
+index 7abb91e..12cb6f7 100644
+--- a/tests/translator/__snapshots__/golden-request.test.js.snap
++++ b/tests/translator/__snapshots__/golden-request.test.js.snap
+@@ -156,7 +156,6 @@ exports[`GOLDEN request: OpenAI → Gemini > full body (system/image/tool/tool_r
+             "id": "call_1",
+             "name": "get_weather",
+           },
+-          "thoughtSignature": "EuwGCukGAXLI2nxwZIq54WWSoL/YN0P3TsDZ7zRnLi8g0S4aVr2HUGxvaHKySuY6HAVzcE0GPGjXrytLIldxthSvfxgUlJh6Qa9Z+Oj5QZBlYdg6HaJ6yuY5R7waE6rdwBsRf7Ft2j3DJ9rMi9qhWFqApewYtPhls3VHtuvND3l8Rm09+lbAXQs6KKWEWrxNLKTBkfpMgXhRERc/TQRMZu1twAablm6/Zk1tsYRvfWKLsNbeKF+CCojJdXJKvnR/8Ouuoa+Y2Ti20hcW7aZIIjZDFYPU//k6Ybmhg69J/imbFai2ckhfLaisqdDkdoIiBJScTOUvYqP6AE9d4MsydSC+UlhIMk4hoP76R8vUSCZRMkjOaDXstf/QoVZKbt94wyRZgAJ1G0BqI8L5ow86kLpA4wJEtxsRGymOE4bKUvApveBakYDNM9APkf+LbtbzWSseGjoZcSlycF9iN8Q2XNYKRrHbv3Lr5Y8JjdH/5y/6SHkNehTEZugaeGnSPSyCTWto1kQgHpxdWmhkLfJGNUGLmue7Mesj4TSms4J33mRpYVhNB/J333FCqIP0hr/E7BkkjEn7yZ4X7SQlh+xKPurapsnHRwiKmtsilmEFrnTE9iQr+pMr6M29qqFNv1tr5yumbaJw8JW9sB15tNsRv+dW6BjNanbsKz7HCgKUBc8tGy+7YuhXzAfViyRefcjK7eZW0Fbyt7AbybJTKz78W8NH7ye6LAwzOebXpeZ4D43fNIt8bKh26qgduSQv/7o+pAflkuqHZ99YWgHQ8h8OkZFi3eOiSYjsjhdZ/czWOdoPI/OnqIldzMPF5YlrKBLFX8VhRKVmqgsmWf5PHGulHhMkVlS+XG2UIseGy69ARa93D78Gsa+1n1kJr7EEB7Rh+27vUMxVYLdz1yMSvE5nalTAlg/ZeG8+XQ0cHuAI3KbQpHW2Q++RdXfm5JzD5WdJZUU+Zn8t8UUn85BH4RxZLeE0qJikgSsKoYVBc6YhiMjhPgkR95ReimY4Z0xCJdRo1gjexOFeODZMpQF6Yxnoic7IrdgsFA3iePTbFnPp3IAM1fAThWhXJUn3QInUOTd5o1qmTmn6REbL15g/JQNl+dqUoPkhleeb2V3kjqp1okmO3wMZbPknR3S1LZNmlS72/iBQUm+n2b/RCn4PjmM2",
+         },
+       ],
+       "role": "model",
+diff --git a/tests/translator/golden-request.test.js b/tests/translator/golden-request.test.js
+index edd6548..50598d4 100644
+--- a/tests/translator/golden-request.test.js
++++ b/tests/translator/golden-request.test.js
+@@ -5,6 +5,8 @@ import { describe, it, expect } from "vitest";
+ import "./registerAll.js";
+ import { translateRequest } from "../../open-sse/translator/index.js";
+ import { FORMATS } from "../../open-sse/translator/formats.js";
++import { GEMINI_IMPORTED_HISTORY } from "../../open-sse/config/defaultThinkingSignature.js";
++import { reasoningScope, prepareSignedTurns, completeImportedToolHistory } from "../../open-sse/services/thoughtSignatureStore.js";
+ 
+ // Sample openai body covering many concerns (text, image, tool, tool_result, system, thinking).
+ function baseBody() {
+@@ -53,6 +55,20 @@ describe("GOLDEN request: OpenAI → Gemini", () => {
+   it("full body (system/image/tool/tool_result)", () => {
+     const out = translateRequest(FORMATS.OPENAI, FORMATS.GEMINI, "gemini-3-pro", baseBody(), true, { apiKey: "k" }, "gemini");
+     expect(clean(out)).toMatchSnapshot();
++    const modelParts = () => out.contents.filter(turn => turn.role === "model").flatMap(turn => turn.parts);
++    expect(modelParts()).toHaveLength(1);
++    expect(modelParts()[0].functionCall.id).toBe("call_1");
++    expect(modelParts()[0]).not.toHaveProperty("thoughtSignature");
++
++    const scope = reasoningScope({ provider: "gemini", model: "gemini-3-pro", body: baseBody(),
++      sourceFormat: FORMATS.OPENAI, targetFormat: FORMATS.GEMINI });
++    prepareSignedTurns(out, scope);
++    completeImportedToolHistory(out, scope);
++    const parts = out.contents.flatMap(turn => turn.parts);
++    expect(parts.filter(part => Object.hasOwn(part, "thoughtSignature"))).toEqual([
++      expect.objectContaining({ functionCall: expect.objectContaining({ id: "call_1" }), thoughtSignature: GEMINI_IMPORTED_HISTORY }),
++    ]);
++    expect(parts.find(part => part.functionResponse)).not.toHaveProperty("thoughtSignature");
+   });
+ 
+   it("Gemini CLI tool requests include validated toolConfig and enough output for high thinking", () => {
+diff --git a/tests/unit/chat-to-gemini-contract.test.js b/tests/unit/chat-to-gemini-contract.test.js
+index a9bb197..bbd665f 100644
+--- a/tests/unit/chat-to-gemini-contract.test.js
++++ b/tests/unit/chat-to-gemini-contract.test.js
+@@ -1,7 +1,13 @@
+ import { describe, it, expect, vi, beforeEach } from "vitest";
+ 
+-const { network } = vi.hoisted(() => ({ network: vi.fn() }));
++const { network, thinking } = vi.hoisted(() => ({ network: vi.fn(), thinking: new Map() }));
+ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: network }));
++vi.mock("../../src/lib/db/repos/thinkingRepo.js", () => ({
++  readThinking: (kind, id) => thinking.get(JSON.stringify([kind, id])) ?? null,
++  writeThinking: changes => {
++    for (const { kind, id, value } of changes) thinking.set(JSON.stringify([kind, id]), value);
++  },
++}));
+ vi.mock("../../open-sse/executors/index.js", async () => {
+   const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
+   const executors = new Map();
+@@ -45,7 +51,7 @@ import {
+ } from "../../open-sse/translator/formats/gemini.js";
+ import { AntigravityExecutor } from "../../open-sse/executors/antigravity.js";
+ import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
+-import { storeGeminiThoughtSignature } from "../../open-sse/services/thoughtSignatureStore.js";
++import { reasoningScope, prepareSignedTurns, captureSignedTurns, storeGeminiThoughtSignature } from "../../open-sse/services/thoughtSignatureStore.js";
+ import {
+   DEFAULT_THINKING_VERTEX_SIGNATURE,
+   DEFAULT_THINKING_AG_SIGNATURE,
+@@ -636,8 +642,8 @@ describe("generation settings and structured output", () => {
+ });
+ 
+ describe("Vertex post-processing", () => {
+-  it("replaces only the known synthetic signatures, preserving a cached real one", () => {
+-    storeGeminiThoughtSignature("call-real", "REAL_PROVIDER_SIG", "sess-vertex", MODEL);
++  it("restores only a provider-issued signature for the matching Vertex turn", async () => {
++    thinking.clear();
+     const body = (id) => ({
+       messages: [
+         user("q"),
+@@ -646,23 +652,38 @@ describe("Vertex post-processing", () => {
+         user("n"),
+       ],
+     });
+-    const withReal = openaiToVertexRequest(MODEL, body("call-real"), true, { _clientSessionId: "sess-vertex" });
+-    const realCall = withReal.contents.flatMap((c) => c.parts).find((p) => p.functionCall);
+-    expect(realCall.thoughtSignature).toBe("REAL_PROVIDER_SIG");
+-    expect(realCall.thoughtSignature).not.toBe(DEFAULT_THINKING_VERTEX_SIGNATURE);
+-
+-    const withDefault = openaiToVertexRequest(MODEL, body("call-uncached"), true, null);
+-    const defaultCall = withDefault.contents.flatMap((c) => c.parts).find((p) => p.functionCall);
+-    expect(defaultCall.thoughtSignature).toBe(DEFAULT_THINKING_VERTEX_SIGNATURE);
+-    expect(defaultCall.thoughtSignature).not.toBe(DEFAULT_THINKING_AG_SIGNATURE);
+-    expect(defaultCall.functionCall.id).toBeUndefined();
+-
+-    for (const synthetic of [DEFAULT_THINKING_AG_SIGNATURE, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE]) {
+-      storeGeminiThoughtSignature("call-synthetic", synthetic, "sess-vertex", MODEL);
+-      const out = openaiToVertexRequest(MODEL, body("call-synthetic"), true, { _clientSessionId: "sess-vertex" });
+-      const call = out.contents.flatMap((c) => c.parts).find((p) => p.functionCall);
+-      expect(call.thoughtSignature).toBe(DEFAULT_THINKING_VERTEX_SIGNATURE);
+-      expect(call.functionCall.id).toBeUndefined();
++    function prepare(history, options = {}, signature) {
++      const scope = reasoningScope({ provider: "vertex", model: MODEL, body: history, connectionId: "vertex-a",
++        apiKey: "tenant-a", headers: { "x-session-id": "sess-vertex" }, sourceFormat: FORMATS.OPENAI,
++        targetFormat: FORMATS.VERTEX, ...options });
++      const out = openaiToVertexRequest(MODEL, history, true, { _clientSessionId: "sess-vertex" });
++      if (signature) out.contents.flatMap(turn => turn.parts).find(part => part.functionCall).thoughtSignature = signature;
++      prepareSignedTurns(out, scope);
++      return { scope, parts: out.contents.flatMap(turn => turn.parts) };
++    }
++
++    const { scope } = prepare({ messages: [user("q")] });
++    const signedCall = { functionCall: { name: "f", args: {} }, thoughtSignature: "REAL_PROVIDER_SIG" };
++    const reply = { candidates: [{ content: { role: "model", parts: [signedCall] }, finishReason: "STOP" }] };
++    expect(await captureSignedTurns(Response.json(reply), scope).json()).toEqual(reply);
++    const { parts } = prepare(body("call-real"));
++    expect(parts[0]).toEqual({ text: "q" });
++    expect(parts[1]).toEqual(signedCall);
++    expect(parts[2].functionResponse.name).toBe("f");
++    expect(parts[2].functionResponse).not.toHaveProperty("id");
++    expect(parts[3]).toEqual({ text: "n" });
++
++    for (const options of [{ connectionId: "vertex-b" }, { apiKey: "tenant-b" },
++      { headers: { "x-session-id": "other" } }, { accountChanged: true }]) {
++      const { parts } = prepare(body("call-real"), options);
++      expect(parts.find(part => part.functionCall)).toEqual({ functionCall: { name: "f", args: {} } });
++    }
++    const changed = body("call-real");
++    changed.messages[0] = user("different prompt");
++    storeGeminiThoughtSignature("call-real", "legacy-id-only", "sess-vertex", MODEL);
++    for (const signature of [undefined, DEFAULT_THINKING_AG_SIGNATURE, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE, DEFAULT_THINKING_VERTEX_SIGNATURE]) {
++      const { parts } = prepare(structuredClone(changed), {}, signature);
++      expect(parts.find(part => part.functionCall)).toEqual({ functionCall: { name: "f", args: {} } });
+     }
+   });
+ });
+diff --git a/tests/unit/codex-legacy-item-ids.test.js b/tests/unit/codex-legacy-item-ids.test.js
+index 46510c3..241fcf7 100644
+--- a/tests/unit/codex-legacy-item-ids.test.js
++++ b/tests/unit/codex-legacy-item-ids.test.js
+@@ -4,11 +4,12 @@ import * as proxyFetchModule from "../../open-sse/utils/proxyFetch.js";
+ 
+ const credentials = { connectionId: "legacy-item-fixture", accessToken: "fixture-token" };
+ const user = { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] };
++const encryptedFixture = Buffer.concat([Buffer.from([0x80]), Buffer.alloc(8), Buffer.alloc(64, 1)]).toString("base64url");
+ afterEach(() => vi.restoreAllMocks());
+ 
+ describe("Codex legacy reasoning IDs", () => {
+   it("removes only legacy reasoning IDs and preserves continuity and order", () => {
+-    const encrypted = "opaque-redacted-encrypted-content";
++    const encrypted = encryptedFixture;
+     const body = new CodexExecutor().transformRequest("gpt-5.5", {
+       model: "gpt-5.5", instructions: "fixture", tools: [], input: [
+         user,
+@@ -37,8 +38,15 @@ describe("Codex legacy reasoning IDs", () => {
+     expect(body.input.some(item => item.id === "msg_lite_prefix")).toBe(true);
+   });
+ 
++  it("drops malformed encrypted history while retaining the user message", () => {
++    const body = new CodexExecutor().transformRequest("gpt-5.5", {
++      model: "gpt-5.5", input: [user, { type: "reasoning", id: "item_legacy", summary: [], encrypted_content: "opaque-redacted" }],
++    }, true, credentials);
++    expect(body.input).toEqual([user]);
++  });
++
+   it("sends normalized reasoning through execute to an ID-validating stub", async () => {
+-    const encrypted = "opaque-redacted";
++    const encrypted = encryptedFixture;
+     const fetch = vi.spyOn(proxyFetchModule, "proxyAwareFetch").mockImplementation(async (_url, options) => {
+       const request = JSON.parse(options.body);
+       const reasoning = request.input.find(item => item.type === "reasoning");
+diff --git a/tests/unit/gemini-server-parts-isolation.test.js b/tests/unit/gemini-server-parts-isolation.test.js
+index 4cf08b8..cbe9854 100644
+--- a/tests/unit/gemini-server-parts-isolation.test.js
++++ b/tests/unit/gemini-server-parts-isolation.test.js
+@@ -1,7 +1,23 @@
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { captureConversationId, captureSessionId } from "../../open-sse/utils/sessionManager.js";
++import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
+ 
+ const rows = new Map();
++const { network, thinking } = vi.hoisted(() => ({ network: vi.fn(), thinking: new Map() }));
++vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: network }));
++vi.mock("../../open-sse/utils/requestLogger.js", () => ({
++  createRequestLogger: async () => new Proxy({}, { get: (_target, name) => name === "then" ? undefined : vi.fn() }),
++}));
++vi.mock("@/lib/usageDb.js", () => ({
++  trackPendingRequest: vi.fn(), appendRequestLog: vi.fn(async () => {}),
++  saveRequestDetail: vi.fn(async () => {}), saveRequestUsage: vi.fn(async () => {}),
++}));
++vi.mock("../../src/lib/db/repos/thinkingRepo.js", () => ({
++  readThinking: (kind, id) => thinking.get(JSON.stringify([kind, id])) ?? null,
++  writeThinking: changes => {
++    for (const { kind, id, value } of changes) thinking.set(JSON.stringify([kind, id]), value);
++  },
++}));
+ vi.mock("../../src/lib/db/helpers/kvStore.js", () => ({
+   makeKv: () => ({
+     get: async (key) => rows.get(key) ?? null,
+@@ -85,6 +101,54 @@ describe("server-side tool parts are bound to session and scope", () => {
+     expect(store.getGeminiThoughtSignatureSync("call_x", "session-a", MODEL)).toBe("opaque-sig");
+     expect(store.getGeminiThoughtSignatureSync("call_x", null, MODEL)).toBeNull();
+   });
++
++  it("replays exact provider parts only for the producing model and account", async () => {
++    thinking.clear();
++    const prompt = { type: "message", role: "user", content: [{ type: "input_text", text: "Find the version." }] };
++    const originalParts = partsFor("owner");
++    const signedCall = {
++      functionCall: { id: "call_1", name: "record_version", args: { version: "1" } },
++      thoughtSignature: "signed-by-issuer",
++    };
++    const upstream = (parts, finishReason) => Response.json({
++      modelVersion: MODEL, candidates: [{ content: { role: "model", parts }, finishReason }],
++    });
++    network.mockReset()
++      .mockResolvedValueOnce(upstream([...originalParts, signedCall], "STOP"))
++      .mockImplementation(async () => upstream([{ text: "ok" }], "STOP"));
++
++    async function request({ model = MODEL, connectionId = "issuer-a", accountChanged = false, followup = true } = {}) {
++      const input = [prompt];
++      if (followup) input.push(
++        { type: "function_call", name: "record_version", call_id: "call_1", arguments: '{"version":"1"}' },
++        { type: "function_call_output", call_id: "call_1", output: "ok" },
++        { ...prompt, content: [{ type: "input_text", text: "Continue." }] },
++      );
++      const body = { model, stream: false, input, tools: [
++        { type: "web_search" },
++        { type: "function", name: "record_version", parameters: { type: "object", properties: { version: { type: "string" } } } },
++      ] };
++      const result = await handleChatCore({
++        body, modelInfo: { provider: "gemini", model }, connectionId, accountChanged,
++        credentials: { apiKey: "fixture-provider-key", connectionId },
++        apiKey: "fixture-tenant-key", serverPartsTenant: "tenant",
++        clientRawRequest: { endpoint: "/v1/responses", body, headers: { "x-session-id": "shared-session" } },
++      });
++      expect(result.success).toBe(true);
++      await result.response.json();
++      const sent = JSON.parse(network.mock.lastCall[1].body);
++      expect(sent.tools.some(tool => tool.googleSearch)).toBe(true);
++      return sent.contents.filter(turn => turn.role === "model").flatMap(turn => turn.parts);
++    }
++
++    await request({ followup: false });
++    expect(await request()).toEqual([...originalParts, signedCall]);
++    for (const options of [{ model: "gemini-3.7-flash" }, { connectionId: "issuer-b" }, { accountChanged: true }]) {
++      const parts = await request(options);
++      expect(parts.map(part => part.functionCall)).toEqual([signedCall.functionCall]);
++      expect(parts[0].thoughtSignature).not.toBe(signedCall.thoughtSignature);
++    }
++  });
+ });
+ 
+ describe("captureConversationId", () => {
+diff --git a/tests/unit/gemini-turn-signature.test.js b/tests/unit/gemini-turn-signature.test.js
+index 5053c4a..00efbf9 100644
+--- a/tests/unit/gemini-turn-signature.test.js
++++ b/tests/unit/gemini-turn-signature.test.js
+@@ -77,7 +77,7 @@ describe("signature of a tool-free thinking turn survives the round trip", () =>
+     expect(parts).toContainEqual({ text: "unique answer two", thoughtSignature: sig });
+   });
+ 
+-  it("keeps the default signature for reasoning this router never produced", () => {
++  it("does not invent a signature or replay reasoning this router never produced", () => {
+     const parts = modelParts({
+       messages: [
+         { role: "user", content: "q" },
+@@ -85,9 +85,7 @@ describe("signature of a tool-free thinking turn survives the round trip", () =>
+         { role: "user", content: "again" },
+       ],
+     });
+-    expect(parts).toContainEqual({ thought: true, text: "foreign thought" });
+-    expect(parts).toContainEqual({ thoughtSignature: DEFAULT_THINKING_AG_SIGNATURE, text: "" });
+-    expect(parts).toContainEqual({ text: "foreign answer" });
++    expect(parts).toEqual([{ text: "foreign answer" }]);
+   });
+ 
+   it("does not store a signature that belongs to a tool call as a turn signature", () => {
+diff --git a/tests/unit/responses-reasoning-wire.test.js b/tests/unit/responses-reasoning-wire.test.js
+index 40cd512..c11ef55 100644
+--- a/tests/unit/responses-reasoning-wire.test.js
++++ b/tests/unit/responses-reasoning-wire.test.js
+@@ -9,6 +9,7 @@ const {
+   handleNonStreamingResponseMock,
+   buildOnStreamCompleteMock,
+   handleStreamingResponseMock,
++  thinking,
+ } = vi.hoisted(() => ({
+   proxyAwareFetchMock: vi.fn(),
+   createRequestLoggerMock: vi.fn(async () => ({
+@@ -20,6 +21,14 @@ const {
+   handleNonStreamingResponseMock: vi.fn(),
+   buildOnStreamCompleteMock: vi.fn(),
+   handleStreamingResponseMock: vi.fn(),
++  thinking: new Map(),
++}));
++
++vi.mock("../../src/lib/db/repos/thinkingRepo.js", () => ({
++  readThinking: (kind, id) => thinking.get(JSON.stringify([kind, id])) ?? null,
++  writeThinking: changes => {
++    for (const { kind, id, value } of changes) thinking.set(JSON.stringify([kind, id]), value);
++  },
+ }));
+ 
+ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
+@@ -118,7 +127,7 @@ function museCredentials() {
+   };
+ }
+ 
+-function chatCoreOptions(body, providerThinking = null) {
++function chatCoreOptions(body, providerThinking = null, sessionId) {
+   const streaming = body.stream === true;
+   return {
+     body,
+@@ -127,7 +136,7 @@ function chatCoreOptions(body, providerThinking = null) {
+     clientRawRequest: {
+       endpoint: "/v1/chat/completions",
+       body,
+-      headers: { accept: streaming ? "text/event-stream" : "application/json" },
++      headers: { accept: streaming ? "text/event-stream" : "application/json", ...(sessionId && { "x-session-id": sessionId }) },
+     },
+     connectionId: "test-muse-connection",
+     providerThinking,
+@@ -145,8 +154,28 @@ function transformMuseResponse(body, credentials = { runtimeTransport: { format:
+   return new DefaultExecutor(MUSE).transformRequest(MUSE_SPARK, structuredClone(body), true, credentials);
+ }
+ 
++async function seedMuseReasoning() {
++  const body = chatMessages(false);
++  body.messages.length = 2;
++  proxyAwareFetchMock.mockResolvedValueOnce(Response.json({
++    ...RESPONSE_SUCCESS,
++    output: [
++      { type: "reasoning", encrypted_content: "encrypted-prior-reasoning", summary: [] },
++      { type: "function_call", name: "lookup", call_id: "call_lookup_7", arguments: '{"item":7}' },
++    ],
++  }));
++  handleNonStreamingResponseMock.mockImplementationOnce(async ({ providerResponse }) => {
++    await providerResponse.text();
++    return { success: true, responseMode: "json" };
++  });
++  expect(await handleChatCore(chatCoreOptions(body, { mode: "xhigh" }, "muse-fixture"))).toMatchObject({ success: true });
++  expect(thinking.size).toBeGreaterThan(0);
++  proxyAwareFetchMock.mockClear();
++}
++
+ describe("Responses reasoning wire format", () => {
+   beforeEach(() => {
++    thinking.clear();
+     proxyAwareFetchMock.mockReset().mockImplementation(async () => new Response(
+       JSON.stringify(RESPONSE_SUCCESS),
+       { status: 200, headers: { "content-type": "application/json" } },
+@@ -168,8 +197,9 @@ describe("Responses reasoning wire format", () => {
+   it.each([true, false])(
+     "sends Muse xhigh as Responses reasoning.effort and returns HTTP 200 (stream=%s)",
+     async (stream) => {
++      await seedMuseReasoning();
+       const result = await handleChatCore(
+-        chatCoreOptions(chatMessages(stream), { mode: "xhigh" }),
++        chatCoreOptions(chatMessages(stream), { mode: "xhigh" }, "muse-fixture"),
+       );
+ 
+       expect(proxyAwareFetchMock).toHaveBeenCalledTimes(1);
+@@ -202,6 +232,16 @@ describe("Responses reasoning wire format", () => {
+     },
+   );
+ 
++  it("does not send another session's opaque reasoning and preserves the tool pair", async () => {
++    await seedMuseReasoning();
++    const result = await handleChatCore(chatCoreOptions(chatMessages(false), { mode: "xhigh" }, "other-muse-session"));
++    const sent = JSON.parse(proxyAwareFetchMock.mock.calls[0][1].body);
++    expect(result.success).toBe(true);
++    expect(JSON.stringify(sent.input)).not.toContain("encrypted-prior-reasoning");
++    expect(sent.input.filter(item => item.call_id === "call_lookup_7").map(item => item.type))
++      .toEqual(["function_call", "function_call_output"]);
++  });
++
+   it("preserves an explicit medium effort over provider-level xhigh", async () => {
+     const result = await handleChatCore(
+       chatCoreOptions(chatMessages(false, { reasoning_effort: "medium" }), { mode: "xhigh" }),
+diff --git a/tests/unit/undeclared-responses-sse.test.js b/tests/unit/undeclared-responses-sse.test.js
+index 8a0e19b..93ef0fa 100644
+--- a/tests/unit/undeclared-responses-sse.test.js
++++ b/tests/unit/undeclared-responses-sse.test.js
+@@ -177,7 +177,9 @@ describe("Responses upstream SSE for clients that requested JSON", () => {
+   });
+ 
+   it("lets an actual JSON upstream body fall through untouched", async () => {
+-    const upstream = new Response('{"id":"resp_json","object":"response","status":"completed","output":[]}', {
++    const raw = '{"id":"resp_json","object":"response","status":"completed","output":[]}';
++    const upstream = new Response(raw, {
++      statusText: "OK",
+       headers: { "content-type": "application/json" },
+     });
+     proxyAwareFetchMock.mockResolvedValue(upstream);
+@@ -186,8 +188,12 @@ describe("Responses upstream SSE for clients that requested JSON", () => {
+ 
+     expect(handleNonStreamingResponseMock).toHaveBeenCalledTimes(1);
+     const call = handleNonStreamingResponseMock.mock.calls[0][0];
+-    expect(call.providerResponse).toBe(upstream);
++    expect(call.providerResponse.status).toBe(upstream.status);
++    expect(call.providerResponse.statusText).toBe(upstream.statusText);
++    expect([...call.providerResponse.headers]).toEqual([...upstream.headers]);
+     expect(call.providerResponse.bodyUsed).toBe(false);
++    expect(await call.providerResponse.text()).toBe(raw);
++    expect(handleStreamingResponseMock).not.toHaveBeenCalled();
+   });
+ 
+   it("propagates an upstream HTTP 400 without trying SSE conversion", async () => {

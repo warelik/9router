@@ -8,14 +8,13 @@ google.rpc.RetryInfo retryDelay in 429 bodies. Use it as the account reset
 time instead of replacing precise upstream quota guidance with the generic
 short exponential cooldown.
 ---
- open-sse/utils/error.js                  | 26 ++++++++++-
- tests/unit/combo-hold-production.test.js | 58 ++++++++++++++++++++++++
- tests/unit/google-retry-info.test.js     | 50 ++++++++++++++++++++
+ open-sse/utils/error.js                  | 26 ++++++++++++--
+ tests/unit/combo-hold-production.test.js | 58 ++++++++++++++++++++++++++++++++
+ tests/unit/google-retry-info.test.js     | 50 +++++++++++++++++++++++++++
  3 files changed, 132 insertions(+), 2 deletions(-)
- create mode 100644 tests/unit/google-retry-info.test.js
 
 diff --git a/open-sse/utils/error.js b/open-sse/utils/error.js
-index 6992d4a4..629c2ca4 100644
+index 6992d4a..629c2ca 100644
 --- a/open-sse/utils/error.js
 +++ b/open-sse/utils/error.js
 @@ -50,6 +50,24 @@ export async function writeStreamError(writer, statusCode, message) {
@@ -72,7 +71,7 @@ index 6992d4a4..629c2ca4 100644
  
  /**
 diff --git a/tests/unit/combo-hold-production.test.js b/tests/unit/combo-hold-production.test.js
-index 6a070eac..cae688fb 100644
+index 6a070ea..cae688f 100644
 --- a/tests/unit/combo-hold-production.test.js
 +++ b/tests/unit/combo-hold-production.test.js
 @@ -176,6 +176,64 @@ describe("production combo account waiting", () => {
@@ -142,7 +141,7 @@ index 6a070eac..cae688fb 100644
        allRateLimited: true,
 diff --git a/tests/unit/google-retry-info.test.js b/tests/unit/google-retry-info.test.js
 new file mode 100644
-index 00000000..05a9f2cd
+index 0000000..05a9f2c
 --- /dev/null
 +++ b/tests/unit/google-retry-info.test.js
 @@ -0,0 +1,50 @@

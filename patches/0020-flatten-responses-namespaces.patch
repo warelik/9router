@@ -4,20 +4,18 @@ Date: Tue, 8 Dec 2026 15:21:00 +0000
 Subject: [PATCH 20/26] Flatten Responses namespaces for non-native providers
 
 ---
- .../concerns/responsesNamespaces.js           | 134 ++++++++++++++++++
- open-sse/translator/index.js                  |  15 ++
- open-sse/utils/museCloaking.js                |  12 +-
- open-sse/utils/opencodeFingerprint.js         | 114 +++++++++++++--
- tests/unit/muse-cloaking.test.js              |  19 +--
- tests/unit/muse-custom-tools.test.js          |  32 +++--
- .../responses-universal-namespaces.test.js    | 104 ++++++++++++++
+ .../translator/concerns/responsesNamespaces.js     | 134 +++++++++++++++++++++
+ open-sse/translator/index.js                       |  15 +++
+ open-sse/utils/museCloaking.js                     |  12 +-
+ open-sse/utils/opencodeFingerprint.js              | 114 +++++++++++++++---
+ tests/unit/muse-cloaking.test.js                   |  19 +--
+ tests/unit/muse-custom-tools.test.js               |  32 ++---
+ tests/unit/responses-universal-namespaces.test.js  | 104 ++++++++++++++++
  7 files changed, 391 insertions(+), 39 deletions(-)
- create mode 100644 open-sse/translator/concerns/responsesNamespaces.js
- create mode 100644 tests/unit/responses-universal-namespaces.test.js
 
 diff --git a/open-sse/translator/concerns/responsesNamespaces.js b/open-sse/translator/concerns/responsesNamespaces.js
 new file mode 100644
-index 00000000..767f1851
+index 0000000..767f185
 --- /dev/null
 +++ b/open-sse/translator/concerns/responsesNamespaces.js
 @@ -0,0 +1,134 @@
@@ -156,7 +154,7 @@ index 00000000..767f1851
 +  return { body: rewritten, toolNameMap: map };
 +}
 diff --git a/open-sse/translator/index.js b/open-sse/translator/index.js
-index eda70a14..d2b60586 100644
+index 9f72330..54db32c 100644
 --- a/open-sse/translator/index.js
 +++ b/open-sse/translator/index.js
 @@ -12,6 +12,7 @@ import { applyThinking, captureThinking, stripThinkingSuffix } from "./concerns/
@@ -165,9 +163,9 @@ index eda70a14..d2b60586 100644
  import { AntigravityExecutor } from "../executors/antigravity.js";
 +import { shouldPreserveNativeResponsesNamespaces, flattenResponsesNamespaces } from "./concerns/responsesNamespaces.js";
  import { PROVIDERS } from "../providers/index.js";
+ import opencode from "../providers/registry/opencode.js";
  import { getCapabilitiesForModel } from "../providers/capabilities.js";
- import { ROLE, GEMINI_ROLE } from "./schema/roles.js";
-@@ -234,6 +235,17 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -244,6 +245,17 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
      }
    }
  
@@ -185,7 +183,7 @@ index eda70a14..d2b60586 100644
    // Meta's Responses executor accepts only a subset of the Codex tool
    // dialect: `search_content_types` is rejected on every search tool shape
    // and `custom` tools outright. Rewrite both into the accepted forms for
-@@ -276,6 +288,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
+@@ -286,6 +298,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
        reserveMuseTopLevelToolNames(result, normalized.namespaceToolNames, merged);
        result._toolNameMap = merged;
      }
@@ -196,7 +194,7 @@ index eda70a14..d2b60586 100644
  
    if (sourceToolNameMap) {
 diff --git a/open-sse/utils/museCloaking.js b/open-sse/utils/museCloaking.js
-index c8e8e91e..0f44de36 100644
+index c8e8e91..0f44de3 100644
 --- a/open-sse/utils/museCloaking.js
 +++ b/open-sse/utils/museCloaking.js
 @@ -48,7 +48,11 @@ export function cloakMuseTools(body) {
@@ -226,10 +224,10 @@ index c8e8e91e..0f44de36 100644
      ? body.input.filter(item => item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS).map(item => item.tools)
      : [];
 diff --git a/open-sse/utils/opencodeFingerprint.js b/open-sse/utils/opencodeFingerprint.js
-index 0dac903c..213dee53 100644
+index 3fbc98f..c64f1f1 100644
 --- a/open-sse/utils/opencodeFingerprint.js
 +++ b/open-sse/utils/opencodeFingerprint.js
-@@ -458,6 +458,20 @@ export function resolveToolName(name, map) {
+@@ -566,6 +566,20 @@ export function resolveToolName(name, map) {
      }
      return { name: current, descriptor: value && typeof value === "object" ? value : null };
    }
@@ -250,7 +248,7 @@ index 0dac903c..213dee53 100644
    return { name: current, descriptor: null };
  }
  
-@@ -492,22 +506,31 @@ export function restoreToolNames(payload, map) {
+@@ -600,22 +614,31 @@ export function restoreToolNames(payload, map) {
  
    if ((payload.type === RESPONSES_ITEM.FUNCTION_CALL || payload.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) && typeof payload.name === "string") {
      if (typeof payload.namespace === "string" && payload.namespace) return out;
@@ -296,7 +294,7 @@ index 0dac903c..213dee53 100644
      }
    }
  
-@@ -585,6 +608,69 @@ export function restoreToolNames(payload, map) {
+@@ -691,6 +714,69 @@ export function restoreToolNames(payload, map) {
      if (restored !== item) put("item", restored);
    }
  
@@ -367,7 +365,7 @@ index 0dac903c..213dee53 100644
      const restored = restoreToolNames(payload.data, map);
      if (restored !== payload.data) put("data", restored);
 diff --git a/tests/unit/muse-cloaking.test.js b/tests/unit/muse-cloaking.test.js
-index 5c5aea23..0ba6c9df 100644
+index 5c5aea2..0ba6c9d 100644
 --- a/tests/unit/muse-cloaking.test.js
 +++ b/tests/unit/muse-cloaking.test.js
 @@ -52,6 +52,7 @@ function derive() {
@@ -424,7 +422,7 @@ index 5c5aea23..0ba6c9df 100644
  
    it("allocates unique bounded aliases and rewrites allowed_tools without mutating hosted entries", () => {
 diff --git a/tests/unit/muse-custom-tools.test.js b/tests/unit/muse-custom-tools.test.js
-index 397480a4..8ac91ef0 100644
+index 397480a..8ac91ef 100644
 --- a/tests/unit/muse-custom-tools.test.js
 +++ b/tests/unit/muse-custom-tools.test.js
 @@ -47,6 +47,7 @@ import { createStreamController } from "../../open-sse/utils/streamHandler.js";
@@ -536,7 +534,7 @@ index 397480a4..8ac91ef0 100644
      ].map(([name, args], i) => ({ ...providerItem(name, args), id: `fc_${i}`, call_id: `call_${i}` }));
 diff --git a/tests/unit/responses-universal-namespaces.test.js b/tests/unit/responses-universal-namespaces.test.js
 new file mode 100644
-index 00000000..ce6ae84f
+index 0000000..ce6ae84
 --- /dev/null
 +++ b/tests/unit/responses-universal-namespaces.test.js
 @@ -0,0 +1,104 @@
