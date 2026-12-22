@@ -221,7 +221,7 @@ function openaiToGeminiBase(model, body, stream, serverPartsSessionId = null) {
         const serverTurnParts = findGeminiServerPartsForTurn({ reasoning: msg.reasoning_content, content: text, scope: turnScope, sessionId: serverPartsSessionId }, model);
 
         if (serverTurnParts) parts.push(...serverTurnParts);
-        const visibleParts = convertOpenAIContentToParts(content);
+        const visibleParts = content ? convertOpenAIContentToParts(content) : [];
         if (turnSig) {
           const textPart = visibleParts.find(part => Object.hasOwn(part, "text"));
           if (textPart) textPart.thoughtSignature = turnSig;

@@ -1,7 +1,23 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { captureConversationId, captureSessionId } from "../../open-sse/utils/sessionManager.js";
+import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
 
 const rows = new Map();
+const { network, thinking } = vi.hoisted(() => ({ network: vi.fn(), thinking: new Map() }));
+vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: network }));
+vi.mock("../../open-sse/utils/requestLogger.js", () => ({
+  createRequestLogger: async () => new Proxy({}, { get: (_target, name) => name === "then" ? undefined : vi.fn() }),
+}));
+vi.mock("@/lib/usageDb.js", () => ({
+  trackPendingRequest: vi.fn(), appendRequestLog: vi.fn(async () => {}),
+  saveRequestDetail: vi.fn(async () => {}), saveRequestUsage: vi.fn(async () => {}),
+}));
+vi.mock("../../src/lib/db/repos/thinkingRepo.js", () => ({
+  readThinking: (kind, id) => thinking.get(JSON.stringify([kind, id])) ?? null,
+  writeThinking: changes => {
+    for (const { kind, id, value } of changes) thinking.set(JSON.stringify([kind, id]), value);
+  },
+}));
 vi.mock("../../src/lib/db/helpers/kvStore.js", () => ({
   makeKv: () => ({
     get: async (key) => rows.get(key) ?? null,
@@ -84,6 +100,54 @@ describe("server-side tool parts are bound to session and scope", () => {
     store.storeGeminiThoughtSignature("call_x", "opaque-sig", "session-a", MODEL);
     expect(store.getGeminiThoughtSignatureSync("call_x", "session-a", MODEL)).toBe("opaque-sig");
     expect(store.getGeminiThoughtSignatureSync("call_x", null, MODEL)).toBeNull();
+  });
+
+  it("replays exact provider parts only for the producing model and account", async () => {
+    thinking.clear();
+    const prompt = { type: "message", role: "user", content: [{ type: "input_text", text: "Find the version." }] };
+    const originalParts = partsFor("owner");
+    const signedCall = {
+      functionCall: { id: "call_1", name: "record_version", args: { version: "1" } },
+      thoughtSignature: "signed-by-issuer",
+    };
+    const upstream = (parts, finishReason) => Response.json({
+      modelVersion: MODEL, candidates: [{ content: { role: "model", parts }, finishReason }],
+    });
+    network.mockReset()
+      .mockResolvedValueOnce(upstream([...originalParts, signedCall], "STOP"))
+      .mockImplementation(async () => upstream([{ text: "ok" }], "STOP"));
+
+    async function request({ model = MODEL, connectionId = "issuer-a", accountChanged = false, followup = true } = {}) {
+      const input = [prompt];
+      if (followup) input.push(
+        { type: "function_call", name: "record_version", call_id: "call_1", arguments: '{"version":"1"}' },
+        { type: "function_call_output", call_id: "call_1", output: "ok" },
+        { ...prompt, content: [{ type: "input_text", text: "Continue." }] },
+      );
+      const body = { model, stream: false, input, tools: [
+        { type: "web_search" },
+        { type: "function", name: "record_version", parameters: { type: "object", properties: { version: { type: "string" } } } },
+      ] };
+      const result = await handleChatCore({
+        body, modelInfo: { provider: "gemini", model }, connectionId, accountChanged,
+        credentials: { apiKey: "fixture-provider-key", connectionId },
+        apiKey: "fixture-tenant-key", serverPartsTenant: "tenant",
+        clientRawRequest: { endpoint: "/v1/responses", body, headers: { "x-session-id": "shared-session" } },
+      });
+      expect(result.success).toBe(true);
+      await result.response.json();
+      const sent = JSON.parse(network.mock.lastCall[1].body);
+      expect(sent.tools.some(tool => tool.googleSearch)).toBe(true);
+      return sent.contents.filter(turn => turn.role === "model").flatMap(turn => turn.parts);
+    }
+
+    await request({ followup: false });
+    expect(await request()).toEqual([...originalParts, signedCall]);
+    for (const options of [{ model: "gemini-3.7-flash" }, { connectionId: "issuer-b" }, { accountChanged: true }]) {
+      const parts = await request(options);
+      expect(parts.map(part => part.functionCall)).toEqual([signedCall.functionCall]);
+      expect(parts[0].thoughtSignature).not.toBe(signedCall.thoughtSignature);
+    }
   });
 });
 

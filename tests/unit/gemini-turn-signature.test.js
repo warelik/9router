@@ -77,7 +77,7 @@ describe("signature of a tool-free thinking turn survives the round trip", () =>
     expect(parts).toContainEqual({ text: "unique answer two", thoughtSignature: sig });
   });
 
-  it("keeps the default signature for reasoning this router never produced", () => {
+  it("does not invent a signature or replay reasoning this router never produced", () => {
     const parts = modelParts({
       messages: [
         { role: "user", content: "q" },
@@ -85,9 +85,7 @@ describe("signature of a tool-free thinking turn survives the round trip", () =>
         { role: "user", content: "again" },
       ],
     });
-    expect(parts).toContainEqual({ thought: true, text: "foreign thought" });
-    expect(parts).toContainEqual({ thoughtSignature: DEFAULT_THINKING_AG_SIGNATURE, text: "" });
-    expect(parts).toContainEqual({ text: "foreign answer" });
+    expect(parts).toEqual([{ text: "foreign answer" }]);
   });
 
   it("does not store a signature that belongs to a tool call as a turn signature", () => {

@@ -9,6 +9,7 @@ const {
   handleNonStreamingResponseMock,
   buildOnStreamCompleteMock,
   handleStreamingResponseMock,
+  thinking,
 } = vi.hoisted(() => ({
   proxyAwareFetchMock: vi.fn(),
   createRequestLoggerMock: vi.fn(async () => ({
@@ -20,6 +21,14 @@ const {
   handleNonStreamingResponseMock: vi.fn(),
   buildOnStreamCompleteMock: vi.fn(),
   handleStreamingResponseMock: vi.fn(),
+  thinking: new Map(),
+}));
+
+vi.mock("../../src/lib/db/repos/thinkingRepo.js", () => ({
+  readThinking: (kind, id) => thinking.get(JSON.stringify([kind, id])) ?? null,
+  writeThinking: changes => {
+    for (const { kind, id, value } of changes) thinking.set(JSON.stringify([kind, id]), value);
+  },
 }));
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
@@ -118,7 +127,7 @@ function museCredentials() {
   };
 }
 
-function chatCoreOptions(body, providerThinking = null) {
+function chatCoreOptions(body, providerThinking = null, sessionId) {
   const streaming = body.stream === true;
   return {
     body,
@@ -127,7 +136,7 @@ function chatCoreOptions(body, providerThinking = null) {
     clientRawRequest: {
       endpoint: "/v1/chat/completions",
       body,
-      headers: { accept: streaming ? "text/event-stream" : "application/json" },
+      headers: { accept: streaming ? "text/event-stream" : "application/json", ...(sessionId && { "x-session-id": sessionId }) },
     },
     connectionId: "test-muse-connection",
     providerThinking,
@@ -145,8 +154,28 @@ function transformMuseResponse(body, credentials = { runtimeTransport: { format:
   return new DefaultExecutor(MUSE).transformRequest(MUSE_SPARK, structuredClone(body), true, credentials);
 }
 
+async function seedMuseReasoning() {
+  const body = chatMessages(false);
+  body.messages.length = 2;
+  proxyAwareFetchMock.mockResolvedValueOnce(Response.json({
+    ...RESPONSE_SUCCESS,
+    output: [
+      { type: "reasoning", encrypted_content: "encrypted-prior-reasoning", summary: [] },
+      { type: "function_call", name: "lookup", call_id: "call_lookup_7", arguments: '{"item":7}' },
+    ],
+  }));
+  handleNonStreamingResponseMock.mockImplementationOnce(async ({ providerResponse }) => {
+    await providerResponse.text();
+    return { success: true, responseMode: "json" };
+  });
+  expect(await handleChatCore(chatCoreOptions(body, { mode: "xhigh" }, "muse-fixture"))).toMatchObject({ success: true });
+  expect(thinking.size).toBeGreaterThan(0);
+  proxyAwareFetchMock.mockClear();
+}
+
 describe("Responses reasoning wire format", () => {
   beforeEach(() => {
+    thinking.clear();
     proxyAwareFetchMock.mockReset().mockImplementation(async () => new Response(
       JSON.stringify(RESPONSE_SUCCESS),
       { status: 200, headers: { "content-type": "application/json" } },
@@ -168,8 +197,9 @@ describe("Responses reasoning wire format", () => {
   it.each([true, false])(
     "sends Muse xhigh as Responses reasoning.effort and returns HTTP 200 (stream=%s)",
     async (stream) => {
+      await seedMuseReasoning();
       const result = await handleChatCore(
-        chatCoreOptions(chatMessages(stream), { mode: "xhigh" }),
+        chatCoreOptions(chatMessages(stream), { mode: "xhigh" }, "muse-fixture"),
       );
 
       expect(proxyAwareFetchMock).toHaveBeenCalledTimes(1);
@@ -201,6 +231,16 @@ describe("Responses reasoning wire format", () => {
       });
     },
   );
+
+  it("does not send another session's opaque reasoning and preserves the tool pair", async () => {
+    await seedMuseReasoning();
+    const result = await handleChatCore(chatCoreOptions(chatMessages(false), { mode: "xhigh" }, "other-muse-session"));
+    const sent = JSON.parse(proxyAwareFetchMock.mock.calls[0][1].body);
+    expect(result.success).toBe(true);
+    expect(JSON.stringify(sent.input)).not.toContain("encrypted-prior-reasoning");
+    expect(sent.input.filter(item => item.call_id === "call_lookup_7").map(item => item.type))
+      .toEqual(["function_call", "function_call_output"]);
+  });
 
   it("preserves an explicit medium effort over provider-level xhigh", async () => {
     const result = await handleChatCore(

@@ -5,6 +5,8 @@ import { describe, it, expect } from "vitest";
 import "./registerAll.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
+import { GEMINI_IMPORTED_HISTORY } from "../../open-sse/config/defaultThinkingSignature.js";
+import { reasoningScope, prepareSignedTurns, completeImportedToolHistory } from "../../open-sse/services/thoughtSignatureStore.js";
 
 // Sample openai body covering many concerns (text, image, tool, tool_result, system, thinking).
 function baseBody() {
@@ -53,6 +55,20 @@ describe("GOLDEN request: OpenAI → Gemini", () => {
   it("full body (system/image/tool/tool_result)", () => {
     const out = translateRequest(FORMATS.OPENAI, FORMATS.GEMINI, "gemini-3-pro", baseBody(), true, { apiKey: "k" }, "gemini");
     expect(clean(out)).toMatchSnapshot();
+    const modelParts = () => out.contents.filter(turn => turn.role === "model").flatMap(turn => turn.parts);
+    expect(modelParts()).toHaveLength(1);
+    expect(modelParts()[0].functionCall.id).toBe("call_1");
+    expect(modelParts()[0]).not.toHaveProperty("thoughtSignature");
+
+    const scope = reasoningScope({ provider: "gemini", model: "gemini-3-pro", body: baseBody(),
+      sourceFormat: FORMATS.OPENAI, targetFormat: FORMATS.GEMINI });
+    prepareSignedTurns(out, scope);
+    completeImportedToolHistory(out, scope);
+    const parts = out.contents.flatMap(turn => turn.parts);
+    expect(parts.filter(part => Object.hasOwn(part, "thoughtSignature"))).toEqual([
+      expect.objectContaining({ functionCall: expect.objectContaining({ id: "call_1" }), thoughtSignature: GEMINI_IMPORTED_HISTORY }),
+    ]);
+    expect(parts.find(part => part.functionResponse)).not.toHaveProperty("thoughtSignature");
   });
 
   it("Gemini CLI tool requests include validated toolConfig and enough output for high thinking", () => {

@@ -1,7 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { network } = vi.hoisted(() => ({ network: vi.fn() }));
+const { network, thinking } = vi.hoisted(() => ({ network: vi.fn(), thinking: new Map() }));
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: network }));
+vi.mock("../../src/lib/db/repos/thinkingRepo.js", () => ({
+  readThinking: (kind, id) => thinking.get(JSON.stringify([kind, id])) ?? null,
+  writeThinking: changes => {
+    for (const { kind, id, value } of changes) thinking.set(JSON.stringify([kind, id]), value);
+  },
+}));
 vi.mock("../../open-sse/executors/index.js", async () => {
   const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
   const executors = new Map();
@@ -45,7 +51,7 @@ import {
 } from "../../open-sse/translator/formats/gemini.js";
 import { AntigravityExecutor } from "../../open-sse/executors/antigravity.js";
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
-import { storeGeminiThoughtSignature } from "../../open-sse/services/thoughtSignatureStore.js";
+import { reasoningScope, prepareSignedTurns, captureSignedTurns, storeGeminiThoughtSignature } from "../../open-sse/services/thoughtSignatureStore.js";
 import {
   DEFAULT_THINKING_VERTEX_SIGNATURE,
   DEFAULT_THINKING_AG_SIGNATURE,
@@ -636,8 +642,8 @@ describe("generation settings and structured output", () => {
 });
 
 describe("Vertex post-processing", () => {
-  it("replaces only the known synthetic signatures, preserving a cached real one", () => {
-    storeGeminiThoughtSignature("call-real", "REAL_PROVIDER_SIG", "sess-vertex", MODEL);
+  it("restores only a provider-issued signature for the matching Vertex turn", async () => {
+    thinking.clear();
     const body = (id) => ({
       messages: [
         user("q"),
@@ -646,23 +652,38 @@ describe("Vertex post-processing", () => {
         user("n"),
       ],
     });
-    const withReal = openaiToVertexRequest(MODEL, body("call-real"), true, { _clientSessionId: "sess-vertex" });
-    const realCall = withReal.contents.flatMap((c) => c.parts).find((p) => p.functionCall);
-    expect(realCall.thoughtSignature).toBe("REAL_PROVIDER_SIG");
-    expect(realCall.thoughtSignature).not.toBe(DEFAULT_THINKING_VERTEX_SIGNATURE);
+    function prepare(history, options = {}, signature) {
+      const scope = reasoningScope({ provider: "vertex", model: MODEL, body: history, connectionId: "vertex-a",
+        apiKey: "tenant-a", headers: { "x-session-id": "sess-vertex" }, sourceFormat: FORMATS.OPENAI,
+        targetFormat: FORMATS.VERTEX, ...options });
+      const out = openaiToVertexRequest(MODEL, history, true, { _clientSessionId: "sess-vertex" });
+      if (signature) out.contents.flatMap(turn => turn.parts).find(part => part.functionCall).thoughtSignature = signature;
+      prepareSignedTurns(out, scope);
+      return { scope, parts: out.contents.flatMap(turn => turn.parts) };
+    }
 
-    const withDefault = openaiToVertexRequest(MODEL, body("call-uncached"), true, null);
-    const defaultCall = withDefault.contents.flatMap((c) => c.parts).find((p) => p.functionCall);
-    expect(defaultCall.thoughtSignature).toBe(DEFAULT_THINKING_VERTEX_SIGNATURE);
-    expect(defaultCall.thoughtSignature).not.toBe(DEFAULT_THINKING_AG_SIGNATURE);
-    expect(defaultCall.functionCall.id).toBeUndefined();
+    const { scope } = prepare({ messages: [user("q")] });
+    const signedCall = { functionCall: { name: "f", args: {} }, thoughtSignature: "REAL_PROVIDER_SIG" };
+    const reply = { candidates: [{ content: { role: "model", parts: [signedCall] }, finishReason: "STOP" }] };
+    expect(await captureSignedTurns(Response.json(reply), scope).json()).toEqual(reply);
+    const { parts } = prepare(body("call-real"));
+    expect(parts[0]).toEqual({ text: "q" });
+    expect(parts[1]).toEqual(signedCall);
+    expect(parts[2].functionResponse.name).toBe("f");
+    expect(parts[2].functionResponse).not.toHaveProperty("id");
+    expect(parts[3]).toEqual({ text: "n" });
 
-    for (const synthetic of [DEFAULT_THINKING_AG_SIGNATURE, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE]) {
-      storeGeminiThoughtSignature("call-synthetic", synthetic, "sess-vertex", MODEL);
-      const out = openaiToVertexRequest(MODEL, body("call-synthetic"), true, { _clientSessionId: "sess-vertex" });
-      const call = out.contents.flatMap((c) => c.parts).find((p) => p.functionCall);
-      expect(call.thoughtSignature).toBe(DEFAULT_THINKING_VERTEX_SIGNATURE);
-      expect(call.functionCall.id).toBeUndefined();
+    for (const options of [{ connectionId: "vertex-b" }, { apiKey: "tenant-b" },
+      { headers: { "x-session-id": "other" } }, { accountChanged: true }]) {
+      const { parts } = prepare(body("call-real"), options);
+      expect(parts.find(part => part.functionCall)).toEqual({ functionCall: { name: "f", args: {} } });
+    }
+    const changed = body("call-real");
+    changed.messages[0] = user("different prompt");
+    storeGeminiThoughtSignature("call-real", "legacy-id-only", "sess-vertex", MODEL);
+    for (const signature of [undefined, DEFAULT_THINKING_AG_SIGNATURE, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE, DEFAULT_THINKING_VERTEX_SIGNATURE]) {
+      const { parts } = prepare(structuredClone(changed), {}, signature);
+      expect(parts.find(part => part.functionCall)).toEqual({ functionCall: { name: "f", args: {} } });
     }
   });
 });

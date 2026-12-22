@@ -4,11 +4,12 @@ import * as proxyFetchModule from "../../open-sse/utils/proxyFetch.js";
 
 const credentials = { connectionId: "legacy-item-fixture", accessToken: "fixture-token" };
 const user = { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] };
+const encryptedFixture = Buffer.concat([Buffer.from([0x80]), Buffer.alloc(8), Buffer.alloc(64, 1)]).toString("base64url");
 afterEach(() => vi.restoreAllMocks());
 
 describe("Codex legacy reasoning IDs", () => {
   it("removes only legacy reasoning IDs and preserves continuity and order", () => {
-    const encrypted = "opaque-redacted-encrypted-content";
+    const encrypted = encryptedFixture;
     const body = new CodexExecutor().transformRequest("gpt-5.5", {
       model: "gpt-5.5", instructions: "fixture", tools: [], input: [
         user,
@@ -37,8 +38,15 @@ describe("Codex legacy reasoning IDs", () => {
     expect(body.input.some(item => item.id === "msg_lite_prefix")).toBe(true);
   });
 
+  it("drops malformed encrypted history while retaining the user message", () => {
+    const body = new CodexExecutor().transformRequest("gpt-5.5", {
+      model: "gpt-5.5", input: [user, { type: "reasoning", id: "item_legacy", summary: [], encrypted_content: "opaque-redacted" }],
+    }, true, credentials);
+    expect(body.input).toEqual([user]);
+  });
+
   it("sends normalized reasoning through execute to an ID-validating stub", async () => {
-    const encrypted = "opaque-redacted";
+    const encrypted = encryptedFixture;
     const fetch = vi.spyOn(proxyFetchModule, "proxyAwareFetch").mockImplementation(async (_url, options) => {
       const request = JSON.parse(options.body);
       const reasoning = request.input.find(item => item.type === "reasoning");
