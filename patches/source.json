@@ -86,6 +86,7 @@
     "tests/unit/combo-body-isolation.test.js",
     "tests/unit/combo-hold-deadline.test.js",
     "tests/unit/combo-hold-production.test.js",
+    "tests/unit/combo-retry-schedule.test.js",
     "tests/unit/combo-transient-no-sleep.test.js",
     "tests/unit/deepseek-web-history-window.test.js",
     "tests/unit/docker-publish-source-recipe.test.js",
@@ -95,6 +96,7 @@
     "tests/unit/gemini-thought-signature-scoping.test.js",
     "tests/unit/gemini-web-no-tools-execute.test.js",
     "tests/unit/gemini-web2api-provider.test.js",
+    "tests/unit/google-ai-plan-native.test.js",
     "tests/unit/google-retry-info.test.js",
     "tests/unit/kiro-credit-cache.test.js",
     "tests/unit/kiro-reasoning-replay.test.js",
@@ -104,11 +106,13 @@
     "tests/unit/muse-custom-tools.test.js",
     "tests/unit/muse-foreign-reasoning-retry.test.js",
     "tests/unit/muse-responses-wire.test.js",
+    "tests/unit/ollama-ndjson-stream-guard.test.js",
     "tests/unit/openai-to-kiro.test.js",
     "tests/unit/perplexity-web-compaction.test.js",
     "tests/unit/provider-pricing-muse-wonder.test.js",
     "tests/unit/proxy-fetch-formdata-compat.test.js",
     "tests/unit/responses-continuity-compaction.test.js",
+    "tests/unit/responses-terminal-accounting.test.js",
     "tests/unit/responses-universal-namespaces.test.js"
   ]
 }

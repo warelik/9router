@@ -1,0 +1,2549 @@
+From: Devin <devin-ai-integration[bot]@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:18:27 +0000
+Subject: [PATCH] Validate native Gemini and Responses routing
+
+Replay Google AI Plan tool history on the native wire, wait only for recoverable combo members, and account for Responses terminal failures.
+
+---
+ open-sse/config/runtimeConfig.js                  |   2 +
+ open-sse/executors/google-ai-plan.js              | 199 +++++++++-------
+ open-sse/handlers/chatCore.js                     |  22 +-
+ open-sse/handlers/chatCore/nonStreamingHandler.js |  19 +-
+ open-sse/handlers/chatCore/requestDetail.js       |   1 +
+ open-sse/handlers/chatCore/sseToJsonHandler.js    |  57 +++--
+ open-sse/handlers/chatCore/streamingHandler.js    |  58 +++--
+ open-sse/services/combo.js                        | 133 ++++++-----
+ open-sse/transformer/streamToJsonConverter.js     |  70 ++++--
+ open-sse/utils/googleAiPlanSignature.js           |  68 ++++++
+ open-sse/utils/responsesStreamHelpers.js          |  22 ++
+ open-sse/utils/stream.js                          | 115 ++++++---
+ open-sse/utils/usageTracking.js                   |   7 +-
+ src/sse/handlers/chat.js                          |  21 +-
+ tests/unit/codex-sse-error-before-output.test.js  |   5 +-
+ tests/unit/combo-hold-production.test.js          |  84 ++++++-
+ tests/unit/combo-retry-schedule.test.js           |  76 ++++++
+ tests/unit/gemini-native-combo-effort.test.js     |  30 ++-
+ tests/unit/google-ai-plan-native.test.js          | 276 ++++++++++++++++++++++
+ tests/unit/ollama-ndjson-stream-guard.test.js     |  22 ++
+ tests/unit/responses-terminal-accounting.test.js  | 268 +++++++++++++++++++++
+ 21 files changed, 1292 insertions(+), 263 deletions(-)
+
+diff --git a/open-sse/config/runtimeConfig.js b/open-sse/config/runtimeConfig.js
+index 13a4223..6333d0f 100644
+--- a/open-sse/config/runtimeConfig.js
++++ b/open-sse/config/runtimeConfig.js
+@@ -255,5 +255,7 @@ export const NATIVE_GEMINI_FINISH_REASON_FIELDS = ["finishReason", "finish_reaso
+ export const NATIVE_GEMINI_CANDIDATE_MASK_PREFIXES = ["*", "candidates", "candidates/*"];
+ export const NATIVE_GEMINI_FORMATS = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.VERTEX, FORMATS.ANTIGRAVITY];
+ export const REWRITTEN_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding"];
++export const UNEXPECTED_STREAM_BODY_PREFIX_BYTES = 8 * 1024;
++export const UNEXPECTED_STREAM_BODY_PREFIX_TIMEOUT_MS = 5_000;
+ export const AISTUDIO_NATIVE_GEMINI_API_VERSION = "v1beta";
+ export const GEMINI_DEFAULT_FILE_MIME_TYPE = "application/octet-stream";
+diff --git a/open-sse/executors/google-ai-plan.js b/open-sse/executors/google-ai-plan.js
+index 03e3bf0..d7502fc 100644
+--- a/open-sse/executors/google-ai-plan.js
++++ b/open-sse/executors/google-ai-plan.js
+@@ -1,11 +1,8 @@
+ import { BaseExecutor } from "./base.js";
+ import { PROVIDERS } from "../config/providers.js";
++import { HTTP_STATUS } from "../config/runtimeConfig.js";
+ import { refreshGoogleAiPlanToken, GOOGLE_AI_PLAN_PROVIDER } from "../services/googleAiPlanAuth.js";
+-import {
+-  DEFAULT_THINKING_AG_SIGNATURE,
+-  DEFAULT_THINKING_GEMINI_CLI_SIGNATURE,
+-  DEFAULT_THINKING_VERTEX_SIGNATURE,
+-} from "../config/defaultThinkingSignature.js";
++import { isRealSignature, packSignature, SKIP_THOUGHT_SIGNATURE, unpackSignature } from "../utils/googleAiPlanSignature.js";
+ 
+ /**
+  * GoogleAiPlanExecutor — Google AI Ultra plan on the Gemini Interactions API
+@@ -20,19 +17,7 @@ import {
+  * x-goog-user-project or a DPoP proof (DPoP belongs to the token endpoint only).
+  */
+ 
+-// Gemini accepts this in place of a thought signature it cannot validate
+-const SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
+-// Translator fallbacks, not real signatures from this model — never replay them
+-const PLACEHOLDER_SIGNATURES = new Set([
+-  DEFAULT_THINKING_AG_SIGNATURE,
+-  DEFAULT_THINKING_GEMINI_CLI_SIGNATURE,
+-  DEFAULT_THINKING_VERTEX_SIGNATURE,
+-]);
+-// A call's replay signature packs the thought signatures that preceded it plus its own:
+-// "gaip1:<thought,thought>:<own>". OpenAI/Claude clients keep only per-call signatures,
+-// so this is how the signed thought steps survive to the next turn.
+-const PACKED_SIGNATURE_PREFIX = "gaip1:";
+-const FORBIDDEN_HEADERS = new Set(["x-goog-api-key", "x-goog-user-project", "dpop", "authorization"]);
++const FORBIDDEN_HEADERS = new Set(["x-goog-api-key", "x-goog-user-project", "dpop", "authorization", "x-9router-account-wait-ms"]);
+ // Transient 403 while Google provisions a new plan user (about a minute): wait and retry
+ const PERMISSION_PROPAGATION_DELAYS_MS = [2000, 4000, 8000, 15000];
+ // Stop holding the stream for an upfront error after this long without output
+@@ -72,25 +57,6 @@ const UNSUPPORTED_LOCATION = /\blocation is not supported\b|\bnot available in y
+ const UNSUPPORTED_FOR_PLAN = /not supported for per-user quota|(?:isn't|aren't) supported for this request/i;
+ const PLAN_NAME = "Google AI Ultra plan";
+ 
+-function isRealSignature(sig) {
+-  return typeof sig === "string" && sig.length > 0 && sig !== SKIP_THOUGHT_SIGNATURE
+-    && !PLACEHOLDER_SIGNATURES.has(sig) && !sig.startsWith(PACKED_SIGNATURE_PREFIX);
+-}
+-
+-function packSignature(thoughts, own) {
+-  if (!thoughts.length && !own) return SKIP_THOUGHT_SIGNATURE;
+-  return `${PACKED_SIGNATURE_PREFIX}${thoughts.join(",")}:${own || ""}`;
+-}
+-
+-// → { thoughts: string[], own?: string } from a call part's thoughtSignature
+-function unpackSignature(sig) {
+-  if (typeof sig !== "string" || !sig.startsWith(PACKED_SIGNATURE_PREFIX)) {
+-    return { thoughts: [], own: isRealSignature(sig) ? sig : undefined };
+-  }
+-  const [thoughtList = "", own = ""] = sig.slice(PACKED_SIGNATURE_PREFIX.length).split(":");
+-  return { thoughts: thoughtList.split(",").filter(isRealSignature), own: isRealSignature(own) ? own : undefined };
+-}
+-
+ // Gemini inline/file part → Interactions media content (image | audio | video | document)
+ function mediaContent(mime, source) {
+   const mimeType = mime || "application/octet-stream";
+@@ -117,6 +83,13 @@ function functionResultValue(response) {
+ function contentsToSteps(contents) {
+   const steps = [];
+   let callSeq = 0;
++  const explicitIds = new Set((contents || []).flatMap(content => (Array.isArray(content?.parts) ? content.parts : [])
++    .flatMap(part => [part?.functionCall?.id, part?.functionResponse?.id])).filter(Boolean));
++  const nextCallId = () => {
++    let id;
++    do { id = `call_${++callSeq}`; } while (explicitIds.has(id));
++    return id;
++  };
+   // functionResponse without an id answers the oldest unanswered call of that name
+   const unansweredByName = new Map();
+ 
+@@ -124,28 +97,30 @@ function contentsToSteps(contents) {
+     const parts = Array.isArray(content?.parts) ? content.parts : [];
+     if (content?.role === "model") {
+       // Signed thoughts lead the turn (thought → output → call), as Interactions emitted them
+-      const thoughts = [];
++      const thoughts = new Map();
++      const addThought = (signature, summary) => {
++        if (!thoughts.has(signature) || summary) {
++          thoughts.set(signature, { type: "thought", signature, ...(summary ? { summary } : {}) });
++        }
++      };
+       const rest = [];
+       for (const part of parts) {
+         const sig = part.thoughtSignature || part.thought_signature;
+         if (part.functionCall) {
+           const { thoughts: packed, own } = unpackSignature(sig);
+-          for (const t of packed) thoughts.push({ type: "thought", signature: t });
++          for (const t of packed) addThought(t);
+           rest.push({ call: part.functionCall, own });
+           continue;
+         }
+-        if (part.thought === true || (!part.text && sig)) {
+-          // An unsigned thought cannot replay: Gemini validates the signature, not the summary
+-          if (!isRealSignature(sig)) continue;
++        if (isRealSignature(sig)) {
+           const summary = part.thought === true && part.text ? [{ type: "text", text: part.text }] : undefined;
+-          thoughts.push({ type: "thought", signature: sig, ...(summary ? { summary } : {}) });
+-          continue;
++          addThought(sig, summary);
+         }
+-        if (typeof part.text === "string" && part.text.trim()) rest.push({ text: part.text });
++        if (part.thought !== true && typeof part.text === "string" && part.text.trim()) rest.push({ text: part.text });
+       }
+ 
+-      steps.push(...thoughts);
+-      let signed = thoughts.length > 0;
++      steps.push(...thoughts.values());
++      let signed = thoughts.size > 0;
+       for (const item of rest) {
+         if (item.text !== undefined) {
+           const last = steps[steps.length - 1];
+@@ -154,15 +129,14 @@ function contentsToSteps(contents) {
+           continue;
+         }
+         const fc = item.call;
+-        const id = fc.id || `call_${++callSeq}`;
++        const id = fc.id || nextCallId();
+         const signature = item.own ?? (signed ? undefined : SKIP_THOUGHT_SIGNATURE);
+         if (item.own) signed = true;
+-        steps.push({ type: "function_call", id, name: fc.name, arguments: fc.args || {}, ...(signature ? { signature } : {}) });
+-        if (!fc.id) {
+-          const queue = unansweredByName.get(fc.name) || [];
+-          queue.push(id);
+-          unansweredByName.set(fc.name, queue);
+-        }
++        const step = { type: "function_call", id, name: fc.name, arguments: fc.args || {}, ...(signature ? { signature } : {}) };
++        steps.push(step);
++        const queue = unansweredByName.get(fc.name) || [];
++        queue.push({ step, synthetic: !fc.id });
++        unansweredByName.set(fc.name, queue);
+       }
+       continue;
+     }
+@@ -177,8 +151,12 @@ function contentsToSteps(contents) {
+       if (part.functionResponse) {
+         flushUser();
+         const fr = part.functionResponse;
+-        let callId = fr.id;
+-        if (!callId) callId = unansweredByName.get(fr.name)?.shift() || `call_${++callSeq}`;
++        const queue = unansweredByName.get(fr.name);
++        let index = fr.id ? (queue?.findIndex(entry => entry.step.id === fr.id) ?? -1) : 0;
++        if (fr.id && index < 0) index = queue?.findIndex(entry => entry.synthetic) ?? -1;
++        const matched = index >= 0 ? queue?.splice(index, 1)[0] : undefined;
++        if (fr.id && matched?.synthetic) matched.step.id = fr.id;
++        const callId = fr.id || matched?.step.id || nextCallId();
+         steps.push({ type: "function_result", call_id: callId, name: fr.name, result: functionResultValue(fr.response), is_error: false });
+         continue;
+       }
+@@ -199,6 +177,26 @@ function contentsToSteps(contents) {
+   return steps;
+ }
+ 
++const COUNT_FIELDS = new Set(["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"]);
++const SCHEMA_MAPS = new Set(["properties", "$defs", "definitions", "patternProperties"]);
++const SCHEMA_CHILDREN = new Set(["items", "not", "contains", "additionalProperties", "anyOf", "oneOf", "allOf", "prefixItems"]);
++
++function interactionSchema(schema) {
++  if (!schema || typeof schema !== "object") return schema;
++  if (Array.isArray(schema)) return schema.map(interactionSchema);
++  const out = { ...schema };
++  for (const [key, value] of Object.entries(schema)) {
++    if (COUNT_FIELDS.has(key) && typeof value === "string" && /^\d+$/.test(value) && Number.isSafeInteger(Number(value))) {
++      out[key] = Number(value);
++    } else if (SCHEMA_MAPS.has(key) && value && typeof value === "object" && !Array.isArray(value)) {
++      out[key] = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, interactionSchema(child)]));
++    } else if (SCHEMA_CHILDREN.has(key)) {
++      out[key] = interactionSchema(value);
++    }
++  }
++  return out;
++}
++
+ function toolsToInteractions(tools) {
+   const out = [];
+   for (const tool of tools || []) {
+@@ -207,7 +205,7 @@ function toolsToInteractions(tools) {
+         type: "function",
+         name: fn.name,
+         description: fn.description || "",
+-        parameters: fn.parameters || fn.parametersJsonSchema || { type: "object", properties: {} },
++        parameters: interactionSchema(fn.parameters || fn.parametersJsonSchema || { type: "object", properties: {} }),
+       });
+     }
+   }
+@@ -261,9 +259,9 @@ function parseJsonObject(text) {
+   if (!text) return {};
+   try {
+     const parsed = JSON.parse(text);
+-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
++    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+   } catch {
+-    return {};
++    return null;
+   }
+ }
+ 
+@@ -303,8 +301,10 @@ export class InteractionsToGemini {
+     if (type === "thought") entry = { kind: "thought", signature: step.signature || null };
+     else if (type === "model_output") entry = { kind: "text" };
+     else if (type === "function_call") {
+-      const hasArgs = step.arguments && typeof step.arguments === "object" && Object.keys(step.arguments).length > 0;
+-      entry = { kind: "call", id: step.id, name: step.name || "", args: hasArgs ? JSON.stringify(step.arguments) : "", signature: step.signature || null };
++      const args = step.arguments;
++      const initialArgs = args === undefined || (args?.constructor === Object && Object.keys(args).length === 0)
++        ? "" : typeof args === "string" ? args : JSON.stringify(args);
++      entry = { kind: "call", id: step.id, name: step.name, args: initialArgs, signature: step.signature };
+     }
+     if (entry) this.open.set(index, entry);
+     return entry;
+@@ -314,13 +314,18 @@ export class InteractionsToGemini {
+     const entry = this.open.get(index);
+     if (!entry) return;
+     this.open.delete(index);
+-    if (entry.kind === "thought" && entry.signature) {
++    if (entry.kind === "thought" && isRealSignature(entry.signature)) {
+       this.pendingThoughts.push(entry.signature);
+     } else if (entry.kind === "call") {
+-      // The Gemini translator stores this per call id; packing keeps the thoughts replayable
++      const args = parseJsonObject(entry.args);
++      if (typeof entry.name !== "string" || !entry.name.trim() || !args) {
++        this.error = { code: 502, message: "Invalid Google AI plan function call" };
++        return;
++      }
++      const signature = packSignature(this.pendingThoughts, entry.signature);
+       const part = {
+-        functionCall: { ...(entry.id ? { id: entry.id } : {}), name: entry.name, args: parseJsonObject(entry.args) },
+-        thoughtSignature: packSignature(this.pendingThoughts, entry.signature),
++        functionCall: { ...(entry.id ? { id: entry.id } : {}), name: entry.name, args },
++        ...(signature ? { thoughtSignature: signature } : {}),
+       };
+       this.pendingThoughts = [];
+       this.emit(out, part);
+@@ -328,12 +333,15 @@ export class InteractionsToGemini {
+   }
+ 
+   closeAll(out) {
+-    for (const index of [...this.open.keys()].sort((a, b) => a - b)) this.closeStep(index, out);
++    for (const index of [...this.open.keys()].sort((a, b) => a - b)) {
++      this.closeStep(index, out);
++      if (this.error) break;
++    }
+   }
+ 
+   push(event) {
+     const out = [];
+-    if (!event || typeof event !== "object") return out;
++    if (!event || typeof event !== "object" || this.error || this.completed) return out;
+     switch (event.event_type) {
+       case "step.start": {
+         if (event.index === undefined || !event.step || this.open.has(event.index)) break;
+@@ -372,7 +380,6 @@ export class InteractionsToGemini {
+         if (event.index !== undefined) this.closeStep(event.index, out);
+         break;
+       case "interaction.completed": {
+-        this.closeAll(out);
+         const interaction = event.interaction || {};
+         const finishReason = FINISH_REASON[interaction.status];
+         if (!finishReason) {
+@@ -384,6 +391,8 @@ export class InteractionsToGemini {
+           };
+           break;
+         }
++        this.closeAll(out);
++        if (this.error) break;
+         // Thoughts with no call after them stay replayable for Gemini-native clients
+         for (const sig of this.pendingThoughts) this.emit(out, { thoughtSignature: sig });
+         this.pendingThoughts = [];
+@@ -401,7 +410,6 @@ export class InteractionsToGemini {
+         break;
+       }
+       case "error":
+-        this.closeAll(out);
+         this.error = event.error || { message: "Google AI plan stream error" };
+         break;
+       default:
+@@ -421,7 +429,7 @@ export class InteractionsToGemini {
+       if (isText && lastIsText && !!last.thought === !!part.thought) last.text += part.text;
+       else merged.push({ ...part });
+     }
+-    return this.chunk(merged, { finishReason: this.finishReason || "STOP", usageMetadata: this.usageMetadata });
++    return this.chunk(merged, { finishReason: this.finishReason, usageMetadata: this.usageMetadata });
+   }
+ }
+ 
+@@ -439,28 +447,31 @@ async function* readSseEvents(body) {
+         break;
+       }
+       buffer += decoder.decode(value, { stream: true });
+-      const lines = buffer.split(/\r?\n/);
+-      buffer = lines.pop() || "";
+-      for (const line of lines) {
+-        const event = parseSseLine(line);
++      const records = buffer.split(/\r?\n\r?\n/);
++      buffer = records.pop() || "";
++      for (const record of records) {
++        const event = parseSseRecord(record);
+         if (event) yield event;
+       }
+     }
+-    const event = parseSseLine(buffer + decoder.decode());
++    const event = parseSseRecord(buffer + decoder.decode());
+     if (event) yield event;
+   } finally {
+     // Stopped early (completed/error/client cancel): close the upstream body instead of leaving it open
+-    if (!finished) await reader.cancel().catch(() => {});
++    if (!finished) reader.cancel().catch(() => {});
+     try { reader.releaseLock(); } catch { /* already released */ }
+   }
+ }
+ 
+-function parseSseLine(line) {
+-  const trimmed = line.trim();
+-  if (!trimmed.startsWith("data:")) return null;
+-  const payload = trimmed.slice(5).trim();
+-  if (!payload || payload === "[DONE]") return null;
+-  try { return JSON.parse(payload); } catch { return null; }
++function parseSseRecord(record) {
++  const payload = [...record.matchAll(/^data:[ \t]?(.*)$/gm)].map(match => match[1]).join("\n").trim();
++  if (!payload) return null;
++  try {
++    const event = JSON.parse(payload);
++    if (event && typeof event.event_type === "string") return event;
++    if (event?.error) return { event_type: "error", error: event.error };
++  } catch { /* malformed provider data */ }
++  return { event_type: "error", error: { code: HTTP_STATUS.BAD_GATEWAY, message: "Invalid Google AI plan stream event" } };
+ }
+ 
+ function errorStatus(error) {
+@@ -479,6 +490,7 @@ async function toGeminiJsonResponse(response, model) {
+   for await (const event of readSseEvents(response.body)) {
+     folder.push(event);
+     if (folder.error) return errorResponse(folder.error);
++    if (folder.completed) break;
+   }
+   if (!folder.completed) return errorResponse({ code: 502, message: "Google AI plan stream ended before the interaction completed" });
+   return new Response(JSON.stringify(folder.toJson()), { status: 200, headers: { "Content-Type": "application/json" } });
+@@ -503,7 +515,7 @@ async function toGeminiSseResponse(response, model) {
+     // Slow first output (long thinking): stream anyway; the pending read is consumed below
+     if (result === timedOut) break;
+     pendingNext = null;
+-    if (result.done) break;
++    if (result.done) return errorResponse({ code: 502, message: "Google AI plan stream ended before the interaction completed" });
+     head.push(...folder.push(result.value));
+     if (folder.error) {
+       await events.return?.();
+@@ -531,11 +543,14 @@ async function toGeminiSseResponse(response, model) {
+           controller.error(new Error("Google AI plan stream ended before the interaction completed"));
+           return;
+         }
+-        for (const chunk of folder.push(value)) controller.enqueue(encode(chunk));
++        const chunks = folder.push(value);
+         if (folder.error) {
+-          controller.error(new Error(`Google AI plan stream error: ${folder.error.message || "unknown"}`));
++          controller.enqueue(encode({ error: { ...folder.error, code: errorStatus(folder.error) } }));
++          controller.close();
+           await events.return?.();
++          return;
+         }
++        for (const chunk of chunks) controller.enqueue(encode(chunk));
+       } catch (err) {
+         controller.error(err);
+         await events.return?.();
+@@ -615,19 +630,25 @@ export class GoogleAiPlanExecutor extends BaseExecutor {
+       }
+       : opts.providerOverrides;
+     const result = await super.execute({ ...opts, providerOverrides: safeOverrides });
+-    if (!result?.response?.ok || !result.response.body) return result;
++    if (!result?.response?.ok) return result;
++    if (!result.response.body) {
++      result.response = errorResponse({ code: 502, message: "Google AI plan stream ended before the interaction completed" });
++      return result;
++    }
+     result.response = opts.stream === false
+       ? await toGeminiJsonResponse(result.response, opts.model)
+       : await toGeminiSseResponse(result.response, opts.model);
+     return result;
+   }
+ 
+-  // Only the provisioning 403 is retried (with backoff); every other 403 vetoes the retry
++  // Only the provisioning 403 is retried; leave longer cooldowns to the caller.
+   async computeRetryDelay(response, attempt) {
+-    if (response.status !== 403) return null;
++    const retryAfter = retryDelayMs(null, response.headers);
++    if (response.status !== HTTP_STATUS.FORBIDDEN) return retryAfter > 0 ? false : null;
+     const text = await response.clone().text().catch(() => "");
+     if (!PERMISSION_PROPAGATION.test(text)) return false;
+-    return PERMISSION_PROPAGATION_DELAYS_MS[attempt - 1] ?? false;
++    const backoff = PERMISSION_PROPAGATION_DELAYS_MS[attempt - 1];
++    return backoff !== undefined && !(retryAfter > backoff) ? backoff : false;
+   }
+ 
+   async refreshCredentials(credentials, log) {
+diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
+index 4904a17..cf7be19 100644
+--- a/open-sse/handlers/chatCore.js
++++ b/open-sse/handlers/chatCore.js
+@@ -9,12 +9,13 @@ import { hasUndeliverableAgentMessage, preparePortableCollaboration } from "../t
+ import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
+ import { createStreamController } from "../utils/streamHandler.js";
+ import { refreshWithRetry } from "../services/tokenRefresh.js";
++import { GOOGLE_AI_PLAN_PROVIDER } from "../services/googleAiPlanAuth.js";
+ import { createRequestLogger } from "../utils/requestLogger.js";
+ import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
+ import { PROVIDERS } from "../config/providers.js";
+ import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
+ import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
+-import { HTTP_STATUS, PORTABLE_COLLABORATION, TOKEN_SAVER_HEADER, DEFAULT_PROVIDER_THINKING_BUDGET, REWRITTEN_RESPONSE_HEADERS, AISTUDIO_NATIVE_GEMINI_API_VERSION } from "../config/runtimeConfig.js";
++import { HTTP_STATUS, PORTABLE_COLLABORATION, TOKEN_SAVER_HEADER, DEFAULT_PROVIDER_THINKING_BUDGET, REWRITTEN_RESPONSE_HEADERS, AISTUDIO_NATIVE_GEMINI_API_VERSION, NATIVE_GEMINI_ERROR_STATUSES } from "../config/runtimeConfig.js";
+ import { handleBypassRequest } from "../utils/bypassHandler.js";
+ import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
+ import { getExecutor } from "../executors/index.js";
+@@ -40,6 +41,7 @@ import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translato
+ import { resolveSessionId } from "../utils/sessionManager.js";
+ import { isMuseCodeSubscription } from "../utils/museCloaking.js";
+ import { getNativeGeminiResponseProjection } from "../utils/streamHelpers.js";
++import { unwrapGoogleAiPlanSignaturesForNativeGemini } from "../utils/googleAiPlanSignature.js";
+ 
+ /**
+  * Core chat handler - shared between SSE and Worker
+@@ -257,6 +259,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+     translatedBody = { ...body, model: stripThinkingSuffix(upstreamModel) };
+     if (nativeGemini) {
+       translatedBody = applyNativeGeminiThinking(upstreamModel, translatedBody, provider, providerThinking);
++      if (provider !== GOOGLE_AI_PLAN_PROVIDER) translatedBody = unwrapGoogleAiPlanSignaturesForNativeGemini(translatedBody);
+       // Routing/action controls belong to the router, not GenerateContent JSON.
+       delete translatedBody.model;
+       delete translatedBody.stream;
+@@ -601,6 +604,23 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
+     }
+     const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor)
+       .finally(() => pending?.finish(true));
++    if (nativeErrorResponse && provider === GOOGLE_AI_PLAN_PROVIDER) {
++      const payload = await nativeErrorResponse.clone().json().catch(() => null);
++      const upstreamError = (Array.isArray(payload) ? payload[0] : payload)?.error;
++      const details = upstreamError && typeof upstreamError === "object" && !Array.isArray(upstreamError) ? upstreamError : {};
++      const canonical = !Array.isArray(payload) && statusCode === nativeErrorResponse.status && details.code === statusCode
++        && typeof details.status === "string" && typeof details.message === "string";
++      if (!canonical) {
++        const headers = nativeErrorResponse.headers;
++        headers.set("Content-Type", "application/json");
++        nativeErrorResponse = Response.json({ error: {
++          ...details,
++          code: statusCode,
++          status: NATIVE_GEMINI_ERROR_STATUSES[statusCode] || "INTERNAL",
++          message: payload ? message : `Upstream error: ${statusCode}`,
++        } }, { status: statusCode, headers });
++      }
++    }
+     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
+     saveRequestDetail(buildRequestDetail({
+       provider, model, connectionId,
+diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
+index d7207cd..6a8a878 100644
+--- a/open-sse/handlers/chatCore/nonStreamingHandler.js
++++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
+@@ -7,6 +7,7 @@ import { addBufferToUsage, filterUsageForFormat } from "../../utils/usageTrackin
+ import { createErrorResult } from "../../utils/error.js";
+ import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
+ import { isValidNativeGeminiResponse } from "../../utils/streamHelpers.js";
++import { responsesFailureStatus } from "../../utils/responsesStreamHelpers.js";
+ import { HTTP_STATUS, REWRITTEN_RESPONSE_HEADERS } from "../../config/runtimeConfig.js";
+ import { parseSSEToOpenAIResponse } from "./sseToJsonHandler.js";
+ import { unwrapClineEnvelope } from "../../shared/clineEnvelope.js";
+@@ -15,7 +16,7 @@ import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
+ import { decloakToolNames } from "../../utils/claudeCloaking.js";
+ import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
+ import { normalizeMuseFunctionCallArguments, restoreMuseCustomToolCalls, restoreMuseNamespaceCalls } from "../../utils/museCloaking.js";
+-import { ROLE, RESPONSES_ITEM, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
++import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
+ import { storeGeminiTurnSignature, storeGeminiThoughtSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
+ import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+ 
+@@ -349,6 +350,11 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+   responseBody = unwrapClineEnvelope(responseBody, provider);
+ 
+   reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
++  if (targetFormat === FORMATS.OPENAI_RESPONSES && (responseBody?.status === RESPONSES_STATUS.FAILED || responseBody?.error)) {
++    const status = responsesFailureStatus(responseBody.error || responseBody);
++    appendLog({ status: `FAILED ${status}` });
++    return { ...createErrorResult(status, responseBody.error?.message || "Upstream Responses request failed"), requestScoped: true };
++  }
+   if (isNativeGeminiResponse) {
+     if (!isValidNativeGeminiResponse(responseBody, nativeResponseProjection, false, true)) {
+       const message = `Invalid native Gemini response from ${provider}`;
+@@ -366,7 +372,8 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+       return nativeGeminiErrorResult(providerResponse, status, message, validError ? responseBody : null);
+     }
+   }
+-  if (onRequestSuccess) {
++  const incomplete = targetFormat === FORMATS.OPENAI_RESPONSES && responseBody?.status === RESPONSES_STATUS.INCOMPLETE;
++  if (onRequestSuccess && !incomplete) {
+     Promise.resolve()
+       .then(onRequestSuccess)
+       .catch(err => {
+@@ -378,9 +385,9 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+   responseBody = decloakToolNames(responseBody, toolNameMap);
+ 
+   const usage = extractUsageFromResponse(responseBody);
+-  appendLog({ tokens: usage, status: "200 OK" });
++  appendLog({ tokens: usage, status: incomplete ? "200 INCOMPLETE" : "200 OK" });
+   saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
+-  if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
++  if (log?.line) log.line(reqTag, "📊", incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
+ 
+   const translationInput = provider === "muse" ? normalizeMuseFunctionCallArguments(responseBody) : responseBody;
+   const translatedResponse = needsTranslation(targetFormat, sourceFormat)
+@@ -415,7 +422,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+     }
+   }
+ 
+-  if (!isNativeGeminiResponse && translatedResponse?.usage) {
++  if (!isNativeGeminiResponse && !(incomplete && isResponsesResponse) && translatedResponse?.usage) {
+     translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
+   }
+ 
+@@ -446,7 +453,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+       finish_reason: translatedResponse?.choices?.[0]?.finish_reason || "unknown"
+     },
+     pxpipe,
+-    status: "success"
++    status: incomplete ? "incomplete" : "success"
+   }, { endpoint: clientRawRequest?.endpoint || null })).catch(err => {
+     console.error("[RequestDetail] Failed to save:", err.message);
+   });
+diff --git a/open-sse/handlers/chatCore/requestDetail.js b/open-sse/handlers/chatCore/requestDetail.js
+index 35f6ebe..11f0050 100644
+--- a/open-sse/handlers/chatCore/requestDetail.js
++++ b/open-sse/handlers/chatCore/requestDetail.js
+@@ -35,6 +35,7 @@ export function extractUsageFromResponse(responseBody) {
+       prompt_tokens: responseBody.usage.input_tokens || 0,
+       completion_tokens: responseBody.usage.output_tokens || 0,
+       cached_tokens: responseBody.usage.cached_tokens ?? responseBody.usage.input_tokens_details?.cached_tokens,
++      reasoning_tokens: responseBody.usage.reasoning_tokens ?? responseBody.usage.output_tokens_details?.reasoning_tokens,
+       cache_read_input_tokens: responseBody.usage.cache_read_input_tokens,
+       cache_creation_input_tokens: responseBody.usage.cache_creation_input_tokens,
+       cache_creation_1h_input_tokens: responseBody.usage.cache_creation?.ephemeral_1h_input_tokens
+diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
+index 6572819..8570db3 100644
+--- a/open-sse/handlers/chatCore/sseToJsonHandler.js
++++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
+@@ -4,12 +4,14 @@ import { normalizeMuseFunctionCallArguments, restoreMuseCustomToolCalls, restore
+ import { createErrorResult } from "../../utils/error.js";
+ import { HTTP_STATUS } from "../../config/runtimeConfig.js";
+ import { ResponsesJsonIdleTimeoutError } from "../../utils/responsesJsonIdleTimeout.js";
++import { responsesFailureStatus } from "../../utils/responsesStreamHelpers.js";
+ import { FORMATS } from "../../translator/formats.js";
+ import { openAICompletionToClaudeMessage } from "../../translator/concerns/claudeMessage.js";
+ import { PROVIDERS } from "../../config/providers.js";
+ import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
+-import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
++import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS } from "../../translator/schema/index.js";
+ import { extractReasoningText } from "../../translator/concerns/reasoning.js";
++import { canonicalizeUsage } from "../../utils/usageTracking.js";
+ import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
+ 
+ // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
+@@ -214,36 +216,44 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+   if (isCodexResponsesApi) {
+     try {
+       let jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
++      if (jsonResponse.status !== RESPONSES_STATUS.COMPLETED && jsonResponse.status !== RESPONSES_STATUS.INCOMPLETE) {
++        const status = responsesFailureStatus(jsonResponse.error);
++        appendLog({ status: `FAILED ${status}` });
++        const message = jsonResponse.error?.message || (jsonResponse.status === RESPONSES_STATUS.FAILED
++          ? "Upstream Responses stream failed" : "Responses stream ended without a successful terminal");
++        return { ...createErrorResult(status, message), requestScoped: true };
++      }
+       if (provider === "muse") jsonResponse = normalizeMuseFunctionCallArguments(jsonResponse);
+       if (codexCompact) {
+         const checkpoints = jsonResponse.output.filter(item => item?.type === RESPONSES_ITEM.COMPACTION);
+-        if (jsonResponse.status !== "completed" || checkpoints.length !== 1
++        if (jsonResponse.status !== RESPONSES_STATUS.COMPLETED || checkpoints.length !== 1
+           || typeof checkpoints[0].encrypted_content !== "string" || !checkpoints[0].encrypted_content) {
+           return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Codex compaction did not return a checkpoint");
+         }
+         jsonResponse.object = "response.compaction";
+       }
+-      if (onRequestSuccess) await onRequestSuccess();
+-
+-      const usage = jsonResponse.usage || {};
+-      appendLog({ tokens: usage, status: "200 OK" });
++      const incomplete = jsonResponse.status === RESPONSES_STATUS.INCOMPLETE;
++      if (onRequestSuccess && !incomplete) await onRequestSuccess();
++
++      const rawUsage = jsonResponse.usage;
++      const usage = canonicalizeUsage({
++        ...rawUsage,
++        cached_tokens: rawUsage.cached_tokens ?? rawUsage.input_tokens_details?.cached_tokens,
++        reasoning_tokens: rawUsage.reasoning_tokens ?? rawUsage.output_tokens_details?.reasoning_tokens,
++      });
++      appendLog({ tokens: usage, status: incomplete ? "200 INCOMPLETE" : "200 OK" });
+       saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
+-      if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
++      if (log?.line) log.line(reqTag, "📊", incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
+ 
+-      // Same cache-inclusive total for the recorded detail, so the DB and the
+-      // client-facing usage can never disagree.
+-      const inTokensForLog = (usage.input_tokens || 0)
+-        + (usage.cache_read_input_tokens || usage.cached_tokens || 0)
+-        + (usage.cache_creation_input_tokens || 0);
+       const { msgItem, textContent } = pickAssistantMessageForChatCompletion(jsonResponse.output);
+       const totalLatency = Date.now() - requestStartTime;
+ 
+       saveRequestDetail(buildRequestDetail({
+         ...ctx,
+         latency: { ttft: totalLatency, total: totalLatency },
+-        tokens: { prompt_tokens: inTokensForLog, completion_tokens: usage.output_tokens || 0 },
++        tokens: usage,
+         response: { content: textContent, thinking: null, finish_reason: jsonResponse.status || "unknown" },
+-        status: "success"
++        status: incomplete ? "incomplete" : "success"
+       }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
+ 
+       // Client is Responses API → return as-is
+@@ -251,16 +261,10 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+         return { success: true, response: new Response(JSON.stringify(restoreToolNames(restoreMuseCustomToolCalls(provider === "muse" ? restoreMuseNamespaceCalls(jsonResponse, toolNameMap) : jsonResponse, customToolNames), toolNameMap)), { headers: { ...upstreamResponseHeaders(providerResponse.headers), "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
+       }
+ 
+-      // Build client-format response.
+-      // input_tokens EXCLUDES cached tokens on cache-capable upstreams, so summing
+-      // only input+output under-reports prompt_tokens — measured: 2012 reported
+-      // where the real prompt was ~5344 with 5332 served from cache. Fold the cache
+-      // counters in, and keep them visible in prompt_tokens_details so a client can
+-      // tell a cache hit from a small prompt.
+-      const cacheRead = usage.cache_read_input_tokens || usage.cached_tokens || 0;
++      const cacheRead = usage.cached_tokens || 0;
+       const cacheCreate = usage.cache_creation_input_tokens || 0;
+-      const inTokens = (usage.input_tokens || 0) + cacheRead + cacheCreate;
+-      const outTokens = usage.output_tokens || 0;
++      const inTokens = usage.prompt_tokens;
++      const outTokens = usage.completion_tokens;
+       const cacheDetails = (cacheRead > 0 || cacheCreate > 0)
+         ? { prompt_tokens_details: {
+               ...(cacheRead > 0 ? { cached_tokens: cacheRead } : {}),
+@@ -292,7 +296,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+       } else {
+         const message = { role: "assistant", content: textContent || (hasToolCalls ? null : "") };
+         if (hasToolCalls) message.tool_calls = toolCalls;
+-        const responseDone = jsonResponse.status === "completed" || jsonResponse.status === "done";
++        const responseDone = jsonResponse.status === RESPONSES_STATUS.COMPLETED;
+         const finishReason = hasToolCalls ? "tool_calls" : (responseDone ? "stop" : (jsonResponse.status || "stop"));
+         finalResp = {
+           id: jsonResponse.id || `chatcmpl-${Date.now()}`,
+@@ -300,7 +304,10 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+           created: jsonResponse.created_at || Math.floor(Date.now() / 1000),
+           model: jsonResponse.model || model,
+           choices: [{ index: 0, message, finish_reason: finishReason }],
+-          usage: { prompt_tokens: inTokens, completion_tokens: outTokens, total_tokens: inTokens + outTokens, ...cacheDetails }
++          usage: {
++            prompt_tokens: inTokens, completion_tokens: outTokens, total_tokens: inTokens + outTokens, ...cacheDetails,
++            ...(usage.reasoning_tokens ? { completion_tokens_details: { reasoning_tokens: usage.reasoning_tokens } } : {}),
++          }
+         };
+       }
+ 
+diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
+index acbfd0f..af4ca9c 100644
+--- a/open-sse/handlers/chatCore/streamingHandler.js
++++ b/open-sse/handlers/chatCore/streamingHandler.js
+@@ -3,7 +3,7 @@ import { needsTranslation } from "../../translator/index.js";
+ import { createSSETransformStreamWithLogger, createPassthroughStreamWithLogger } from "../../utils/stream.js";
+ import { pipeWithDisconnect } from "../../utils/streamHandler.js";
+ import { PROVIDERS } from "../../config/providers.js";
+-import { HTTP_STATUS, STREAM_STALL_TIMEOUT_MS, NATIVE_GEMINI_ERROR_STATUSES } from "../../config/runtimeConfig.js";
++import { HTTP_STATUS, STREAM_STALL_TIMEOUT_MS, NATIVE_GEMINI_ERROR_STATUSES, UNEXPECTED_STREAM_BODY_PREFIX_BYTES, UNEXPECTED_STREAM_BODY_PREFIX_TIMEOUT_MS } from "../../config/runtimeConfig.js";
+ import { buildAbortedResponsesTerminalBytes } from "../../utils/responsesStreamHelpers.js";
+ import { buildStreamErrorBytes } from "../../utils/streamHelpers.js";
+ import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
+@@ -51,13 +51,36 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent,
+   return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, sourceFormat, nativeJson, nativeResponseProjection, onNativeResponseSuccess, onTerminal, provider === "muse" ? customToolNames : null);
+ }
+ 
++async function errorPrefix(body) {
++  if (!body) return "";
++  const reader = body.getReader();
++  const decoder = new TextDecoder();
++  let remaining = UNEXPECTED_STREAM_BODY_PREFIX_BYTES;
++  let text = "";
++  const timer = setTimeout(() => { reader.cancel().catch(() => {}); }, UNEXPECTED_STREAM_BODY_PREFIX_TIMEOUT_MS);
++  try {
++    while (remaining > 0) {
++      const { value, done } = await reader.read();
++      if (done) break;
++      const prefix = value.subarray(0, remaining);
++      text += decoder.decode(prefix, { stream: true });
++      remaining -= prefix.byteLength;
++    }
++    return text + decoder.decode();
++  } finally {
++    clearTimeout(timer);
++    reader.cancel().catch(() => {});
++    reader.releaseLock();
++  }
++}
++
+ /**
+  * Handle streaming response — pipe provider SSE through transform stream to client.
+  */
+ export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onTerminal, streamDetailId, pxpipe, reqTag, log, credentials, nativeResponseProjection }) {
+   // When upstream returns HTML/text instead of SSE (e.g. Cloudflare 5xx error
+   // page), piping it through the SSE transform stream causes Next.js
+-  // "failed to pipe response" and crashes the chat router. Read the body,
++  // "failed to pipe response" and crashes the chat router. Read a bounded prefix,
+   // pull a short human-readable message from the <title>, sanitize it, and
+   // return a clean JSON error instead. The message is stripped of HTML tags
+   // and clamped so untrusted upstream text never reaches the client verbatim
+@@ -70,14 +93,13 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+   const isOllamaNdjson = upstreamContentType.includes('application/x-ndjson')
+     && PROVIDERS[provider]?.format === FORMATS.OLLAMA;
+   if (upstreamContentType && !isOllamaNdjson && !upstreamContentType.includes('text/event-stream') && !upstreamContentType.includes('application/json')) {
+-    const bodyText = await providerResponse.text().catch(() => '');
++    const bodyText = await errorPrefix(providerResponse.body).catch(() => "");
+     const titleMatch = bodyText.match(/<title>([^<]+)<\/title>/i);
+     const sanitizedTitle = (titleMatch?.[1] || '').replace(/<[^>]*>/g, '').replace(/[\r\n]+/g, ' ').trim().slice(0, 160);
+-    const shortMsg = sanitizedTitle
+-      || (bodyText.length < 200 ? bodyText.replace(/<[^>]*>/g, '').trim().slice(0, 160) : `Upstream returned non-SSE response (${upstreamContentType})`);
++    const shortMsg = sanitizedTitle || `Upstream returned non-SSE response (${upstreamContentType})`;
+     const status = providerResponse.status >= HTTP_STATUS.BAD_REQUEST ? providerResponse.status : HTTP_STATUS.BAD_GATEWAY;
+-    if (log?.errorLine) log.errorLine(reqTag, "✗", `BLOCKED ${status} · ${provider}/${model} · non-SSE (${upstreamContentType})\n    ${shortMsg}`);
+-    else console.warn(`[STREAM] ${provider} | ${model} | blocked pipe: ${shortMsg} [${status}]`);
++    if (log?.errorLine) log.errorLine(reqTag, "✗", `BLOCKED ${status} · ${provider}/${model} · non-SSE (${upstreamContentType})`);
++    else console.warn(`[STREAM] ${provider} | ${model} | blocked non-SSE response [${status}]`);
+     streamController?.handleError?.(new Error(`upstream non-SSE: ${status}`));
+     return {
+       success: false,
+@@ -98,6 +120,8 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+   }
+ 
+   const deferNativeGeminiSuccess = sourceFormat === FORMATS.GEMINI && targetFormat === FORMATS.GEMINI;
++  const isResponsesPassthrough = sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat === FORMATS.OPENAI_RESPONSES;
++  const deferSuccess = deferNativeGeminiSuccess || isResponsesPassthrough;
+   const reportRequestSuccess = () => {
+     if (!onRequestSuccess) return;
+     return Promise.resolve()
+@@ -106,7 +130,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+         console.error("[ChatCore] onRequestSuccess failed:", err?.message || err);
+       });
+   };
+-  if (onRequestSuccess && !deferNativeGeminiSuccess) {
++  if (onRequestSuccess && !deferSuccess) {
+     reportRequestSuccess();
+   }
+ 
+@@ -121,18 +145,20 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+     providerResponse: "[Streaming - raw response not captured]",
+     response: { content: "[Streaming in progress...]", thinking: null, type: "streaming" },
+     pxpipe,
+-    status: deferNativeGeminiSuccess ? "pending" : "success",
++    status: deferSuccess ? "pending" : "success",
+   }, { id: streamDetailId })).catch(err => {
+     console.error("[RequestDetail] Failed to save streaming request:", err.message);
+   });
+   const completeStream = (...args) => {
+     const persist = () => onStreamComplete?.(...args);
+-    if (deferNativeGeminiSuccess || args[0]?.error) {
++    if (deferNativeGeminiSuccess || (!isResponsesPassthrough && args[0]?.error)) {
+       return initialDetailWrite.then(persist);
+     }
+-    initialDetailWrite.then(persist).catch(err => {
++    const success = isResponsesPassthrough && !args[0]?.error && !args[0]?.incomplete ? reportRequestSuccess() : undefined;
++    initialDetailWrite.then(() => success).then(persist).catch(err => {
+       console.error("[RequestDetail] Failed to complete streaming request:", err?.message || err);
+     });
++    return success;
+   };
+   const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: completeStream, onTerminal, onNativeResponseSuccess: deferNativeGeminiSuccess ? reportRequestSuccess : null, apiKey, credentials, nativeJson: nativeGeminiJson, nativeResponseProjection });
+ 
+@@ -140,13 +166,12 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+   // client sees a real error instead of a silently truncated stream.
+   // Responses passthrough keeps its own response.failed shape; every other client
+   // format gets the OpenAI error frame + [DONE], or `event: error` for Claude.
+-  const isResponsesPassthrough = sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat === FORMATS.OPENAI_RESPONSES;
+   const onAbortTerminal = nativeGeminiJson ? null : isResponsesPassthrough
+     ? buildAbortedResponsesTerminalBytes
+     : (message) => buildStreamErrorBytes(HTTP_STATUS.GATEWAY_TIMEOUT, message, sourceFormat);
+   const stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS;
+   const transformedBody = pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal, stallTimeoutMs, nativeGeminiJson,
+-    typeof transformStream.finalizeNativeResponse === "function" ? (error, clientCancelled) => transformStream.finalizeNativeResponse({
++    typeof transformStream.finalizeInterruptedResponse === "function" ? (error, clientCancelled) => transformStream.finalizeInterruptedResponse({
+       status: clientCancelled ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : HTTP_STATUS.GATEWAY_TIMEOUT,
+       error: error.message,
+       clientCancelled,
+@@ -174,7 +199,8 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+ 
+   const onStreamComplete = async (contentObj, usage, ttftAt) => {
+     const failure = contentObj?.error;
+-    if (failure && !failure.clientCancelled && onRequestFailure) {
++    const incomplete = contentObj?.incomplete;
++    if (failure && !failure.clientCancelled && !failure.requestScoped && onRequestFailure) {
+       await Promise.resolve().then(() => onRequestFailure(failure)).catch(err => {
+         console.error("[ChatCore] onRequestFailure failed:", err?.message || err);
+       });
+@@ -195,7 +221,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+       providerResponse: safeContent,
+       response: { content: safeContent, thinking: safeThinking, type: "streaming" },
+       pxpipe,
+-      status: failure ? "error" : "success",
++      status: failure ? "error" : incomplete ? "incomplete" : "success",
+     }, { id: streamDetailId })).catch(err => {
+       console.error("[RequestDetail] Failed to update streaming content:", err.message);
+     });
+@@ -203,7 +229,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+     // Persist stream usage to DB (no console line; the "📊 done" line below is authoritative)
+     saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, label: "STREAM USAGE", silent: true });
+     if (log?.line) log.line(reqTag, failure ? "✗" : "📊",
+-      failure ? `FAILED ${failure.status} · ${failure.error}` : formatDoneLine({ usage, latency }));
++      failure ? `FAILED ${failure.status} · ${failure.error}` : incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency }));
+   };
+ 
+   return { onStreamComplete, streamDetailId };
+diff --git a/open-sse/services/combo.js b/open-sse/services/combo.js
+index aa6fd0a..cc9b692 100644
+--- a/open-sse/services/combo.js
++++ b/open-sse/services/combo.js
+@@ -21,10 +21,14 @@ import {
+ // Peek a 2xx combo response for real content. Returns null for non-SSE responses (leave
+ // them untouched). For SSE, returns { outcome: "content"|"empty", finishReason, response }
+ // where `response` is a faithful replay of the original stream (head buffer + live reader).
+-async function peekComboResponse(result, log, nativeResponseProjection = null) {
++async function peekComboResponse(result, nativeResponseProjection = null) {
+   const ct = (result.headers.get("content-type") || "").toLowerCase();
+   if (!result.body || !ct.includes("text/event-stream")) return null;
+   const peeked = await peekStreamForContent(result.body, { nativeResponseProjection });
++  if (peeked.error) {
++    peeked.reader.cancel().catch(() => {});
++    throw peeked.error;
++  }
+   const response = new Response(reconstructStream(peeked.head, peeked.reader, peeked.pendingRead), {
+     status: result.status,
+     statusText: result.statusText,
+@@ -367,13 +371,38 @@ export function isZeroContentResponse(data, nativeResponseProjection = null) {
+ // Sleep that wakes early when the client disconnects, so a combo waiting for
+ // a free account never lingers after its caller is gone.
+ export function sleepAbortable(ms, signal) {
+-  if (!(ms > 0)) return Promise.resolve();
++  if (!(ms > 0) || signal?.aborted) return Promise.resolve();
+   return new Promise((resolve) => {
+-    const timer = setTimeout(resolve, ms);
+-    signal?.addEventListener?.("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
++    const done = () => {
++      clearTimeout(timer);
++      signal?.removeEventListener("abort", done);
++      resolve();
++    };
++    const timer = setTimeout(done, ms);
++    signal?.addEventListener("abort", done, { once: true });
+   });
+ }
+ 
++const permanentLock = new WeakSet();
++const requestScopedResponses = new WeakSet();
++
++export function nonWaitableAccount(response) {
++  permanentLock.add(response);
++  return response;
++}
++
++export function requestScopedResponse(response) {
++  requestScopedResponses.add(response);
++  return response;
++}
++
++function getComboResetMs(header, retryAfter, now) {
++  const fromHeader = /^\d+$/.test(header ?? "") ? now + Number(header) * 1000 : Date.parse(header);
++  const fromBody = typeof retryAfter === "number" ? retryAfter : Date.parse(retryAfter);
++  const valid = ms => Number.isFinite(ms) && Math.abs(ms) <= 8.64e15;
++  return valid(fromHeader) ? fromHeader : valid(fromBody) ? fromBody : null;
++}
++
+ export async function handleComboChat({
+   body,
+   models,
+@@ -393,9 +422,6 @@ export async function handleComboChat({
+   clientSignal = null,
+   nativeResponseProjection = null,
+ }) {
+-  // True when at least one member failed on its accounts (not on the request):
+-  // only then can waiting for an account to free up change the outcome.
+-  let sawWaitableAccountFailure = false;
+   let rotatedModels = models;
+   let activeStickyModel = null;
+   const stickySessionId = sessionId && (tenant === undefined ? sessionId : tenant ? JSON.stringify([tenant, sessionId]) : null);
+@@ -496,14 +522,30 @@ export async function handleComboChat({
+   
+   let lastError = null;
+   let lastEmptyError = null;
+-  let earliestRetryAfter = null;
+   let lastStatus = null;
+   let skippedEmptyStream = false;
+   let requestScopedResult = null;
++  const retryAt = new Map();
+ 
+-  for (let i = 0; i < rotatedModels.length; i++) {
+-    const modelStr = rotatedModels[i];
+-    log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
++  for (let i = 0, pass = rotatedModels; !clientSignal?.aborted;) {
++    if (i === pass.length) {
++      if (!retryAt.size || !holdDeadlineAt) break;
++      const now = Date.now();
++      if (now >= holdDeadlineAt) break;
++      const due = Math.min(...[...retryAt.values()].map(retry => retry.at));
++      if (due >= holdDeadlineAt && [...retryAt.values()].every(retry => retry.resetMs >= holdDeadlineAt)) break;
++      const waitMs = Math.max(0, Math.min(due, holdDeadlineAt) - now);
++      log.info("COMBO", `All models busy — waiting ${waitMs}ms before another pass (${Math.round((holdDeadlineAt - now) / 1000)}s left)`);
++      await sleepAbortable(waitMs, clientSignal);
++      const readyAt = Date.now();
++      if (readyAt >= holdDeadlineAt || clientSignal?.aborted) break;
++      pass = rotatedModels.filter(model => retryAt.get(model)?.at <= readyAt);
++      i = 0;
++      continue;
++    }
++    const modelStr = pass[i++];
++    retryAt.delete(modelStr);
++    log.info("COMBO", `Trying model ${i}/${pass.length}: ${modelStr}`);
+ 
+     try {
+       // Within the overall wait deadline each member gets a bounded share, so
+@@ -521,23 +563,21 @@ export async function handleComboChat({
+       if (result.ok) {
+         let peeked = null;
+         try {
+-          peeked = await peekComboResponse(result, log, nativeResponseProjection);
+-        } catch (peekErr) {
+-          // peekStreamForContent is written not to throw; if reconstruction/Response
+-          // construction ever does, result.body is already locked by getReader() and can no
+-          // longer be streamed. Returning `result` would hand the client a locked, unreadable
+-          // body. Degrade to a clean, valid (empty) SSE stream instead.
+-          log.warn("COMBO", `empty-peek error on ${modelStr}, returning empty SSE: ${peekErr?.message || peekErr}`);
+-          return new Response("data: [DONE]\n\n", {
+-            status: 200,
+-            headers: { "Content-Type": "text/event-stream" },
+-          });
++          peeked = await peekComboResponse(result, nativeResponseProjection);
++        } catch {
++          if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
++            clearStickyComboSession(comboName, stickySessionId);
++          }
++          lastError = "Upstream stream failed before producing content";
++          lastStatus = 502;
++          log.warn("COMBO", `empty-peek error on ${modelStr}, trying next`, { status: 502 });
++          continue;
+         }
+ 
+         if (!peeked) {
+           // Non-streaming (or non-SSE) response — not this peek's job. The zero-content
+           // JSON check still applies on a non-final seat.
+-          const isLastModel = i === rotatedModels.length - 1;
++          const isLastModel = i === pass.length;
+           if (!isLastModel) {
+             const contentType = result.headers?.get?.("content-type") || "";
+             if (contentType.includes("application/json")) {
+@@ -562,7 +602,7 @@ export async function handleComboChat({
+         }
+ 
+         if (peeked.outcome === "content") {
+-          log.info("COMBO", `Model ${modelStr} succeeded${peeked.timedOut ? " (peek deadline; committed)" : ""}`);
++          log.info("COMBO", `Model ${modelStr} selected${peeked.timedOut ? " (peek deadline; committed)" : ""}`);
+           return peeked.response;
+         }
+ 
+@@ -570,7 +610,7 @@ export async function handleComboChat({
+         // empty class (content filter) or the last candidate — in which case return the
+         // (empty) response as-is, preserving prior behaviour rather than manufacturing a 5xx.
+         const reasonLabel = peeked.finishReason || "no-content";
+-        const isLast = i === rotatedModels.length - 1;
++        const isLast = i === pass.length;
+         if (isNoRetryFinish(peeked.finishReason) || isLast) {
+           log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — ${isNoRetryFinish(peeked.finishReason) ? "no-retry class" : "last candidate"}, returning as-is`);
+           return peeked.response;
+@@ -603,11 +643,6 @@ export async function handleComboChat({
+         // Ignore JSON parse errors
+       }
+ 
+-      // Track earliest retryAfter across all combo models
+-      if (retryAfter && (!earliestRetryAfter || new Date(retryAfter) < new Date(earliestRetryAfter))) {
+-        earliestRetryAfter = retryAfter;
+-      }
+-
+       // Normalize error text to string (Worker-safe)
+       if (typeof errorText !== "string") {
+         try { errorText = JSON.stringify(errorText); } catch { errorText = String(errorText); }
+@@ -618,10 +653,11 @@ export async function handleComboChat({
+       const claudeError = provider === "claude"
+         ? classifyClaudeError(result.status, errorText, result.headers)
+         : null;
+-      const { shouldFallback, cooldownMs, requestScoped } = claudeError
++      const { shouldFallback, requestScoped } = requestScopedResponses.has(result)
++        ? { shouldFallback: false, requestScoped: true }
++        : claudeError
+         ? {
+             shouldFallback: !claudeError.requestScoped,
+-            cooldownMs: claudeError.cooldownMs || 0,
+             requestScoped: claudeError.requestScoped === true,
+           }
+         : checkFallbackError(result.status, errorText, 0, provider);
+@@ -646,13 +682,13 @@ export async function handleComboChat({
+         continue;
+       }
+ 
+-      // Transient 502/503/504 move to the next combo model at once. The short account
+-      // cooldown only marks the account unavailable (see checkFallbackError and
+-      // markAccountUnavailable); it never delays the current request.
+-
+-      // Fallback to next model. Only transient exhaustion can become healthy
+-      // inside the wait window; permanent credential/config failures must not spin.
+-      sawWaitableAccountFailure = sawWaitableAccountFailure || ACCOUNT_WAITABLE_STATUSES.has(result.status);
++      if (!permanentLock.has(result) && ACCOUNT_WAITABLE_STATUSES.has(result.status)) {
++        const now = Date.now();
++        const resetMs = getComboResetMs(result.headers.get("Retry-After"), retryAfter, now);
++        if (holdDeadlineAt || resetMs > now) {
++          retryAt.set(modelStr, { at: Math.max(now + 250, resetMs ?? now + 1000), resetMs });
++        }
++      }
+       lastError = errorText || String(result.status);
+       if (!lastStatus) lastStatus = result.status;
+       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
+@@ -666,21 +702,6 @@ export async function handleComboChat({
+       log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
+     }
+ 
+-    // Every member failed on account exhaustion (not on the request itself):
+-    // wait for the earliest account to free up and pass the member list again
+-    // instead of returning 429/503, until the wait deadline expires.
+-    if (i === rotatedModels.length - 1 && holdDeadlineAt && sawWaitableAccountFailure && !clientSignal?.aborted) {
+-      const now = Date.now();
+-      if (now < holdDeadlineAt) {
+-        let waitMs = earliestRetryAfter ? new Date(earliestRetryAfter).getTime() - now : 1000;
+-        waitMs = Math.min(Math.max(waitMs, 250), 2000, holdDeadlineAt - now);
+-        log.info("COMBO", `All models busy — waiting ${Math.round(waitMs)}ms before another pass (${Math.round((holdDeadlineAt - now) / 1000)}s left)`);
+-        await sleepAbortable(waitMs, clientSignal);
+-        earliestRetryAfter = null;
+-        sawWaitableAccountFailure = false;
+-        i = -1; // restart the member pass
+-      }
+-    }
+   }
+ 
+   // At least one member rejected the request itself. Hand back that member's own
+@@ -704,7 +725,9 @@ export async function handleComboChat({
+   if (holdDeadlineAt && (status === 429 || status === 503)) status = 502;
+   const msg = lastError || lastEmptyError || "All combo models unavailable";
+ 
+-  if (earliestRetryAfter) {
++  const now = Date.now();
++  const earliestRetryAfter = Math.min(...[...retryAt.values()].map(retry => retry.resetMs).filter(reset => reset > now));
++  if (Number.isFinite(earliestRetryAfter)) {
+     const retryHuman = formatRetryAfter(earliestRetryAfter);
+     log.warn("COMBO", `All models failed | ${msg} (${retryHuman})`);
+     return unavailableResponse(status, msg, earliestRetryAfter, retryHuman);
+diff --git a/open-sse/transformer/streamToJsonConverter.js b/open-sse/transformer/streamToJsonConverter.js
+index 26b0b39..509891c 100644
+--- a/open-sse/transformer/streamToJsonConverter.js
++++ b/open-sse/transformer/streamToJsonConverter.js
+@@ -5,40 +5,51 @@
+  */
+ 
+ import { readResponsesJsonChunk } from "../utils/responsesJsonIdleTimeout.js";
++import { RESPONSES_EVENT, RESPONSES_STATUS } from "../translator/schema/index.js";
+ 
+ /**
+  * Process a single SSE message and update state accordingly.
+  */
+ function processSSEMessage(msg, state) {
+-  if (!msg.trim()) return;
++  if (state.terminal || !msg.trim()) return;
+ 
+   const eventMatch = msg.match(/^event:\s*(.+)$/m);
+-  const dataMatch = msg.match(/^data:\s*(.+)$/m);
+-  if (!eventMatch || !dataMatch) return;
+-
+-  const eventType = eventMatch[1].trim();
+-  const dataStr = dataMatch[1].trim();
+-  if (dataStr === "[DONE]") return;
++  const dataStr = [...msg.matchAll(/^data:[ \t]?(.*)$/gm)].map(match => match[1]).join("\n").trim();
++  if (!dataStr) return;
++  if (dataStr === "[DONE]") {
++    state.terminal = true;
++    return;
++  }
+ 
+   let parsed;
+   try { parsed = JSON.parse(dataStr); }
+   catch { return; }
++  if (!parsed || typeof parsed !== "object") return;
+ 
+-  if (eventType === "response.created") {
+-    state.responseId = parsed.response?.id || state.responseId;
+-    state.created = parsed.response?.created_at || state.created;
+-  } else if (eventType === "response.output_item.done") {
++  const eventType = eventMatch?.[1].trim() || parsed.type;
++  const response = parsed.response ?? (parsed.object === "response" ? parsed : null);
++  const status = response?.status ?? parsed.status;
++  const error = response?.error || parsed.error;
++
++  if (response) {
++    state.responseId = response.id || state.responseId;
++    state.created = response.created_at ?? state.created;
++  }
++  if (eventType === RESPONSES_EVENT.OUTPUT_ITEM_DONE && parsed.item) {
+     state.items.set(parsed.output_index ?? 0, parsed.item);
+-  } else if (eventType === "response.completed" || eventType === "response.done") {
+-    state.status = "completed";
+-    if (parsed.response?.usage) {
+-      state.usage.input_tokens = parsed.response.usage.input_tokens || 0;
+-      state.usage.output_tokens = parsed.response.usage.output_tokens || 0;
+-      state.usage.total_tokens = parsed.response.usage.total_tokens || 0;
+-    }
+-  } else if (eventType === "response.failed") {
+-    state.status = "failed";
+   }
++  if (error || eventType === "error" || eventType === RESPONSES_EVENT.FAILED || status === RESPONSES_STATUS.FAILED) {
++    state.status = RESPONSES_STATUS.FAILED;
++    state.error = error || parsed;
++  } else if (eventType === RESPONSES_EVENT.INCOMPLETE || status === RESPONSES_STATUS.INCOMPLETE) {
++    state.status = RESPONSES_STATUS.INCOMPLETE;
++  } else if (eventType === RESPONSES_EVENT.COMPLETED || eventType === "response.done" || status === RESPONSES_STATUS.COMPLETED) {
++    state.status = RESPONSES_STATUS.COMPLETED;
++  } else {
++    return;
++  }
++  state.terminal = true;
++  state.response = response;
+ }
+ 
+ const EMPTY_RESPONSE = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+@@ -50,7 +61,7 @@ const EMPTY_RESPONSE = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+  */
+ export async function convertResponsesStreamToJson(stream) {
+   if (!stream || typeof stream.getReader !== "function") {
+-    return { id: `resp_${Date.now()}`, object: "response", created_at: Math.floor(Date.now() / 1000), status: "failed", output: [], usage: { ...EMPTY_RESPONSE } };
++    return { id: `resp_${Date.now()}`, object: "response", created_at: Math.floor(Date.now() / 1000), status: RESPONSES_STATUS.FAILED, output: [], usage: { ...EMPTY_RESPONSE } };
+   }
+ 
+   const reader = stream.getReader();
+@@ -61,7 +72,6 @@ export async function convertResponsesStreamToJson(stream) {
+     responseId: "",
+     created: Math.floor(Date.now() / 1000),
+     status: "in_progress",
+-    usage: { ...EMPTY_RESPONSE },
+     items: new Map()
+   };
+ 
+@@ -71,15 +81,21 @@ export async function convertResponsesStreamToJson(stream) {
+       if (done) break;
+ 
+       buffer += decoder.decode(value, { stream: true });
+-      const messages = buffer.split("\n\n");
++      const messages = buffer.split(/\r?\n\r?\n/);
+       buffer = messages.pop() || "";
+ 
+       for (const msg of messages) {
+         processSSEMessage(msg, state);
++        if (state.terminal) break;
++      }
++      if (state.terminal) {
++        reader.cancel().catch(() => {});
++        break;
+       }
+     }
+ 
+     // Flush remaining buffer (last event may not end with \n\n)
++    buffer += decoder.decode();
+     if (buffer.trim()) {
+       processSSEMessage(buffer, state);
+     }
+@@ -95,11 +111,13 @@ export async function convertResponsesStreamToJson(stream) {
+   }
+ 
+   return {
++    ...state.response,
+     id: state.responseId || `resp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+     object: "response",
+     created_at: state.created,
+-    status: state.status || "completed",
+-    output,
+-    usage: state.usage
++    status: state.status,
++    output: Array.isArray(state.response?.output) && state.response.output.length ? state.response.output : output,
++    usage: { ...EMPTY_RESPONSE, ...state.response?.usage },
++    ...(state.error ? { error: state.error } : {}),
+   };
+ }
+diff --git a/open-sse/utils/googleAiPlanSignature.js b/open-sse/utils/googleAiPlanSignature.js
+new file mode 100644
+index 0000000..dea0cdb
+--- /dev/null
++++ b/open-sse/utils/googleAiPlanSignature.js
+@@ -0,0 +1,68 @@
++import {
++  DEFAULT_THINKING_AG_SIGNATURE,
++  DEFAULT_THINKING_GEMINI_CLI_SIGNATURE,
++  DEFAULT_THINKING_VERTEX_SIGNATURE,
++} from "../config/defaultThinkingSignature.js";
++
++export const SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
++const PLACEHOLDER_SIGNATURES = new Set([
++  SKIP_THOUGHT_SIGNATURE,
++  DEFAULT_THINKING_AG_SIGNATURE,
++  DEFAULT_THINKING_GEMINI_CLI_SIGNATURE,
++  DEFAULT_THINKING_VERTEX_SIGNATURE,
++]);
++const PACKED_PREFIX = "gaip1:";
++
++function decodePackedSignature(signature) {
++  if (typeof signature !== "string") return null;
++  let decoded = signature;
++  if (signature.startsWith("Z2FpcDE6")) {
++    try { decoded = atob(signature); } catch { return null; }
++  }
++  const match = /^gaip1:([^\s:]*):([^\s,:]*)$/.exec(decoded);
++  if (!match) return null;
++  const thoughts = match[1] ? match[1].split(",") : [];
++  if (thoughts.some(sig => !sig) || (!thoughts.length && !match[2])) return null;
++  return { thoughts, own: match[2] || undefined };
++}
++
++export function isRealSignature(signature) {
++  return typeof signature === "string" && signature.length > 0 && !PLACEHOLDER_SIGNATURES.has(signature)
++    && !signature.startsWith(PACKED_PREFIX) && !decodePackedSignature(signature);
++}
++
++export function packSignature(thoughts, own) {
++  thoughts = thoughts.filter(isRealSignature);
++  own = isRealSignature(own) ? own : undefined;
++  if (!thoughts.length && !own) return undefined;
++  return btoa(`${PACKED_PREFIX}${thoughts.join(",")}:${own || ""}`);
++}
++
++export function unpackSignature(signature) {
++  const packed = decodePackedSignature(signature);
++  if (packed) return { thoughts: packed.thoughts.filter(isRealSignature), own: isRealSignature(packed.own) ? packed.own : undefined };
++  return { thoughts: [], own: isRealSignature(signature) ? signature : undefined };
++}
++
++export function unwrapGoogleAiPlanSignaturesForNativeGemini(body) {
++  if (!Array.isArray(body?.contents)) return body;
++  let changed = false;
++  const contents = body.contents.map(content => {
++    if (content?.role !== "model" || !Array.isArray(content.parts)) return content;
++    let expanded = false;
++    const parts = content.parts.flatMap(part => {
++      if (!part?.functionCall) return [part];
++      const { thoughtSignature, thought_signature, ...rest } = part;
++      const packed = decodePackedSignature(thoughtSignature || thought_signature);
++      if (!packed) return [part];
++      expanded = true;
++      const thoughts = packed.thoughts.filter(isRealSignature);
++      const own = isRealSignature(packed.own) ? packed.own : thoughts.pop();
++      return [...thoughts.map(sig => ({ thoughtSignature: sig })), { ...rest, ...(own ? { thoughtSignature: own } : {}) }];
++    });
++    if (!expanded) return content;
++    changed = true;
++    return { ...content, parts };
++  });
++  return changed ? { ...body, contents } : body;
++}
+diff --git a/open-sse/utils/responsesStreamHelpers.js b/open-sse/utils/responsesStreamHelpers.js
+index 6a1e94c..bd72347 100644
+--- a/open-sse/utils/responsesStreamHelpers.js
++++ b/open-sse/utils/responsesStreamHelpers.js
+@@ -1,7 +1,29 @@
+ // Helpers for OpenAI Responses API streaming termination + event framing
+ import { FORMATS } from "../translator/formats.js";
++import { HTTP_STATUS } from "../config/runtimeConfig.js";
+ import { formatSSE } from "./streamHelpers.js";
+ 
++const RESPONSES_ERROR_STATUSES = {
++  server_error: HTTP_STATUS.SERVER_ERROR,
++  invalid_request_error: HTTP_STATUS.BAD_REQUEST,
++  authentication_error: HTTP_STATUS.UNAUTHORIZED,
++  permission_denied: HTTP_STATUS.FORBIDDEN,
++  rate_limit_error: HTTP_STATUS.RATE_LIMITED,
++  rate_limit_exceeded: HTTP_STATUS.RATE_LIMITED,
++  service_unavailable_error: HTTP_STATUS.SERVICE_UNAVAILABLE,
++};
++
++export function responsesFailureStatus(error) {
++  for (const value of [error?.status, error?.code]) {
++    if (typeof value !== "number" && typeof value !== "string") continue;
++    const status = Number(value);
++    if (Number.isInteger(status) && status >= HTTP_STATUS.BAD_REQUEST && status <= 599) return status;
++  }
++  if (typeof error?.code === "string" && Object.hasOwn(RESPONSES_ERROR_STATUSES, error.code)) return RESPONSES_ERROR_STATUSES[error.code];
++  if (typeof error?.type === "string" && Object.hasOwn(RESPONSES_ERROR_STATUSES, error.type)) return RESPONSES_ERROR_STATUSES[error.type];
++  return HTTP_STATUS.BAD_GATEWAY;
++}
++
+ // Responses API events that signal the stream has reached a terminal state
+ const OPENAI_RESPONSES_TERMINAL_EVENTS = new Set([
+   "response.completed",
+diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
+index fe3722f..ccf24f7 100644
+--- a/open-sse/utils/stream.js
++++ b/open-sse/utils/stream.js
+@@ -1,6 +1,6 @@
+ import { translateResponse, initState } from "../translator/index.js";
+ import { FORMATS } from "../translator/formats.js";
+-import { GEMINI_FINISH } from "../translator/schema/index.js";
++import { GEMINI_FINISH, RESPONSES_EVENT, RESPONSES_STATUS } from "../translator/schema/index.js";
+ import { PROVIDERS } from "../config/providers.js";
+ import { HTTP_STATUS, NATIVE_GEMINI_FINISH_REASON_FIELDS, NATIVE_GEMINI_CANDIDATE_MASK_PREFIXES, NATIVE_GEMINI_FORMATS } from "../config/runtimeConfig.js";
+ import { liftReasoningAliases } from "../translator/concerns/reasoning.js";
+@@ -12,7 +12,7 @@ import {
+ } from "./streamHelpers.js";
+ import { restoreToolNames } from "./opencodeFingerprint.js";
+ import { convertMuseCustomStreamEvent, normalizeMuseFunctionCallArguments, restoreMuseNamespaceCalls } from "./museCloaking.js";
+-import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
++import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure, responsesFailureStatus } from "./responsesStreamHelpers.js";
+ import { dbg, isDebugEnabled } from "./debugLog.js";
+ 
+ import { SSE_DONE, SSE_DONE_PAYLOAD, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
+@@ -134,6 +134,8 @@ export function createSSEStream(options = {}) {
+     && typeof onNativeResponseSuccess === "function";
+   const transformNativeGeminiJson = mode === STREAM_MODE.TRANSLATE
+     && sourceFormat === FORMATS.GEMINI && targetFormat === FORMATS.GEMINI && nativeJson;
++  const observesResponses = sourceFormat === FORMATS.OPENAI_RESPONSES &&
++    (mode === STREAM_MODE.PASSTHROUGH || targetFormat === FORMATS.OPENAI_RESPONSES);
+   const observeNativeFinishReason = nativeCandidateFieldIsVisible(nativeResponseProjection, "finishReason");
+   const observeNativeCandidateIndex = nativeCandidateFieldIsVisible(nativeResponseProjection, "index");
+ 
+@@ -179,6 +181,9 @@ export function createSSEStream(options = {}) {
+   // Track Responses API event framing for same-format passthrough (codex)
+   let currentOpenAIResponsesEvent = null;
+   let openAIResponsesTerminalSeen = false;
++  let responsesFailure = null;
++  let responsesIncomplete = false;
++  let passthroughEventOpen = false;
+   let openAIResponsesDoneSent = false;
+   let streamDoneSent = false;  // track duplicate [DONE] across transform + flush
+   let finalized = false;
+@@ -277,6 +282,37 @@ export function createSSEStream(options = {}) {
+     });
+   };
+ 
++  const trackResponsesEvent = (eventName, chunk, missingTerminal = false) => {
++    const name = getOpenAIResponsesEventName(eventName, chunk);
++    const status = chunk?.response?.status ?? chunk?.status;
++    if (name === RESPONSES_EVENT.INCOMPLETE || status === RESPONSES_STATUS.INCOMPLETE) responsesIncomplete = true;
++    const upstreamError = chunk?.response?.error || chunk?.error;
++    if (missingTerminal || upstreamError || name === RESPONSES_EVENT.FAILED || name === "error"
++        || chunk?.type === RESPONSES_EVENT.FAILED || chunk?.type === "error" || status === RESPONSES_STATUS.FAILED) {
++      responsesFailure ??= {
++        status: missingTerminal ? HTTP_STATUS.BAD_GATEWAY : responsesFailureStatus(upstreamError || chunk),
++        error: missingTerminal ? "responses_missing_terminal" : "responses_upstream_failure",
++        requestScoped: true,
++      };
++    }
++    const terminal = !!responsesFailure || responsesIncomplete || isOpenAIResponsesTerminalEvent(name, chunk);
++    if (terminal) openAIResponsesTerminalSeen = true;
++    if (name === RESPONSES_EVENT.OUTPUT_TEXT_DELTA && typeof chunk?.delta === "string") {
++      totalContentLength += chunk.delta.length;
++      accumulatedContent += chunk.delta;
++    }
++    return terminal;
++  };
++
++  const emitMissingResponsesTerminal = (controller) => {
++    if (!observesResponses || openAIResponsesTerminalSeen) return;
++    trackResponsesEvent(RESPONSES_EVENT.FAILED, null, true);
++    const failedOutput = (passthroughEventOpen ? "\n" : "") + formatIncompleteOpenAIResponsesStreamFailure();
++    reqLogger?.appendConvertedChunk?.(failedOutput);
++    controller.enqueue(sharedEncoder.encode(failedOutput));
++    sseEmittedCount++;
++  };
++
+   // Lane quirk: upstream streams thinking under the OpenRouter aliases
+   // (`reasoning` / `reasoning_details[]`) instead of reasoning_content — OpenCode
+   // Free's MiMo route does. Lift it on every passthrough delta so OpenAI-shaped
+@@ -300,15 +336,24 @@ export function createSSEStream(options = {}) {
+           ? { status: HTTP_STATUS.BAD_GATEWAY, error: "Upstream Gemini stream ended with invalid or incomplete response data" }
+           : null)
+       : null;
+-
+-    if (!hasValidUsage(finalUsage) && totalContentLength > 0) {
++    if (observesResponses && !openAIResponsesTerminalSeen) trackResponsesEvent(RESPONSES_EVENT.FAILED, null, true);
++    const failure = nativeFailure || (observesResponses
++      ? (interruption ? { ...interruption, error: "responses_missing_terminal", requestScoped: true } : responsesFailure)
++      : null);
++
++    if (observesResponses && failure) {
++      finalUsage = null;
++    } else if (!responsesIncomplete && !hasValidUsage(finalUsage) && totalContentLength > 0) {
+       finalUsage = estimateUsage(body, totalContentLength, isPassthrough ? FORMATS.OPENAI : sourceFormat);
+       if (isPassthrough) usage = finalUsage; else state.usage = finalUsage;
+     }
+ 
+-    if (nativeFailure) {
++    if (failure) {
+       appendRequestLog({ model, provider, connectionId, tokens: finalUsage,
+-        status: `${nativeFailure.status} ERROR` }).catch(() => { });
++        status: `${failure.status} ERROR` }).catch(() => { });
++    } else if (responsesIncomplete) {
++      appendRequestLog({ model, provider, connectionId, tokens: finalUsage,
++        status: "200 INCOMPLETE" }).catch(() => { });
+     } else if (hasValidUsage(finalUsage)) {
+       logUsage(isPassthrough ? provider : (state?.provider || targetFormat), finalUsage, model, connectionId, apiKey);
+     } else {
+@@ -319,7 +364,8 @@ export function createSSEStream(options = {}) {
+       ? Promise.resolve().then(() => onStreamComplete({
+         content: accumulatedContent,
+         thinking: accumulatedThinking,
+-        ...(nativeFailure ? { error: nativeFailure } : {}),
++        ...(failure ? { error: failure } : {}),
++        ...(!failure && responsesIncomplete ? { incomplete: true } : {}),
+       }, finalUsage, ttftAt))
+       : Promise.resolve();
+     return finalizationPromise;
+@@ -401,8 +447,9 @@ export function createSSEStream(options = {}) {
+         }
+ 
+         // Capture Responses API event name to preserve framing in same-format passthrough
+-        if (mode === STREAM_MODE.TRANSLATE && targetFormat === FORMATS.OPENAI_RESPONSES && trimmed.startsWith("event:")) {
+-          currentOpenAIResponsesEvent = trimmed.slice(6).trim();
++        if (observesResponses || (mode === STREAM_MODE.TRANSLATE && targetFormat === FORMATS.OPENAI_RESPONSES)) {
++          if (trimmed.startsWith("event:")) currentOpenAIResponsesEvent = trimmed.slice(6).trim();
++          else if (!trimmed) currentOpenAIResponsesEvent = null;
+         }
+ 
+         // Passthrough mode: normalize and forward
+@@ -424,6 +471,7 @@ export function createSSEStream(options = {}) {
+ 
+           // Upstream already sent the sentinel; flush() must not append a second one.
+           if (trimmed.startsWith("data:") && trimmed.slice(5).trim() === "[DONE]") {
++            emitMissingResponsesTerminal(controller);
+             streamDoneSent = true;
+             onTerminal?.();
+           }
+@@ -559,7 +607,10 @@ export function createSSEStream(options = {}) {
+               }
+ 
+               if (parsed?.type === CLAUDE_MESSAGE_STOP) onTerminal?.();
+-              responsesTerminal = isOpenAIResponsesTerminalEvent(currentOpenAIResponsesEvent, parsed);
++              responsesTerminal = observesResponses
++                ? trackResponsesEvent(currentOpenAIResponsesEvent, parsed)
++                : isOpenAIResponsesTerminalEvent(currentOpenAIResponsesEvent, parsed);
++              currentOpenAIResponsesEvent = null;
+ 
+               const isFinishChunk = parsed.choices?.[0]?.finish_reason;
+               if (isFinishChunk && !hasValidUsage(parsed.usage)) {
+@@ -602,6 +653,7 @@ export function createSSEStream(options = {}) {
+           }
+           reqLogger?.appendConvertedChunk?.(output);
+           controller.enqueue(sharedEncoder.encode(output));
++          if (observesResponses) passthroughEventOpen = !!trimmed;
+           // Responses clients (codex CLI) close on response.completed instead of [DONE]
+           if (responsesTerminal) finalizeStream();
+           continue;
+@@ -621,7 +673,9 @@ export function createSSEStream(options = {}) {
+           ? getOpenAIResponsesEventName(currentOpenAIResponsesEvent, parsed)
+           : null;
+ 
+-        if (isOpenAIResponsesStream && isOpenAIResponsesTerminalEvent(openAIResponsesEventName, parsed)) {
++        if (keepsOpenAIResponsesFormat) {
++          trackResponsesEvent(openAIResponsesEventName, parsed);
++        } else if (isOpenAIResponsesStream && isOpenAIResponsesTerminalEvent(openAIResponsesEventName, parsed)) {
+           openAIResponsesTerminalSeen = true;
+         }
+ 
+@@ -640,13 +694,7 @@ export function createSSEStream(options = {}) {
+           }
+ 
+           // Synthesize response.failed if the Responses stream never sent a terminal event
+-          if (keepsOpenAIResponsesFormat && !openAIResponsesTerminalSeen) {
+-            const failedOutput = formatIncompleteOpenAIResponsesStreamFailure();
+-            reqLogger?.appendConvertedChunk?.(failedOutput);
+-            controller.enqueue(sharedEncoder.encode(failedOutput));
+-            openAIResponsesTerminalSeen = true;
+-            sseEmittedCount++;
+-          }
++          if (keepsOpenAIResponsesFormat) emitMissingResponsesTerminal(controller);
+ 
+           if (keepsOpenAIResponsesFormat && !streamDoneSent) {
+             const doneOutput = "data: [DONE]\n\n";
+@@ -895,6 +943,14 @@ export function createSSEStream(options = {}) {
+           const tailIsDone = tail.startsWith("data:") && tail.slice(5).trim() === "[DONE]";
+           if (!tailIsDone && buffer) {
+             let output = buffer;
++            if (observesResponses && tail.startsWith("data:")) {
++              const parsed = parseSSELine(tail, FORMATS.OPENAI_RESPONSES);
++              if (parsed) {
++                trackResponsesEvent(currentOpenAIResponsesEvent, parsed);
++                const extracted = extractUsage(parsed);
++                if (extracted) usage = mergeUsage(usage, extracted);
++              }
++            }
+             if (buffer.startsWith("data:") && !buffer.startsWith("data: ")) {
+               output = "data: " + buffer.slice(5);
+             }
+@@ -906,7 +962,9 @@ export function createSSEStream(options = {}) {
+             }
+             reqLogger?.appendConvertedChunk?.(output);
+             controller.enqueue(sharedEncoder.encode(output));
++            if (observesResponses) passthroughEventOpen = false;
+           }
++          emitMissingResponsesTerminal(controller);
+ 
+           // IMPORTANT: In passthrough mode we still must terminate the SSE stream.
+           // Some clients (e.g. OpenClaw) expect the OpenAI-style sentinel:
+@@ -940,7 +998,11 @@ export function createSSEStream(options = {}) {
+             const extracted = extractUsage(parsed);
+             if (extracted) state.usage = mergeUsage(state.usage, extracted);
+ 
+-            const translated = translateResponse(targetFormat, sourceFormat, parsed, state);
++            const eventName = observesResponses ? getOpenAIResponsesEventName(currentOpenAIResponsesEvent, parsed) : null;
++            if (observesResponses) trackResponsesEvent(eventName, parsed);
++            const translated = eventName
++              ? [{ event: eventName, data: restoreToolNames(parsed, state.toolNameMap) }]
++              : translateResponse(targetFormat, sourceFormat, parsed, state);
+ 
+             if (translated?._openaiIntermediate) {
+               for (const item of translated._openaiIntermediate) {
+@@ -981,13 +1043,8 @@ export function createSSEStream(options = {}) {
+         }
+ 
+         // Synthesize response.failed if a Responses passthrough stream never reached a terminal event
+-        const keepsOpenAIResponsesFormat = targetFormat === FORMATS.OPENAI_RESPONSES && sourceFormat === FORMATS.OPENAI_RESPONSES;
+-        if (keepsOpenAIResponsesFormat && !openAIResponsesTerminalSeen) {
+-          const failedOutput = formatIncompleteOpenAIResponsesStreamFailure();
+-          reqLogger?.appendConvertedChunk?.(failedOutput);
+-          controller.enqueue(sharedEncoder.encode(failedOutput));
+-          openAIResponsesTerminalSeen = true;
+-        }
++        const keepsOpenAIResponsesFormat = observesResponses;
++        if (keepsOpenAIResponsesFormat) emitMissingResponsesTerminal(controller);
+ 
+         if (keepsOpenAIResponsesFormat && !openAIResponsesDoneSent && !streamDoneSent) {
+           const doneOutput = "data: [DONE]\n\n";
+@@ -1015,7 +1072,7 @@ export function createSSEStream(options = {}) {
+       } catch (error) {
+         console.log("Error in flush:", error);
+         if (nativeGeminiPassthrough || observeNativeGeminiTransform || transformNativeGeminiJson) {
+-          await resultStream.finalizeNativeResponse({ status: HTTP_STATUS.BAD_GATEWAY,
++          await resultStream.finalizeInterruptedResponse({ status: HTTP_STATUS.BAD_GATEWAY,
+             error: "Upstream Gemini stream could not be validated" });
+           controller.error(error);
+         } else {
+@@ -1024,9 +1081,9 @@ export function createSSEStream(options = {}) {
+       }
+     }
+   });
+-  if (nativeGeminiPassthrough || observeNativeGeminiTransform || transformNativeGeminiJson) {
++  if (nativeGeminiPassthrough || observeNativeGeminiTransform || transformNativeGeminiJson || observesResponses) {
+     // Transport aborts skip flush; share its accounting and awaited completion.
+-    resultStream.finalizeNativeResponse = interruption => finalizeStream(interruption);
++    resultStream.finalizeInterruptedResponse = interruption => finalizeStream(interruption);
+   }
+   return resultStream;
+ }
+diff --git a/open-sse/utils/usageTracking.js b/open-sse/utils/usageTracking.js
+index 64ea092..5619493 100644
+--- a/open-sse/utils/usageTracking.js
++++ b/open-sse/utils/usageTracking.js
+@@ -3,6 +3,7 @@
+  */
+ 
+ import { FORMATS } from "../translator/formats.js";
++import { RESPONSES_EVENT, RESPONSES_STATUS } from "../translator/schema/index.js";
+ 
+ // Legacy per-chunk usage console line; off by default (superseded by "📊 done")
+ const DEBUG_USAGE = process.env.LOG_USAGE_VERBOSE === "1";
+@@ -268,8 +269,10 @@ export function extractUsage(chunk) {
+     });
+   }
+ 
+-  // OpenAI Responses API format (response.completed or response.done)
+-  if ((chunk.type === "response.completed" || chunk.type === "response.done") && chunk.response?.usage && typeof chunk.response.usage === "object") {
++  // OpenAI Responses terminal usage
++  if ((chunk.type === RESPONSES_EVENT.COMPLETED || chunk.type === "response.done" ||
++      chunk.type === RESPONSES_EVENT.INCOMPLETE || chunk.response?.status === RESPONSES_STATUS.INCOMPLETE) &&
++      chunk.response?.usage && typeof chunk.response.usage === "object") {
+     const usage = chunk.response.usage;
+     const cachedTokens = usage.input_tokens_details?.cached_tokens;
+     return normalizeUsage({
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index a736654..84da880 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -19,7 +19,7 @@ import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
+ import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+ import { classifyClaudeError } from "open-sse/utils/claudeCloaking.js";
+ import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
+-import { handleComboChat, handleFusionChat, detectRequiredCapabilities, sleepAbortable } from "open-sse/services/combo.js";
++import { handleComboChat, handleFusionChat, detectRequiredCapabilities, nonWaitableAccount, requestScopedResponse, sleepAbortable } from "open-sse/services/combo.js";
+ import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
+ import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
+ import { HTTP_STATUS, ACCOUNT_WAIT_DEADLINE_MS } from "open-sse/config/runtimeConfig.js";
+@@ -36,6 +36,8 @@ import { detectClientTool } from "open-sse/utils/clientDetector.js";
+ import { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } from "@/shared/constants/cliTools.js";
+ import { getNativeGeminiResponseProjection } from "open-sse/utils/streamHelpers.js";
+ 
++const ACCOUNT_WAIT_HEADER = "x-9router-account-wait-ms";
++
+ function getClaudeCompactModel({ headers, endpoint }, body) {
+   const model = headers?.[CLAUDE_COMPACT_HEADER];
+   if (!model || !isValidClaudeCompactModel(model)) return null;
+@@ -168,9 +170,10 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+ 
+   const compactModel = getClaudeCompactModel(clientRawRequest, body);
+   // This per-client preference is private to the gateway, including on normal turns.
+-  if (clientRawRequest.headers?.[CLAUDE_COMPACT_HEADER] !== undefined) {
+-    const headers = { ...clientRawRequest.headers };
+-    delete headers[CLAUDE_COMPACT_HEADER];
++  const rawHeaders = Object.entries(clientRawRequest.headers || {});
++  const publicHeaders = rawHeaders.filter(([name]) => name.toLowerCase() !== ACCOUNT_WAIT_HEADER && name !== CLAUDE_COMPACT_HEADER);
++  if (publicHeaders.length !== rawHeaders.length) {
++    const headers = Object.fromEntries(publicHeaders);
+     clientRawRequest = { ...clientRawRequest, headers };
+   }
+   const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
+@@ -238,7 +241,9 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+   // explicit holdUntil (including null from internal calls) is never overwritten,
+   // so recursive and combo calls do not extend the shared deadline. 0 disables waiting.
+   if (options.holdUntil === undefined && ACCOUNT_WAIT_DEADLINE_MS > 0) {
+-    options.holdUntil = Date.now() + ACCOUNT_WAIT_DEADLINE_MS;
++    const hint = request.headers.get(ACCOUNT_WAIT_HEADER);
++    const limit = hint && /^\d+$/.test(hint) ? Math.min(ACCOUNT_WAIT_DEADLINE_MS, Number(hint)) : ACCOUNT_WAIT_DEADLINE_MS;
++    options.holdUntil = limit ? Date.now() + limit : null;
+   }
+ 
+   if (!originalModel) {
+@@ -501,7 +506,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+         && unlockInsideDeadline && (lockedByWaitableError || hasRetryableExcludedAccount);
+       if (canWait) {
+         const targetMs = Number.isFinite(retryAfterMs) ? retryAfterMs : now + 1000;
+-        const waitMs = Math.min(Math.max(targetMs - now, 250), 2000, accountWaitDeadlineAt - now);
++        const waitMs = Math.min(Math.max(targetMs - now, 250), accountWaitDeadlineAt - now);
+         if (waitMs > 0) {
+           waitedForAccount = true;
+           log.info("CHAT", `[${provider}/${model}] waiting ${Math.round(waitMs)}ms for a free account (${Math.round((accountWaitDeadlineAt - now) / 1000)}s left)`);
+@@ -520,7 +525,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+         const status = waitExpired ? HTTP_STATUS.BAD_GATEWAY : HTTP_STATUS.SERVICE_UNAVAILABLE;
+         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+         const response = unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
+-        return responseErrorForClient(response, options);
++        const projected = await responseErrorForClient(response, options);
++        return lockedByWaitableError ? projected : nonWaitableAccount(projected);
+       }
+       if (excludeConnectionIds.size === 0) {
+         log.warn("AUTH", `No active credentials for provider: ${provider}`);
+@@ -614,6 +620,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
+     });
+ 
+     if (result.success) return result.response;
++    if (result.requestScoped) return requestScopedResponse(chatCoreErrorResponse(result, options));
+     if (result.status === 499 || request?.signal?.aborted) return chatCoreErrorResponse(result, options);
+ 
+     // A request-scoped Claude failure (model-level 429, entitlement refusal,
+diff --git a/tests/unit/codex-sse-error-before-output.test.js b/tests/unit/codex-sse-error-before-output.test.js
+index ec622c6..e22e5f6 100644
+--- a/tests/unit/codex-sse-error-before-output.test.js
++++ b/tests/unit/codex-sse-error-before-output.test.js
+@@ -141,8 +141,9 @@ describe("Codex SSE error events before user output", () => {
+ 
+     expect(fetchMock).toHaveBeenCalledTimes(2);
+     expect(result.ok).toBe(true);
+-    expect(log.info.mock.calls.some(c => String(c[1]).includes("codex/gpt-5.6-sol succeeded"))).toBe(true);
+-    expect(log.info.mock.calls.some(c => String(c[1]).includes("codex/gpt-5.5 succeeded"))).toBe(false);
++    const messages = log.info.mock.calls.map(([, message]) => String(message));
++    expect(messages.filter(message => message.includes(" selected"))).toEqual(["Model codex/gpt-5.6-sol selected"]);
++    expect(messages.some(message => /codex\/gpt-5\.(5|6-sol) succeeded/.test(message))).toBe(false);
+     await expect(result.text()).resolves.toBe(okSse);
+   });
+ });
+diff --git a/tests/unit/combo-hold-production.test.js b/tests/unit/combo-hold-production.test.js
+index cae688f..c189a0b 100644
+--- a/tests/unit/combo-hold-production.test.js
++++ b/tests/unit/combo-hold-production.test.js
+@@ -2,7 +2,7 @@
+ // deadline/abort signal to the real combo and the combo's per-member hold must reach
+ // single-model account selection. Otherwise an exhausted first member falls through
+ // to the next model immediately, exactly as if ACCOUNT_WAIT_DEADLINE_MS were unset.
+-import { describe, expect, it, vi, beforeEach } from "vitest";
++import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+ 
+ process.env.COMBO_MODEL_WAIT_MS = "1000";
+ 
+@@ -55,10 +55,10 @@ const role = 'data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant"}
+ const content = (text) => `data: {"id":"x","choices":[{"index":0,"delta":{"content":"${text}"},"finish_reason":null}]}\n\n`;
+ const done = "data: [DONE]\n\n";
+ 
+-function post(body) {
++function post(body, headers = {}) {
+   return new Request("http://localhost/v1/chat/completions", {
+     method: "POST",
+-    headers: { "Content-Type": "application/json" },
++    headers: { "Content-Type": "application/json", ...headers },
+     body: JSON.stringify(body),
+   });
+ }
+@@ -71,6 +71,7 @@ beforeEach(() => {
+     response: sse([role, content(`from-${modelInfo.model}`), done]),
+   }));
+ });
++afterEach(() => vi.useRealTimers());
+ 
+ describe("production combo account waiting", () => {
+   it("waits for the first member's account instead of falling through to the next member", async () => {
+@@ -254,4 +255,81 @@ describe("production combo account waiting", () => {
+     expect(Date.now() - started).toBeLessThan(500);
+     expect(mocks.handleChatCore).not.toHaveBeenCalled();
+   });
++
++  it("caps account waiting with a short hint and never forwards the header", async () => {
++    vi.useFakeTimers();
++    const now = Date.now();
++    mocks.getProviderCredentials.mockImplementation(async (_provider, _exclude, model) => model === "model-a"
++      ? { allRateLimited: true, retryAfter: new Date(now + 750).toISOString(), lastErrorCode: 429, lastError: "busy" }
++      : { connectionId: "conn-b", connectionName: "account-b" });
++    const response = await handleChat(post(
++      { model: "Main", stream: true, messages: [{ role: "user", content: "hi" }] },
++      { "X-9Router-Account-Wait-Ms": "50" },
++    ));
++    expect(Date.now()).toBe(now);
++    await expect(response.text()).resolves.toContain("from-model-b");
++    expect(mocks.handleChatCore.mock.calls[0][0].clientRawRequest.headers).not.toHaveProperty("x-9router-account-wait-ms");
++  });
++
++  it.each([0, 25])("does not extend an explicit wait of %d ms and preserves the native retry header", async holdMs => {
++    vi.useFakeTimers();
++    const now = Date.now();
++    mocks.getProviderCredentials.mockResolvedValue({
++      allRateLimited: true, retryAfter: new Date(now + 60_000).toISOString(), lastErrorCode: 429, lastError: "busy",
++    });
++    const response = await handleChat(post(
++      { model: "Main", contents: [{ role: "user", parts: [{ text: "hi" }] }] },
++      { "x-9router-account-wait-ms": "99999999" },
++    ), null, { holdUntil: holdMs ? now + holdMs : null, sourceFormatOverride: "gemini" });
++    expect(Date.now()).toBe(now);
++    expect(response.status).toBe(holdMs ? 502 : 503);
++    expect(response.headers.get("Retry-After")).toBe("60");
++    await expect(response.json()).resolves.toMatchObject({ error: { code: response.status, status: "UNAVAILABLE" } });
++    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(2);
++  });
++
++  it("does not reschedule a permanent lock while another member recovers", async () => {
++    vi.useFakeTimers();
++    const now = Date.now();
++    let attemptedBusy = false;
++    mocks.getProviderCredentials.mockImplementation(async (_provider, _exclude, model) => {
++      if (model === "model-a") {
++        return { allRateLimited: true, retryAfter: new Date(now + 500).toISOString(), lastErrorCode: 401, lastError: "invalid api key" };
++      }
++      return { connectionId: "conn-b", connectionName: "account-b" };
++    });
++    mocks.handleChatCore.mockImplementation(async () => {
++      if (attemptedBusy) return { success: true, response: sse([content("recovered"), done]) };
++      attemptedBusy = true;
++      return { success: false, status: 503, error: "busy", nativeResponse: true,
++        response: Response.json({ error: { message: "busy", code: 503, status: "UNAVAILABLE" } }, {
++          status: 503, headers: { "Retry-After": "1" },
++        }),
++      };
++    });
++    const pending = handleChat(post({ model: "Main", stream: true, contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
++      null, { holdUntil: now + 1600, sourceFormatOverride: "gemini" });
++    await vi.advanceTimersByTimeAsync(1_000);
++    const response = await pending;
++    expect(response.status).toBe(200);
++    await expect(response.text()).resolves.toContain("recovered");
++    expect(mocks.getProviderCredentials.mock.calls.map(([, , model]) => model)).toEqual(["model-a", "model-b", "model-b"]);
++  });
++
++  it("does not poll a sole busy account before a known unlock more than 2 seconds away", async () => {
++    vi.useFakeTimers();
++    const now = Date.now();
++    const unlock = now + 5_000;
++    mocks.getProviderCredentials.mockImplementation(async () => Date.now() < unlock
++      ? { allRateLimited: true, retryAfter: new Date(unlock).toISOString(), lastErrorCode: 429, lastError: "busy" }
++      : { connectionId: "conn-a", connectionName: "account-a" });
++    const pending = handleChat(post({ model: "openai/model-a", stream: true, messages: [{ role: "user", content: "hi" }] }),
++      null, { holdUntil: now + 6_000 });
++    await vi.advanceTimersByTimeAsync(4_999);
++    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
++    await vi.advanceTimersByTimeAsync(1);
++    const response = await pending;
++    await expect(response.text()).resolves.toContain("from-model-a");
++    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(2);
++  });
+ });
+diff --git a/tests/unit/combo-retry-schedule.test.js b/tests/unit/combo-retry-schedule.test.js
+new file mode 100644
+index 0000000..51ab72f
+--- /dev/null
++++ b/tests/unit/combo-retry-schedule.test.js
+@@ -0,0 +1,76 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { handleComboChat } from "../../open-sse/services/combo.js";
++
++const log = { info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
++const models = ["openai/invalid", "openai/missing", "openai/busy", "openai/no-credentials"];
++const reply = (status, message, retryAfter, bodyRetryAfter) => Response.json(
++  status === 200 ? { choices: [{ message: { content: message } }] } : { error: { message }, retryAfter: bodyRetryAfter },
++  { status, headers: retryAfter == null ? {} : { "Retry-After": retryAfter } },
++);
++const combo = (handleSingleModel, holdMs, rest = {}) => handleComboChat({
++  body: { model: "combo", messages: [{ role: "user", content: "hi" }] }, models, handleSingleModel, log,
++  holdDeadlineAt: Date.now() + holdMs, ...rest,
++});
++
++afterEach(() => vi.useRealTimers());
++
++describe("combo per-member retry schedule", () => {
++  it("retries just the due member, including when the last member has no credentials", async () => {
++    vi.useFakeTimers();
++    const started = Date.now();
++    const handle = vi.fn(async (_body, name) => {
++      if (name === models[0]) return reply(400, "Request validation failed");
++      if (name === models[1]) return reply(404, "Model not found");
++      if (name === models[3]) return reply(404, "No active credentials for provider");
++      return Date.now() < started + 4_000
++        ? reply(503, "Busy", "4", new Date(started + 1_000).toISOString())
++        : reply(200, "served");
++    });
++    const pending = combo(handle, 6_000);
++    await vi.advanceTimersByTimeAsync(3_999);
++    expect(handle.mock.calls.map(([, model]) => model)).toEqual(models);
++    await vi.advanceTimersByTimeAsync(1);
++    const result = await pending;
++    expect(result.status).toBe(200);
++    expect(handle.mock.calls.map(([, model]) => model)).toEqual([...models, models[2]]);
++  });
++
++  it.each(["HTTP date", "JSON date"])("returns immediately with the earliest future retry (%s) beyond the deadline", async format => {
++    vi.useFakeTimers();
++    const now = Date.now();
++    const reset = now + 60_000;
++    const retryHeader = format === "HTTP date" ? new Date(reset).toUTCString() : "garbage";
++    const handle = vi.fn(async (_body, model) => model === models[0]
++      ? reply(429, "overloaded", "90")
++      : reply(503, "busy", retryHeader, new Date(reset).toISOString()));
++    const result = await combo(handle, 500, { models: models.slice(0, 2) });
++    expect(Date.now()).toBe(now);
++    expect(result.headers.get("Retry-After")).toBe("60");
++    expect(handle).toHaveBeenCalledTimes(2);
++  });
++
++  it("aborts while waiting and does not replay an earlier permanent failure", async () => {
++    vi.useFakeTimers();
++    const controller = new AbortController();
++    const handle = vi.fn(async (_body, model) => model === models[0] ? reply(404, "missing") : reply(503, "busy", "5"));
++    const pending = combo(handle, 10_000, { models: models.slice(0, 2), clientSignal: controller.signal });
++    await vi.advanceTimersByTimeAsync(500);
++    controller.abort();
++    await pending;
++    expect(handle).toHaveBeenCalledTimes(2);
++    expect(vi.getTimerCount()).toBe(0);
++  });
++
++  it("falls back if an SSE read fails before content, or answers 502 if exhausted", async () => {
++    const broken = () => new Response(new ReadableStream({
++      pull(controller) { controller.error(new Error("broken stream")); },
++    }), { headers: { "Content-Type": "text/event-stream" } });
++    const handle = vi.fn(async (_body, model) => model === models[0] ? broken() : reply(200, "replacement"));
++    const result = await combo(handle, 0, { models: models.slice(0, 2) });
++    expect(result.status).toBe(200);
++    await expect(result.text()).resolves.toContain("replacement");
++    const failure = await combo(async () => broken(), 0, { models: models.slice(0, 1) });
++    expect(failure.status).toBe(502);
++    await expect(failure.text()).resolves.not.toContain("[DONE]");
++  });
++});
+diff --git a/tests/unit/gemini-native-combo-effort.test.js b/tests/unit/gemini-native-combo-effort.test.js
+index 150edec..e423429 100644
+--- a/tests/unit/gemini-native-combo-effort.test.js
++++ b/tests/unit/gemini-native-combo-effort.test.js
+@@ -39,10 +39,12 @@ const { network, executorInstances, fx } = vi.hoisted(() => ({
+ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: network }));
+ vi.mock("../../open-sse/executors/index.js", async () => {
+   const { AntigravityExecutor } = await import("../../open-sse/executors/antigravity.js");
++  const { GoogleAiPlanExecutor } = await import("../../open-sse/executors/google-ai-plan.js");
+   return {
+     getExecutor(provider) {
+-      if (provider !== "antigravity") throw new Error(`Unexpected fixture provider: ${provider}`);
+-      if (!executorInstances.has(provider)) executorInstances.set(provider, new AntigravityExecutor());
++      const Executor = { antigravity: AntigravityExecutor, "google-ai-plan": GoogleAiPlanExecutor }[provider];
++      if (!Executor) throw new Error(`Unexpected fixture provider: ${provider}`);
++      if (!executorInstances.has(provider)) executorInstances.set(provider, new Executor());
+       return executorInstances.get(provider);
+     },
+   };
+@@ -117,6 +119,30 @@ function moduleSource(relative) {
+     .replace(/^export /gm, "");
+ }
+ 
++it.each([false, true])("returns a numeric native Google AI Plan error (HTML upstream: %s)", async html => {
++  const headers = { "Retry-After": "7", "Content-Encoding": "gzip", "Content-Length": "500" };
++  const details = [{ "@type": "type.googleapis.com/google.rpc.BadRequest", fieldViolations: [{ field: "tools.parameters.maxItems" }] }];
++  const message = 'Invalid value "invalid" for maxItems';
++  network.mockResolvedValueOnce(html
++    ? new Response("<html>gateway error</html>", { status: 400, headers: { ...headers, "Content-Type": "text/html" } })
++    : Response.json({ error: { code: "invalid_request", message, details } }, { status: 400, headers }));
++  const result = await handleChatCore({
++    body: nativeBody({ tools: [{ functionDeclarations: [{ name: "read", parameters: { type: "ARRAY", maxItems: "invalid" } }] }] }),
++    modelInfo: { provider: "google-ai-plan", model: "gemini-3.5-flash" },
++    credentials: { accessToken: "test-token" }, connectionId: "test", sourceFormatOverride: FORMATS.GEMINI, log: quiet,
++    clientRawRequest: { endpoint: "/v1beta/models/gemini-3.5-flash:streamGenerateContent", headers: {}, queryParams: new URLSearchParams({ alt: "sse" }) },
++  });
++  expect(result).toMatchObject({ status: 400, success: false, nativeResponse: true });
++  expect(result.response.headers.get("Retry-After")).toBe("7");
++  expect(result.response.headers.get("Content-Encoding")).toBeNull();
++  expect(result.response.headers.get("Content-Length")).toBeNull();
++  expect(result.response.headers.get("Content-Type")).toContain("application/json");
++  await expect(result.response.json()).resolves.toEqual({ error: {
++    code: 400, status: "INVALID_ARGUMENT", message: html ? "Upstream error: 400" : message,
++    ...(html ? {} : { details }),
++  } });
++});
++
+ // Route harness modeled on antigravity-native-gemini.test.js, but with REAL
+ // model resolution over the mocked combos DB, REAL handleComboChat, and REAL
+ // handleChatCore (for antigravity members). aistudio/gemini members are served
+diff --git a/tests/unit/google-ai-plan-native.test.js b/tests/unit/google-ai-plan-native.test.js
+new file mode 100644
+index 0000000..4d65089
+--- /dev/null
++++ b/tests/unit/google-ai-plan-native.test.js
+@@ -0,0 +1,276 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { geminiToInteractionsBody, GoogleAiPlanExecutor, InteractionsToGemini } from "../../open-sse/executors/google-ai-plan.js";
++import { unwrapGoogleAiPlanSignaturesForNativeGemini } from "../../open-sse/utils/googleAiPlanSignature.js";
++import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
++
++vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
++
++const start = (index, step) => ({ event_type: "step.start", index, step });
++const stop = index => ({ event_type: "step.stop", index });
++const delta = (index, delta) => ({ event_type: "step.delta", index, delta });
++const complete = (status = "completed", usage) => ({ event_type: "interaction.completed", interaction: { status, usage } });
++const model = parts => ({ role: "model", parts });
++const call = (name, id) => ({ functionCall: { name, ...(id && { id }) } });
++const result = (name, response, id) => ({ functionResponse: { name, response, ...(id && { id }) } });
++const convert = (...contents) => geminiToInteractionsBody("gemini-test", { contents }).input;
++const partsOf = chunk => chunk.candidates[0].content.parts;
++const frame = event => `data: ${JSON.stringify(event)}\n\n`;
++const upstream = body => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
++const run = async (options = {}) => (await new GoogleAiPlanExecutor().execute({ model: "gemini-test", body: {}, stream: true, ...options })).response;
++const execute = async (events, stream = true) => {
++  const response = upstream(events.map(frame).join(""));
++  proxyAwareFetch.mockResolvedValueOnce(response);
++  return run({ stream });
++};
++
++afterEach(() => {
++  vi.useRealTimers();
++  vi.resetAllMocks();
++});
++
++describe("Google AI Plan native Gemini bridge", () => {
++  it("converts only safe int64 constraints at schema positions", () => {
++    const schema = {
++      type: "OBJECT", description: "01", default: { maxItems: "5" }, enum: [{ minItems: "3" }],
++      properties: {
++        maxItems: { type: "ARRAY", maxItems: "2", minItems: "0", items: [{ type: "STRING", minLength: "1", maxLength: "03" }] },
++        ImagePaths: { type: "ARRAY", maxItems: "9007199254740992", contains: { maxItems: "4" }, prefixItems: [{ minItems: "9" }] },
++      },
++      $defs: { maxItems: { minProperties: "1" } },
++      definitions: { nested: { maxProperties: "2" } },
++      patternProperties: { "^x": { anyOf: [{ oneOf: [{ allOf: [{ not: { additionalProperties: { maxLength: "3" } } }] }] }] } },
++    };
++    const before = structuredClone(schema);
++    const tools = [{ functionDeclarations: [{ name: "001", parameters: schema }, { name: "other", parametersJsonSchema: { maxItems: "1" } }] }];
++    const [first, second] = geminiToInteractionsBody("gemini-test", { tools }).tools;
++    expect(first).toMatchObject({
++      name: "001", parameters: {
++        type: "OBJECT", description: "01", default: { maxItems: "5" }, enum: [{ minItems: "3" }],
++        properties: {
++          maxItems: { type: "ARRAY", maxItems: 2, minItems: 0, items: [{ type: "STRING", minLength: 1, maxLength: 3 }] },
++          ImagePaths: { maxItems: "9007199254740992", contains: { maxItems: 4 }, prefixItems: [{ minItems: 9 }] },
++        },
++        $defs: { maxItems: { minProperties: 1 } }, definitions: { nested: { maxProperties: 2 } },
++        patternProperties: { "^x": { anyOf: [{ oneOf: [{ allOf: [{ not: { additionalProperties: { maxLength: 3 } } }] }] }] } },
++      },
++    });
++    expect(second.parameters).toEqual({ maxItems: 1 });
++    expect(schema).toEqual(before);
++  });
++
++  it("round-trips signed thoughts and call IDs, and unwraps only packed model calls for other providers", () => {
++    const folder = new InteractionsToGemini("gemini-test");
++    const sigA = "YWJj", sigB = "ZGVm", own = "Z2hp", raw = "amts";
++    const output = [
++      start(0, { type: "thought", signature: sigA }), stop(0),
++      start(1, { type: "thought", signature: sigB }), stop(1),
++      start(2, { type: "function_call", id: "call_1", name: "read" }),
++      delta(2, { type: "thought_signature", signature: own }),
++      delta(2, { type: "arguments_delta", arguments: '{"path":"abc"}' }), stop(2),
++      complete("requires_action", { total_input_tokens: 7, total_cached_tokens: 3, total_output_tokens: 5, total_thought_tokens: 2, total_tokens: 12 }),
++    ].flatMap(event => folder.push(event));
++    const first = partsOf(output[0])[0];
++    expect(atob(first.thoughtSignature)).toBe(`gaip1:${sigA},${sigB}:${own}`);
++    expect(output.at(-1)).toMatchObject({ candidates: [{ finishReason: "STOP" }], usageMetadata: {
++      promptTokenCount: 7, cachedContentTokenCount: 3, candidatesTokenCount: 5, thoughtsTokenCount: 2, totalTokenCount: 12,
++    } });
++    const recent = model([first, call("read"), call("read", "call_2"), { ...call("read", "other"), thoughtSignature: raw }]);
++    const payload = { value: { keep: true } };
++    const steps = convert(recent, { role: "user", parts: [
++      result("read", "explicit second", "call_2"),
++      result("read", payload),
++      result("read", "synthetic next"),
++      result("read", "last", "other"),
++    ] });
++    expect(steps.map(step => step.signature).slice(0, 3)).toEqual([sigA, sigB, own]);
++    expect(steps.filter(step => step.type === "function_call").map(step => step.id)).toEqual(["call_1", "call_3", "call_2", "other"]);
++    expect(steps.filter(step => step.type === "function_result").map(step => [step.call_id, step.result])).toEqual([
++      ["call_2", "explicit second"], ["call_1", JSON.stringify(payload)], ["call_3", "synthetic next"], ["other", "last"],
++    ]);
++    const old = { ...call("old"), thought_signature: `gaip1:${sigA},${sigB}:` };
++    const contents = [model([first, old, recent.parts[3]]), { role: "user", parts: [old] }];
++    const native = unwrapGoogleAiPlanSignaturesForNativeGemini({ contents });
++    expect(native.contents[0].parts.map(part => part.thoughtSignature)).toEqual([sigA, sigB, own, sigA, sigB, raw]);
++    expect(native.contents[1]).toBe(contents[1]);
++    expect(native.contents[0].parts.at(-1)).toBe(recent.parts[3]);
++    expect(contents[0].parts[0]).toBe(first);
++    expect(convert(model([old])).map(step => step.signature)).toEqual([sigA, sigB, undefined]);
++  });
++
++  it("pairs identified results with anonymous calls without reusing the result ID or mutating history", () => {
++    const calls = [call("read"), call("read", "keep"), call("read")];
++    const results = [result("read", "first", "external"), result("read", "second", "keep"), result("read", "third")];
++    const steps = convert(model(calls), { role: "user", parts: results });
++    const callIds = steps.filter(step => step.type === "function_call").map(step => step.id);
++    expect(callIds.slice(0, 2)).toEqual(["external", "keep"]);
++    expect(callIds[2]).toMatch(/^call_\d+$/);
++    expect(new Set(callIds).size).toBe(3);
++    expect(steps.filter(step => step.type === "function_result").map(step => step.call_id)).toEqual(callIds);
++    expect(calls[0].functionCall).not.toHaveProperty("id");
++    expect(calls[2].functionCall).not.toHaveProperty("id");
++  });
++
++  it("replays signed summary and signed nonempty text once each without losing model output", () => {
++    const steps = convert(model([
++      { thought: true, text: "summary", thoughtSignature: "YWJj" },
++      { text: "answer", thoughtSignature: "ZGVm" },
++      { ...call("read"), thoughtSignature: "gaip1:YWJj,ZGVm:amts" },
++    ]));
++    expect(steps).toMatchObject([
++      { type: "thought", signature: "YWJj", summary: [{ type: "text", text: "summary" }] },
++      { type: "thought", signature: "ZGVm" },
++      { type: "model_output", content: [{ type: "text", text: "answer" }] },
++      { type: "function_call", name: "read", signature: "amts" },
++    ]);
++  });
++
++  it("keeps a zero-argument call without inventing a response signature", async () => {
++    const response = await execute([
++      start(0, { type: "function_call", name: "read", arguments: {} }), stop(0), complete("requires_action"),
++    ], false);
++    expect(response.status).toBe(200);
++    expect(partsOf(await response.json())).toEqual([{ functionCall: { name: "read", args: {} } }]);
++  });
++
++  it.each(["{", "[]", "null"])("rejects invalid arguments %s before output", async args => {
++    const response = await execute([
++      start(0, { type: "function_call", name: "read" }), delta(0, { type: "arguments_delta", arguments: args }), stop(0), complete(),
++    ]);
++    expect(response.status).toBe(502);
++    await expect(response.json()).resolves.toEqual({ error: { code: 502, message: "Invalid Google AI plan function call" } });
++  });
++
++  it("does not emit a nameless call, or close an open tool call on error or failed completion", () => {
++    const names = new InteractionsToGemini("gemini-test");
++    names.push(start(0, { type: "function_call" }));
++    expect(names.push(stop(0))).toEqual([]);
++    expect(names.error).toMatchObject({ code: 502 });
++    for (const terminal of [complete("failed"), { event_type: "error", error: { code: 503, message: "busy" } }]) {
++      const folder = new InteractionsToGemini("gemini-test");
++      folder.push(start(0, { type: "function_call", name: "read", arguments: {} }));
++      expect(folder.push(terminal)).toEqual([]);
++      expect(folder.toJson().candidates[0]).not.toHaveProperty("finishReason");
++      expect(partsOf(folder.toJson())).toEqual([]);
++    }
++  });
++
++  it("reports an unfinished head as HTTP 502 and preserves an early provider status", async () => {
++    const unfinished = await execute([start(0, { type: "function_call", name: "read" })]);
++    expect(unfinished.status).toBe(502);
++    expect((await unfinished.json()).error.message).toContain("ended before");
++    const providerError = await execute([{ event_type: "error", error: { code: 429, message: "busy" } }]);
++    expect(providerError.status).toBe(429);
++    await expect(providerError.json()).resolves.toEqual({ error: { code: 429, message: "busy" } });
++  });
++
++  it.each([[429, 429], ["INVALID_ARGUMENT", 400]])("preserves a late provider failure %s after text without STOP", async (code, status) => {
++    const response = await execute([
++      start(0, { type: "model_output", content: [{ type: "text", text: "partial" }] }),
++      { event_type: "error", error: { code, message: "original provider message" } },
++      complete(),
++    ]);
++    expect(response.status).toBe(200);
++    const chunks = (await response.text()).split("\n").filter(line => line.startsWith("data: "))
++      .map(line => JSON.parse(line.slice(6)));
++    expect(chunks).toHaveLength(2);
++    expect(partsOf(chunks[0])).toEqual([{ text: "partial" }]);
++    expect(chunks[1]).toEqual({ error: { code: status, message: "original provider message" } });
++    expect(chunks.some(chunk => chunk.candidates?.[0].finishReason)).toBe(false);
++  });
++
++  it.each(["{broken", "data: [DONE]\n\n", '{"type":"not-an-interaction-event"}'])("rejects malformed records before a later completion: %s", async bad => {
++    proxyAwareFetch.mockResolvedValueOnce(upstream((bad.startsWith("data:") ? bad : `data: ${bad}\n\n`) + frame(complete())));
++    const response = await run();
++    expect(response.status).toBe(502);
++    await expect(response.json()).resolves.toEqual({ error: { code: 502, message: "Invalid Google AI plan stream event" } });
++  });
++
++  it("returns one error after text when malformed data precedes completion", async () => {
++    const text = start(0, { type: "model_output", content: [{ type: "text", text: "partial" }] });
++    proxyAwareFetch.mockResolvedValueOnce(upstream(frame(text) + "data: broken\n\n" + frame(complete())));
++    const response = await run();
++    expect(response.status).toBe(200);
++    const raw = await response.text();
++    expect(raw.match(/"error":/g)).toHaveLength(1);
++    expect(raw).toContain('"text":"partial"');
++    expect(raw).toContain('"code":502,"message":"Invalid Google AI plan stream event"');
++    expect(raw).not.toContain("STOP");
++  });
++
++  it("joins data fields across split CRLF records and cancels an open unary stream after completion", async () => {
++    const cancel = vi.fn(() => new Promise(() => {}));
++    const encoder = new TextEncoder();
++    const source = new ReadableStream({
++      start(controller) {
++        for (const chunk of [
++          ': keepalive\r\n\r\ndata: \r\n\r\ndata: {"event_type":"step.start","index":0,\r',
++          '\n: comment between fields\r\ndata: "step":{"type":"model_output","content":[{"type":"text","text":"hello"}]}}\r\n\r',
++          '\n' + frame(complete()),
++        ]) controller.enqueue(encoder.encode(chunk));
++      },
++      cancel,
++    });
++    proxyAwareFetch.mockResolvedValueOnce(upstream(source));
++    const response = await run({ stream: false });
++    expect(response.status).toBe(200);
++    expect(partsOf(await response.json())).toEqual([{ text: "hello" }]);
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(source.locked).toBe(false);
++  });
++
++  it("accepts a final record without a blank separator and an error envelope without event_type", async () => {
++    proxyAwareFetch.mockResolvedValueOnce(upstream(frame(complete()).trimEnd()));
++    expect((await run({ stream: false })).status).toBe(200);
++    proxyAwareFetch.mockResolvedValueOnce(upstream('data: {"error":{"code":429,"message":"busy"}}\n\n'));
++    const response = await run();
++    expect(response.status).toBe(429);
++    await expect(response.json()).resolves.toEqual({ error: { code: 429, message: "busy" } });
++  });
++
++  it("retries only the provisioning 403 on its 2 second backoff", async () => {
++    vi.useFakeTimers();
++    proxyAwareFetch
++      .mockResolvedValueOnce(Response.json({ error: { message: "Propagation of the new permission may take a few minutes" } }, { status: 403 }))
++      .mockResolvedValueOnce(upstream(frame(complete())));
++    const result = run({ stream: false });
++    await vi.advanceTimersByTimeAsync(1_999);
++    expect(proxyAwareFetch).toHaveBeenCalledOnce();
++    await vi.advanceTimersByTimeAsync(1);
++    expect((await result).status).toBe(200);
++    expect(proxyAwareFetch).toHaveBeenCalledTimes(2);
++  });
++
++  it.each([
++    [403, "Permission denied", null],
++    [403, "Propagation of the new permission may take a few minutes", "30"],
++    [503, "Busy", "30"],
++  ])("does not retry HTTP %d with %s and Retry-After %s", async (status, message, retryAfter) => {
++    vi.useFakeTimers();
++    const response = Response.json({ error: { message } }, { status, headers: retryAfter ? { "Retry-After": retryAfter } : {} });
++    proxyAwareFetch.mockResolvedValueOnce(response);
++    const pending = run({ stream: false });
++    await vi.runAllTimersAsync();
++    expect(await pending).toBe(response);
++    expect(response.headers.get("Retry-After")).toBe(retryAfter);
++    expect(proxyAwareFetch).toHaveBeenCalledOnce();
++  });
++
++  it.each(["plan-access-token", undefined])("only sends the plan bearer from credentials, if present (%s)", async accessToken => {
++    proxyAwareFetch.mockResolvedValueOnce(upstream(frame(complete())));
++    const response = await run({
++      stream: false,
++      credentials: { accessToken, apiKey: "fixture-key" },
++      providerOverrides: { headers: {
++        aUtHoRiZaTiOn: "Bearer override", DPoP: "fixture-proof", "X-Goog-User-Project": "fixture-project",
++        "x-GoOg-Api-Key": "override-key", "X-9router-Account-Wait-MS": "5000", "X-Request-Id": "fixture",
++      } },
++    });
++    expect(response.status).toBe(200);
++    const actual = new Headers(proxyAwareFetch.mock.calls[0][1].headers);
++    expect(actual.get("authorization")).toBe(accessToken ? `Bearer ${accessToken}` : null);
++    for (const name of ["dpop", "x-goog-user-project", "x-goog-api-key", "x-9router-account-wait-ms"]) {
++      expect(actual.has(name)).toBe(false);
++    }
++    expect(actual.get("x-request-id")).toBe("fixture");
++  });
++});
+diff --git a/tests/unit/ollama-ndjson-stream-guard.test.js b/tests/unit/ollama-ndjson-stream-guard.test.js
+index 4416cd5..b5956bb 100644
+--- a/tests/unit/ollama-ndjson-stream-guard.test.js
++++ b/tests/unit/ollama-ndjson-stream-guard.test.js
+@@ -66,4 +66,26 @@ describe("ollama ndjson upstream through the streaming guard", async () => {
+     );
+     expect(res.success).toBe(false);
+   });
++
++  it("bounds an unexpected HTML body to one prefix even if the upstream stays open", async () => {
++    LOG.errorLine.mockClear();
++    const cancel = vi.fn(() => new Promise(() => {}));
++    const upstream = new ReadableStream({
++      start(controller) {
++        controller.enqueue(new TextEncoder().encode(`<html><title>  Upstream\r\nunavailable  </title>${"x".repeat(9_000)}private page body`));
++      },
++      cancel,
++    });
++    const result = await run(new Response(upstream, { headers: {
++      "Content-Type": "text/html", "Content-Encoding": "gzip", "Content-Length": "10000", "Retry-After": "3",
++    } }), { provider: "openai" });
++    expect(result).toMatchObject({ success: false, status: 502, error: "Upstream unavailable" });
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(upstream.locked).toBe(false);
++    expect(result.response.headers.get("Content-Length")).toBeNull();
++    expect(result.response.headers.get("Content-Encoding")).toBeNull();
++    expect(result.response.headers.get("Retry-After")).toBe("3");
++    await expect(result.response.json()).resolves.toEqual({ error: { message: "[502]: Upstream unavailable" } });
++    expect(LOG.errorLine.mock.calls.flat().join(" ")).not.toMatch(/Upstream unavailable|private page body/);
++  });
+ });
+diff --git a/tests/unit/responses-terminal-accounting.test.js b/tests/unit/responses-terminal-accounting.test.js
+new file mode 100644
+index 0000000..eaee415
+--- /dev/null
++++ b/tests/unit/responses-terminal-accounting.test.js
+@@ -0,0 +1,268 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { buildOnStreamComplete, handleStreamingResponse } from "../../open-sse/handlers/chatCore/streamingHandler.js";
++import { handleForcedSSEToJson } from "../../open-sse/handlers/chatCore/sseToJsonHandler.js";
++import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
++import { handleComboChat, requestScopedResponse } from "../../open-sse/services/combo.js";
++import { createStreamController } from "../../open-sse/utils/streamHandler.js";
++import { FORMATS } from "../../open-sse/translator/formats.js";
++import { appendRequestLog, saveRequestDetail, saveRequestUsage } from "@/lib/usageDb.js";
++
++vi.mock("@/lib/usageDb.js", () => ({
++  appendRequestLog: vi.fn(async () => {}),
++  saveRequestDetail: vi.fn(async () => {}),
++  saveRequestUsage: vi.fn(async () => {}),
++}));
++
++const encoder = new TextEncoder();
++const event = (type, payload) => `event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
++const delta = text => event("response.output_text.delta", { type: "response.output_text.delta", delta: text });
++const commentary = delta("Checking this. ");
++const text = delta("Second chunk.");
++const finished = event("response.completed", { type: "response.completed", response: { id: "r", status: "completed" } });
++const done = "data: [DONE]\n\n";
++
++async function run(userAgent, frames, { cancel = false } = {}) {
++  const onRequestSuccess = vi.fn();
++  const onRequestFailure = vi.fn();
++  const log = { line: vi.fn(), errorLine: vi.fn() };
++  const options = { provider: "codex", model: "test", log, requestStartTime: Date.now(), body: { input: [] }, stream: true };
++  const completion = buildOnStreamComplete({ ...options, onRequestFailure });
++  const notice = vi.fn(completion.onStreamComplete);
++  const providerResponse = new Response(new ReadableStream({
++    start(controller) {
++      for (const frame of frames) {
++        const middle = Math.floor(frame.length / 2);
++        controller.enqueue(encoder.encode(frame.slice(0, middle)));
++        controller.enqueue(encoder.encode(frame.slice(middle)));
++      }
++      if (!cancel) controller.close();
++    },
++  }), { headers: { "Content-Type": "text/event-stream" } });
++  const { response } = await handleStreamingResponse({
++    ...options, ...completion, userAgent, providerResponse, onRequestSuccess, onStreamComplete: notice,
++    sourceFormat: FORMATS.OPENAI_RESPONSES, targetFormat: FORMATS.OPENAI_RESPONSES,
++    streamController: createStreamController(options),
++  });
++  expect(onRequestSuccess).not.toHaveBeenCalled();
++  let wire;
++  if (cancel) {
++    const reader = response.body.getReader();
++    await reader.read();
++    await reader.cancel("private cancel reason");
++  } else {
++    wire = await response.text();
++  }
++  expect(notice).toHaveBeenCalledTimes(1);
++  const content = notice.mock.calls[0][0];
++  expect(saveRequestDetail.mock.calls.map(([entry]) => entry.status)).toEqual([
++    "pending", content.error ? "error" : content.incomplete ? "incomplete" : "success",
++  ]);
++  expect(saveRequestDetail.mock.calls[0][0].id).toBe(saveRequestDetail.mock.calls[1][0].id);
++  expect(onRequestFailure).not.toHaveBeenCalled();
++  return { wire, onRequestSuccess, content, log };
++}
++
++beforeEach(() => vi.clearAllMocks());
++
++describe.each([
++  ["same-format translation", "test-client"],
++  ["passthrough", "codex-cli"],
++])("Responses terminal accounting (%s)", (_mode, userAgent) => {
++  it("marks a completed stream successful once and does not concatenate accounting text twice", async () => {
++    const { wire, onRequestSuccess, content } = await run(userAgent, [commentary, text, finished]);
++    expect(onRequestSuccess).toHaveBeenCalledTimes(1);
++    expect(content).toMatchObject({ content: "Checking this. Second chunk." });
++    expect(content).not.toHaveProperty("error");
++    expect(wire.match(/event: response.completed/g)).toHaveLength(1);
++    expect(wire.match(/Checking this\./g)).toHaveLength(1);
++    expect(wire.match(/Second chunk\./g)).toHaveLength(1);
++  });
++
++  it.each([
++    ["failed event", event("response.failed", { response: { id: "r", status: "failed", error: { message: "private upstream text" } } })],
++    ["error event", event("error", { message: "private upstream text" })],
++    ["failed status", event("response.done", { response: { status: "failed", error: { message: "private upstream text" } } }).trimEnd()],
++    ["unframed error", 'data: {"type":"error","message":"private upstream text"}\n\n'],
++  ])("does not turn a %s after commentary into success", async (_case, terminal) => {
++    const { wire, onRequestSuccess, content, log } = await run(userAgent, [commentary, terminal]);
++    expect(onRequestSuccess).not.toHaveBeenCalled();
++    expect(content).toMatchObject({ content: "Checking this. ", error: { status: 502, error: "responses_upstream_failure", requestScoped: true } });
++    expect(appendRequestLog.mock.calls.map(([entry]) => entry.status)).toEqual(["502 ERROR"]);
++    expect(log.line).toHaveBeenCalledWith(undefined, "✗", "FAILED 502 · responses_upstream_failure");
++    expect(wire).toContain("private upstream text");
++    expect(wire).not.toContain("response.completed");
++  });
++
++  it.each([
++    ["response.failed", "failed", { code: "server_error" }, 500],
++    ["response.failed", "failed", { code: 429 }, 429],
++    ["response.completed", "completed", { type: "rate_limit_error" }, 429],
++  ])("accounts for %s with status %s and error %j as HTTP %d", async (name, status, error, expected) => {
++    const privateMessage = "private upstream failure text";
++    const terminal = event(name, { type: name, response: {
++      status, error: { ...error, message: privateMessage },
++      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
++    } });
++    const { wire, onRequestSuccess, content, log } = await run(userAgent, [commentary, terminal]);
++    expect(onRequestSuccess).not.toHaveBeenCalled();
++    expect(content.error).toEqual({ status: expected, error: "responses_upstream_failure", requestScoped: true });
++    expect(appendRequestLog.mock.calls.map(([entry]) => [entry.status, entry.tokens])).toEqual([[`${expected} ERROR`, null]]);
++    expect(log.line).toHaveBeenCalledWith(undefined, "✗", `FAILED ${expected} · responses_upstream_failure`);
++    expect(wire).toContain(privateMessage);
++    expect(saveRequestUsage).not.toHaveBeenCalled();
++  });
++
++  it.each([["EOF", ""], ["[DONE]", done]])("synthesizes exactly one failure on %s with no terminal", async (_case, ending) => {
++    const { wire, onRequestSuccess, content } = await run(userAgent, [commentary, text, ending]);
++    expect(onRequestSuccess).not.toHaveBeenCalled();
++    expect(content).toMatchObject({ content: "Checking this. Second chunk.", error: { status: 502, error: "responses_missing_terminal" } });
++    expect(appendRequestLog.mock.calls.map(([entry]) => entry.status)).toEqual(["502 ERROR"]);
++    expect(wire.match(/event: response.failed/g)).toHaveLength(1);
++    expect(wire).toMatch(/\n\nevent: response.failed\ndata: .+\n\ndata: \[DONE\]/);
++    expect(wire).not.toMatch(/event: response.completed/);
++  });
++
++  it.each(["response.incomplete", "response.done"])("preserves %s with incomplete status and real usage without reporting success or failure", async name => {
++    const usage = { input_tokens: 20, output_tokens: 5, total_tokens: 25 };
++    const terminal = event(name, { type: name, response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage } });
++    const { wire, onRequestSuccess, content, log } = await run(userAgent, [text, terminal]);
++    expect(onRequestSuccess).not.toHaveBeenCalled();
++    expect(content).toMatchObject({ content: "Second chunk.", incomplete: true });
++    expect(content).not.toHaveProperty("error");
++    expect(wire).toContain(terminal);
++    expect(wire).not.toContain("response.failed");
++    expect(appendRequestLog.mock.calls.map(([entry]) => entry.status)).toEqual(["200 INCOMPLETE"]);
++    expect(log.line).toHaveBeenCalledWith(undefined, "📊", "INCOMPLETE");
++    expect(saveRequestUsage).toHaveBeenCalledOnce();
++    expect(saveRequestUsage).toHaveBeenCalledWith(expect.objectContaining({
++      tokens: expect.objectContaining({ prompt_tokens: 20, completion_tokens: 5 }),
++    }));
++  });
++
++  it("records client cancellation without logging the raw reason or cooling the account", async () => {
++    const { onRequestSuccess, content, log } = await run(userAgent, [commentary], { cancel: true });
++    expect(onRequestSuccess).not.toHaveBeenCalled();
++    expect(content.error).toEqual({ status: 499, clientCancelled: true, requestScoped: true, error: "responses_missing_terminal" });
++    expect(log.line).toHaveBeenCalledWith(undefined, "✗", "FAILED 499 · responses_missing_terminal");
++  });
++});
++
++function nonStreamingContext(providerResponse, sourceFormat = FORMATS.OPENAI_RESPONSES) {
++  return {
++    provider: "codex", model: "test", providerResponse, sourceFormat, targetFormat: FORMATS.OPENAI_RESPONSES,
++    stream: false, body: { input: [] }, requestStartTime: Date.now(),
++    onRequestSuccess: vi.fn(), trackDone: vi.fn(), appendLog: vi.fn(),
++    log: { line: vi.fn() },
++    reqLogger: { logProviderResponse: vi.fn(), logConvertedResponse: vi.fn() },
++  };
++}
++const sseResponse = text => new Response(text, { headers: { "Content-Type": "text/event-stream" } });
++
++describe("non-streaming Responses terminal accounting", () => {
++  it.each([
++    ["first failure even if completed later", commentary + event("response.failed", { response: { status: "failed", error: { message: "upstream refused" } } }) + finished, "upstream refused"],
++    ["bare error object", 'data: {"error":{"message":"upstream failed"}}\n\n', "upstream failed"],
++    ["sentinel alone", commentary + done, "Responses stream ended without a successful terminal"],
++    ["EOF alone", commentary, "Responses stream ended without a successful terminal"],
++  ])("rejects %s when folding a forced SSE response", async (_label, wire, error) => {
++    const options = nonStreamingContext(sseResponse(wire));
++    const result = await handleForcedSSEToJson(options);
++    expect(result).toMatchObject({ success: false, status: 502, error });
++    expect(options.onRequestSuccess).not.toHaveBeenCalled();
++    expect(options.appendLog.mock.calls).toEqual([[{ status: "FAILED 502" }]]);
++    expect(saveRequestUsage).not.toHaveBeenCalled();
++  });
++
++  it.each([[{ code: "server_error" }, 500], [{ code: 429 }, 429]])("returns an explicit %j as HTTP %d without waiting for EOF", async (error, status) => {
++    const message = "upstream stopped after commentary";
++    const terminal = event("response.failed", { response: {
++      status: "failed", error: { ...error, message }, usage: { input_tokens: 10, output_tokens: 5 },
++    } });
++    const cancel = vi.fn(() => new Promise(() => {}));
++    const upstream = new ReadableStream({
++      start(controller) { controller.enqueue(encoder.encode(commentary + terminal + finished)); },
++      cancel,
++    });
++    const options = nonStreamingContext(new Response(upstream, { headers: { "Content-Type": "text/event-stream" } }));
++    const result = await handleForcedSSEToJson(options);
++    expect(result).toMatchObject({ success: false, status, error: message, requestScoped: true });
++    expect(result.response.status).toBe(status);
++    await expect(result.response.clone().json()).resolves.toMatchObject({ error: { message } });
++    expect(options.appendLog.mock.calls).toEqual([[{ status: `FAILED ${status}` }]]);
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(upstream.locked).toBe(false);
++    expect(options.onRequestSuccess).not.toHaveBeenCalled();
++    expect(saveRequestUsage).not.toHaveBeenCalled();
++
++    const handleSingleModel = vi.fn(async () => requestScopedResponse(result.response));
++    const combo = await handleComboChat({
++      body: { stream: false }, models: ["cx/test"], handleSingleModel,
++      holdUntil: Date.now() + 10_000, comboStrategy: "fallback",
++      log: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
++    });
++    expect(handleSingleModel).toHaveBeenCalledOnce();
++    expect(combo).toBe(result.response);
++  });
++
++  it("keeps CRLF data-only done output, reasoning, and inclusive usage without adding cache twice", async () => {
++    const reasoning = { type: "reasoning", summary: [{ type: "summary_text", text: "reasoning" }] };
++    const assistant = { type: "message", role: "assistant", content: [{ type: "output_text", text: "final answer" }] };
++    const usage = { input_tokens: 20, output_tokens: 8, total_tokens: 28, cached_tokens: 12,
++      input_tokens_details: { cached_tokens: 12 }, output_tokens_details: { reasoning_tokens: 3 } };
++    const earlyItem = { type: "response.output_item.done", output_index: 0, item: { ...assistant, content: [] } };
++    const terminal = { type: "response.done", response: { id: "resp_done", status: "completed", output: [reasoning, assistant], usage } };
++    const body = [earlyItem, terminal].map(item => `data: ${JSON.stringify(item)}\r\n\r\n`).join("");
++    const native = nonStreamingContext(sseResponse(body));
++    const result = await handleForcedSSEToJson(native);
++    expect(native.onRequestSuccess).toHaveBeenCalledTimes(1);
++    await expect(result.response.json()).resolves.toMatchObject({
++      id: "resp_done", status: "completed", output: [reasoning, assistant], usage,
++    });
++    expect(saveRequestUsage).toHaveBeenCalledWith(expect.objectContaining({
++      tokens: expect.objectContaining({ prompt_tokens: 20, cached_tokens: 12, completion_tokens: 8, reasoning_tokens: 3 }),
++    }));
++    const chat = await handleForcedSSEToJson(nonStreamingContext(sseResponse(body), FORMATS.OPENAI));
++    await expect(chat.response.json()).resolves.toMatchObject({ usage: {
++      prompt_tokens: 20, completion_tokens: 8, total_tokens: 28,
++      prompt_tokens_details: { cached_tokens: 12 }, completion_tokens_details: { reasoning_tokens: 3 },
++    } });
++  });
++
++  it("rejects reduced JSON failures", async () => {
++    for (const [body, status] of [
++      [{ status: "failed" }, 502],
++      [{ status: "completed", error: { code: "server_error", message: "reported failure" } }, 500],
++      [{ status: "failed", error: { status: "failed", code: 429, message: "slow down" } }, 429],
++    ]) {
++      const options = nonStreamingContext(Response.json(body));
++      expect(await handleNonStreamingResponse(options)).toMatchObject({ success: false, status, requestScoped: true });
++      expect(options.appendLog.mock.calls).toEqual([[{ status: `FAILED ${status}` }]]);
++      expect(options.onRequestSuccess).not.toHaveBeenCalled();
++    }
++    expect(saveRequestUsage).not.toHaveBeenCalled();
++  });
++
++  it.each([
++    ["raw", handleNonStreamingResponse, body => Response.json(body)],
++    ["forced", handleForcedSSEToJson, body => sseResponse(event("response.incomplete", { response: body }))],
++  ])("delivers %s incomplete JSON with real usage but without reporting success", async (_mode, handle, makeResponse) => {
++    const incomplete = {
++      id: "r", object: "response", created_at: 1, status: "incomplete",
++      incomplete_details: { reason: "max_output_tokens" },
++      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "partial" }] }],
++      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
++    };
++    const options = nonStreamingContext(makeResponse(incomplete));
++    const result = await handle(options);
++    expect(result.success).toBe(true);
++    expect(result.response.status).toBe(200);
++    expect(options.onRequestSuccess).not.toHaveBeenCalled();
++    expect(options.appendLog.mock.calls.map(([entry]) => entry.status)).toEqual(["200 INCOMPLETE"]);
++    expect(saveRequestDetail.mock.calls.map(([entry]) => entry.status)).toEqual(["incomplete"]);
++    expect(options.log.line).toHaveBeenCalledWith(undefined, "📊", "INCOMPLETE");
++    expect(saveRequestUsage).toHaveBeenCalledWith(expect.objectContaining({
++      tokens: expect.objectContaining({ prompt_tokens: 20, completion_tokens: 5 }),
++    }));
++    await expect(result.response.json()).resolves.toEqual(incomplete);
++  });
++});
