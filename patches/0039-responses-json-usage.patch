@@ -1,0 +1,46 @@
+From 52a3114c5b9f9fab6e8a7e9c8c94594fda32da14 Mon Sep 17 00:00:00 2001
+From: downstream <downstream@local>
+Date: Tue, 22 Dec 2026 15:59:49 +0000
+Subject: [PATCH] Preserve measured usage in completed Responses JSON
+
+---
+ open-sse/handlers/chatCore/nonStreamingHandler.js |  3 ++-
+ tests/unit/responses-terminal-accounting.test.js  | 11 +++++++++++
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
+index c859c3e..0c65ca6 100644
+--- a/open-sse/handlers/chatCore/nonStreamingHandler.js
++++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
+@@ -403,7 +403,8 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+     }
+   }
+ 
+-  if (!isNativeGeminiResponse && !(incomplete && isResponsesResponse) && translatedResponse?.usage) {
++  // Responses reports measured usage, not the client's context reserve.
++  if (!isNativeGeminiResponse && sourceFormat !== FORMATS.OPENAI_RESPONSES && translatedResponse?.usage) {
+     translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
+   }
+ 
+diff --git a/tests/unit/responses-terminal-accounting.test.js b/tests/unit/responses-terminal-accounting.test.js
+index 1f88de5..cf01ada 100644
+--- a/tests/unit/responses-terminal-accounting.test.js
++++ b/tests/unit/responses-terminal-accounting.test.js
+@@ -177,6 +177,17 @@ function nonStreamingContext(providerResponse, sourceFormat = FORMATS.OPENAI_RES
+ const sseResponse = text => new Response(text, { headers: { "Content-Type": "text/event-stream" } });
+ 
+ describe("non-streaming Responses terminal accounting", () => {
++  it("returns completed Responses JSON with measured usage, not a context reserve", async () => {
++    const usage = { input_tokens: 24, input_tokens_details: { cached_tokens: 12 }, output_tokens: 118, output_tokens_details: { reasoning_tokens: 104 }, total_tokens: 142 };
++    const body = { id: "r", object: "response", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "answer" }] }], usage };
++    const options = nonStreamingContext(Response.json(body));
++    const result = await handleNonStreamingResponse(options);
++    expect(result.success).toBe(true);
++    expect((await result.response.json()).usage).toEqual(usage);
++    expect(saveRequestUsage).toHaveBeenCalledOnce();
++    expect(saveRequestUsage.mock.calls[0][0].tokens).toMatchObject({ prompt_tokens: 24, cached_tokens: 12, completion_tokens: 118, reasoning_tokens: 104, total_tokens: 142 });
++  });
++
+   it.each([
+     ["first failure even if completed later", commentary + event("response.failed", { response: { status: "failed", error: { message: "upstream refused" } } }) + finished, "upstream refused"],
+     ["bare error object", 'data: {"error":{"message":"upstream failed"}}\n\n', "upstream failed"],
