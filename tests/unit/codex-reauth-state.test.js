@@ -174,6 +174,30 @@ describe("persisted Codex reauthorization state", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps settings on duplicate Codex sign-in without sharing them across workspaces", async () => {
+    const settings = { name: "Custom account", priority: 3, isActive: false, globalPriority: 4, defaultModel: "fixture-model" };
+    const account = await seed({
+      ...settings,
+      providerSpecificData: { chatgptAccountId: "fixture-account", proxyPoolId: "fixture-proxy", planType: "plus" },
+    });
+    const login = {
+      name: "Provider name", priority: 1, isActive: true,
+      accessToken: "access-relogin", refreshToken: "refresh-relogin", testStatus: "active",
+      providerSpecificData: { chatgptAccountId: "fixture-account", planType: "pro" },
+    };
+    const relogged = await seed(login);
+    expect(relogged.id).toBe(account.id);
+    expect(await db.getProviderConnectionById(account.id)).toMatchObject({
+      ...settings, accessToken: login.accessToken, refreshToken: login.refreshToken,
+      providerSpecificData: { chatgptAccountId: "fixture-account", proxyPoolId: "fixture-proxy", planType: "pro" },
+    });
+    const other = await seed({ providerSpecificData: { chatgptAccountId: "other-workspace", planType: "team" } });
+    expect(other.id).not.toBe(account.id);
+    expect(other.isActive).toBe(true);
+    expect(other.name).not.toBe(settings.name);
+    expect(other.providerSpecificData).not.toHaveProperty("proxyPoolId");
+  });
+
   it("uses current account binding and retains resolved proxy fields for a stale request", async () => {
     const account = await seed();
     const caller = {
