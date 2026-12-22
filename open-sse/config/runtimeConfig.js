@@ -2,6 +2,7 @@ import { FORMATS } from "../translator/formats.js";
 
 // HTTP status codes
 export const HTTP_STATUS = {
+  OK: 200,
   BAD_REQUEST: 400,
   UNAUTHORIZED: 401,
   PAYMENT_REQUIRED: 402,

@@ -20,12 +20,14 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
   const startTime = Date.now();
   let disconnected = false;
   let clientDisconnected = false;
+  let interruptionCause;
   let abortTimeout = null;
   const detachClientAbort = () => clientSignal?.removeEventListener("abort", onClientAbort);
   const onClientAbort = () => {
     if (disconnected) return;
     clientDisconnected = true;
     disconnected = true;
+    interruptionCause ??= "client_signal";
     detachClientAbort();
     abortController.abort(clientSignal.reason);
     onDisconnect?.({ reason: "client_closed", duration: Date.now() - startTime });
@@ -49,10 +51,13 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
     isConnected: () => !disconnected,
     onActivity,
     isClientDisconnected: () => clientDisconnected,
+    interruptionCause: () => interruptionCause,
+    observeInterruption: cause => { interruptionCause ??= cause; },
 
     // Call when client disconnects
     handleDisconnect: (reason = "client_closed") => {
       if (disconnected) return;
+      interruptionCause ??= "downstream_cancel";
       clientDisconnected = true;
       disconnected = true;
       onFinish?.();
@@ -122,28 +127,49 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
  * @param {boolean} [propagateAbortErrors] - Reject interrupted JSON streams
  * instead of treating transport closure as successful EOF.
  */
-export function createDisconnectAwareStream(transformStream, streamController, onAbortTerminal = null, propagateAbortErrors = false, onStreamInterrupted = null) {
+export function createDisconnectAwareStream(transformStream, streamController, onAbortTerminal = null, propagateAbortErrors = false, onStreamInterrupted = null, responses = null) {
   const reader = transformStream.readable.getReader();
   const writer = transformStream.writable.getWriter();
   let terminalEmitted = false;
+  let cancelled = false;
+  const abortSignal = streamController.signal;
   const interrupted = async (error, clientCancelled = false) => {
     if (onStreamInterrupted) await onStreamInterrupted(error, clientCancelled);
   };
+  const onAbort = () => {
+    if (cancelled) return;
+    responses.clearStall();
+    reader.cancel().catch(() => {});
+    interrupted(new Error("Upstream stream interrupted"), streamController.isClientDisconnected?.() === true)
+      .catch(() => {});
+    if (responses?.hasTerminal()) responses.trace?.commit();
+  };
+  const detachAbort = () => abortSignal?.removeEventListener("abort", onAbort);
 
   // Emit a synthesized terminal payload (e.g. Responses response.failed + [DONE]) once
   const emitTerminal = (controller) => {
-    if (terminalEmitted || !onAbortTerminal) return;
+    if (terminalEmitted || !onAbortTerminal || responses?.hasTerminal()) return;
     terminalEmitted = true;
     try {
       const bytes = onAbortTerminal();
-      if (bytes) controller.enqueue(bytes);
+      if (bytes) {
+        controller.enqueue(bytes);
+        responses?.trace?.enqueued();
+      }
     } catch { /* best-effort terminal */ }
   };
 
   return new ReadableStream({
+    start() {
+      if (!responses) return;
+      if (abortSignal?.aborted) onAbort();
+      else abortSignal?.addEventListener("abort", onAbort, { once: true });
+    },
     async pull(controller) {
       if (!streamController.isConnected()) {
+        detachAbort();
         await interrupted(new Error("Upstream stream interrupted"), streamController.isClientDisconnected?.() === true);
+        if (responses) reader.cancel().catch(() => {});
         if (propagateAbortErrors) {
           const error = new Error("Upstream stream interrupted");
           streamController.handleError(error);
@@ -153,20 +179,36 @@ export function createDisconnectAwareStream(transformStream, streamController, o
           return;
         }
         emitTerminal(controller);
+        responses?.trace?.commit();
         controller.close();
         return;
       }
 
       try {
         const { done, value } = await reader.read();
+        if (cancelled) return;
 
+        if (done && responses && !streamController.isConnected()) {
+          await interrupted(new Error("Upstream stream interrupted"), streamController.isClientDisconnected?.() === true);
+          emitTerminal(controller);
+          responses.trace?.commit();
+          detachAbort();
+          controller.close();
+          return;
+        }
         if (done) {
+          detachAbort();
           streamController.handleComplete();
+          responses?.trace?.commit();
           controller.close();
           return;
         }
         controller.enqueue(value);
-      } catch (error) {
+        responses?.trace?.enqueued();
+      } catch (reason) {
+        if (cancelled) return;
+        const error = responses && !(reason instanceof Error) ? new Error("Upstream stream interrupted") : reason;
+        detachAbort();
         const wasConnected = streamController.isConnected();
         // Controller already closed = downstream ended; not an upstream error, skip noisy log.
         const msg0 = error?.message || "";
@@ -202,6 +244,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
             controller.error(error);
           } else if (!wasConnected || isNetworkClose || onAbortTerminal) {
             emitTerminal(controller);
+            responses?.trace?.commit();
             controller.close();
           } else {
             controller.error(error);
@@ -211,9 +254,13 @@ export function createDisconnectAwareStream(transformStream, streamController, o
     },
 
     async cancel(reason) {
+      cancelled = true;
+      detachAbort();
       streamController.handleDisconnect(reason || "cancelled");
-      await Promise.allSettled([reader.cancel(reason), writer.abort(reason)]);
+      const cleanup = Promise.allSettled([reader.cancel(reason), writer.abort(reason)]);
+      if (!responses) await cleanup;
       await interrupted(new Error(String(reason || "Client cancelled the stream")), streamController.isClientDisconnected?.() !== false);
+      responses?.trace?.commit();
     }
   });
 }
@@ -236,7 +283,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
  * @param {boolean} [propagateAbortErrors] - Preserve transport failures for
  * native JSON framing, which cannot accept an SSE error trailer.
  */
-export function pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal = null, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, propagateAbortErrors = false, onStreamInterrupted = null) {
+export function pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal = null, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, propagateAbortErrors = false, onStreamInterrupted = null, trace = null) {
   let stallTimer = null;
   let chunkCount = 0;
   let totalBytes = 0;
@@ -247,11 +294,15 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
   const clearStall = () => {
     if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
   };
+  const responses = transformStream.hasResponsesTerminal
+    ? { trace, hasTerminal: transformStream.hasResponsesTerminal, clearStall }
+    : null;
   const armStall = () => {
     clearStall();
     stallTimer = setTimeout(() => {
       stallTimer = null;
       abortMessage = "stream stall timeout";
+      streamController.observeInterruption?.("read_timeout");
       dbg(tag, `STALL TIMEOUT ${stallTimeoutMs}ms | chunks=${chunkCount} | bytes=${totalBytes} | sinceLast=${Date.now() - lastChunkAt}ms`);
       streamController.handleError?.(new Error("stream stall timeout"));
       streamController.abort?.();
@@ -287,13 +338,26 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
       if (isDebugEnabled && (chunkCount <= 5 || chunkCount % 20 === 0 || gap > 5000)) {
         dbg(tag, `chunk #${chunkCount} | size=${sz}B | gap=${gap}ms | total=${totalBytes}B`);
       }
-      armStall();
+      if (!responses || !streamController.signal?.aborted) armStall();
       controller.enqueue(chunk);
     },
     flush() { dbg(tag, `upstream EOF | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); }
   });
 
-  const transformedBody = providerResponse.body
+  let upstream = providerResponse.body;
+  if (responses) {
+    const source = upstream.getReader();
+    source.closed.catch(() => streamController.observeInterruption?.("upstream_disconnect"));
+    upstream = new ReadableStream({
+      async pull(controller) {
+        const { done, value } = await source.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      },
+      cancel: reason => source.cancel(reason),
+    }, { highWaterMark: 0 });
+  }
+  const transformedBody = upstream
     .pipeThrough(upstreamTap)
     .pipeThrough(transformStream);
 
@@ -303,6 +367,9 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
     onAbortTerminal ? () => onAbortTerminal(abortMessage) : null,
     propagateAbortErrors,
     onStreamInterrupted ? (error, clientCancelled) => onStreamInterrupted(
-      new Error(abortMessage === "stream stall timeout" ? abortMessage : error?.message || abortMessage), clientCancelled) : null,
+      new Error(abortMessage === "stream stall timeout" ? abortMessage : error?.message || abortMessage),
+      clientCancelled, streamController.interruptionCause?.() ?? "unknown",
+    ) : null,
+    responses,
   );
 }
