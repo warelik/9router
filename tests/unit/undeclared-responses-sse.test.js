@@ -177,7 +177,9 @@ describe("Responses upstream SSE for clients that requested JSON", () => {
   });
 
   it("lets an actual JSON upstream body fall through untouched", async () => {
-    const upstream = new Response('{"id":"resp_json","object":"response","status":"completed","output":[]}', {
+    const raw = '{"id":"resp_json","object":"response","status":"completed","output":[]}';
+    const upstream = new Response(raw, {
+      statusText: "OK",
       headers: { "content-type": "application/json" },
     });
     proxyAwareFetchMock.mockResolvedValue(upstream);
@@ -186,8 +188,12 @@ describe("Responses upstream SSE for clients that requested JSON", () => {
 
     expect(handleNonStreamingResponseMock).toHaveBeenCalledTimes(1);
     const call = handleNonStreamingResponseMock.mock.calls[0][0];
-    expect(call.providerResponse).toBe(upstream);
+    expect(call.providerResponse.status).toBe(upstream.status);
+    expect(call.providerResponse.statusText).toBe(upstream.statusText);
+    expect([...call.providerResponse.headers]).toEqual([...upstream.headers]);
     expect(call.providerResponse.bodyUsed).toBe(false);
+    expect(await call.providerResponse.text()).toBe(raw);
+    expect(handleStreamingResponseMock).not.toHaveBeenCalled();
   });
 
   it("propagates an upstream HTTP 400 without trying SSE conversion", async () => {
