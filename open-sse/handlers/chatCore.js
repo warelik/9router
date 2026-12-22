@@ -8,6 +8,7 @@ import { toPortableResponsesInput } from "../translator/formats/responsesApi.js"
 import { hasUndeliverableAgentMessage, preparePortableCollaboration } from "../translator/concerns/portableCollaboration.js";
 import { normalizeClaudePassthrough, anchorClaudeCache, addDefaultThinking } from "../translator/formats/claude.js";
 import { createStreamController } from "../utils/streamHandler.js";
+import { createStreamTrace } from "../utils/streamTrace.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { GOOGLE_AI_PLAN_PROVIDER } from "../services/googleAiPlanAuth.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
@@ -60,7 +61,7 @@ export function stripContinuityFields(body) {
  * @param {object} options.credentials - Provider credentials
  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
  */
-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, traceId, saveStreamTrace, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
   if (credentials) credentials._geminiServerPartsSessionId = null;
   const { provider, model } = modelInfo;
   if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
@@ -465,6 +466,10 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     proxyPoolId: credentials?.providerSpecificData?.connectionProxyPoolId || null,
     strictProxy: credentials?.providerSpecificData?.strictProxy === true,
   };
+  const nativeResponses = sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat === FORMATS.OPENAI_RESPONSES;
+  const streamTrace = nativeResponses && stream && clientRequestedStreaming
+    ? createStreamTrace({ traceId, requestStartTime, connectionId, proxyOptions, save: saveStreamTrace })
+    : null;
 
   if (proxyOptions.vercelRelayUrl) {
     const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
@@ -514,6 +519,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
       providerOverrides,
     });
     providerResponse = result.response;
+    streamTrace?.headers(providerResponse);
     providerUrl = result.url;
     providerHeaders = result.headers;
     finalBody = result.transformedBody;
@@ -524,28 +530,32 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     }
     reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
   } catch (error) {
+    const cancelled = nativeResponses ? clientSignal?.aborted === true : error.name === "AbortError";
+    const timedOut = nativeResponses && !cancelled && error.name === "TimeoutError";
+    const status = cancelled ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : timedOut ? HTTP_STATUS.GATEWAY_TIMEOUT : HTTP_STATUS.BAD_GATEWAY;
+    streamTrace?.finish({ status, cause: cancelled ? "client_signal" : timedOut ? "timeout" : providerResponse ? "unknown" : "network" });
     pending?.finish(true);
-    appendRequestLog({ model, provider, connectionId, status: `FAILED ${error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });
+    appendRequestLog({ model, provider, connectionId, status: `FAILED ${status}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency: { ttft: 0, total: Date.now() - requestStartTime },
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
       providerRequest: translatedBody || null,
-      response: { error: error.message || String(error), status: error.name === "AbortError" ? 499 : 502, thinking: null },
+      response: { error: error.message || String(error), status, thinking: null },
       pxpipe: pxpipeSummary,
       status: "error"
     })).catch(() => { });
 
-    if (error.name === "AbortError") {
+    if (cancelled) {
       streamController.handleError(error);
       return createErrorResult(499, "Request aborted");
     }
-    const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
+    const errMsg = formatProviderError(error, provider, model, status);
     if (log?.errorLine) {
-      log.errorLine(reqTag, "✗", `ERROR 502 · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
+      log.errorLine(reqTag, "✗", `ERROR ${status} · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
     }
-    return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
+    return createErrorResult(status, errMsg);
   }
 
   let codexRefreshBlocked;
@@ -592,6 +602,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
           if (retryResult.response.ok || refreshCodex) {
             if (refreshCodex) providerResponse.body?.cancel().catch(() => {});
             providerResponse = retryResult.response;
+            streamTrace?.headers(providerResponse);
             providerUrl = retryResult.url;
             providerResponseFormat = retryResult.responseFormat || targetFormat;
           }
@@ -606,6 +617,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
 
   // Provider returned error
   if (!providerResponse.ok) {
+    streamTrace?.finish({ status: providerResponse.status, cause: "upstream_http" });
     let nativeErrorResponse = null;
     if (nativeGemini) {
       const headers = new Headers(providerResponse.headers);
@@ -667,7 +679,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     else if (claudeBinding) providerResponse = captureClaudeThinking(providerResponse, claudeBinding);
     else providerResponse = captureSignedTurns(providerResponse, reasoning);
   }
-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, onRequestFailure, pxpipe: pxpipeSummary, reqTag, log, nativeResponseProjection };
+  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, onRequestFailure, pxpipe: pxpipeSummary, reqTag, log, nativeResponseProjection, traceId };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   pending?.touch();
 
@@ -693,9 +705,10 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     return await handleStreamingResponse({
       ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent,
       reqLogger, toolNameMap, customToolNames, streamController, streamDetailId, credentials,
-      onStreamComplete, onTerminal: trackDone,
+      onStreamComplete, onTerminal: trackDone, streamTrace,
     });
   } catch (error) {
+    streamTrace?.finish({ status: HTTP_STATUS.BAD_GATEWAY, cause: "unknown", missingTerminal: true });
     pending?.finish(true);
     throw error;
   }

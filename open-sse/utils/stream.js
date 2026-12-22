@@ -181,6 +181,9 @@ export function createSSEStream(options = {}) {
   // Track Responses API event framing for same-format passthrough (codex)
   let currentOpenAIResponsesEvent = null;
   let openAIResponsesTerminalSeen = false;
+  let realResponsesTerminal = false;
+  let responsesTrace = null;
+  let observedResponsesUsage;
   let responsesFailure = null;
   let responsesIncomplete = false;
   let passthroughEventOpen = false;
@@ -284,6 +287,11 @@ export function createSSEStream(options = {}) {
 
   const trackResponsesEvent = (eventName, chunk, missingTerminal = false) => {
     const name = getOpenAIResponsesEventName(eventName, chunk);
+    if (responsesTrace && !missingTerminal) {
+      responsesTrace.event(name);
+      const reported = chunk?.response?.usage ?? chunk?.usage;
+      if (reported && typeof reported === "object") observedResponsesUsage = reported;
+    }
     const status = chunk?.response?.status ?? chunk?.status;
     if (name === RESPONSES_EVENT.INCOMPLETE || status === RESPONSES_STATUS.INCOMPLETE) responsesIncomplete = true;
     const upstreamError = chunk?.response?.error || chunk?.error;
@@ -296,7 +304,10 @@ export function createSSEStream(options = {}) {
       };
     }
     const terminal = !!responsesFailure || responsesIncomplete || isOpenAIResponsesTerminalEvent(name, chunk);
-    if (terminal) openAIResponsesTerminalSeen = true;
+    if (terminal) {
+      openAIResponsesTerminalSeen = true;
+      if (!missingTerminal) realResponsesTerminal = true;
+    }
     if (name === RESPONSES_EVENT.OUTPUT_TEXT_DELTA && typeof chunk?.delta === "string") {
       totalContentLength += chunk.delta.length;
       accumulatedContent += chunk.delta;
@@ -338,8 +349,21 @@ export function createSSEStream(options = {}) {
       : null;
     if (observesResponses && !openAIResponsesTerminalSeen) trackResponsesEvent(RESPONSES_EVENT.FAILED, null, true);
     const failure = nativeFailure || (observesResponses
-      ? (interruption ? { ...interruption, error: "responses_missing_terminal", requestScoped: true } : responsesFailure)
+      ? (interruption && !realResponsesTerminal ? {
+        status: interruption.status, error: "responses_missing_terminal",
+        clientCancelled: interruption.clientCancelled, requestScoped: true,
+      } : responsesFailure)
       : null);
+
+    responsesTrace?.finish({
+      status: failure?.status ?? HTTP_STATUS.OK,
+      cause: realResponsesTerminal
+        ? (responsesFailure ? "response_failed" : responsesIncomplete ? "response_incomplete" : "response_completed")
+        : interruption?.cause ?? "upstream_eof",
+      missingTerminal: !realResponsesTerminal,
+      usage: observedResponsesUsage,
+      defer: true,
+    });
 
     if (observesResponses && failure) {
       finalUsage = null;
@@ -1084,6 +1108,10 @@ export function createSSEStream(options = {}) {
   if (nativeGeminiPassthrough || observeNativeGeminiTransform || transformNativeGeminiJson || observesResponses) {
     // Transport aborts skip flush; share its accounting and awaited completion.
     resultStream.finalizeInterruptedResponse = interruption => finalizeStream(interruption);
+  }
+  if (observesResponses) {
+    resultStream.setTrace = trace => { responsesTrace = trace; };
+    resultStream.hasResponsesTerminal = () => realResponsesTerminal;
   }
   return resultStream;
 }

@@ -12,6 +12,8 @@ import {
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
 import { getSettings } from "@/lib/localDb";
 import { getCombos } from "@/lib/db/index.js";
+import { saveStreamTrace, streamTraceEnabled } from "@/lib/db/repos/streamTraceRepo.js";
+import { normalizeTraceId, OPERA_TRACE_HEADER } from "open-sse/utils/streamTrace.js";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
@@ -176,7 +178,9 @@ export async function handleChat(request, clientRawRequest = null, options = {})
   const compactModel = getClaudeCompactModel(clientRawRequest, body);
   // This per-client preference is private to the gateway, including on normal turns.
   const rawHeaders = Object.entries(clientRawRequest.headers || {});
-  const publicHeaders = rawHeaders.filter(([name]) => name.toLowerCase() !== ACCOUNT_WAIT_HEADER && name !== CLAUDE_COMPACT_HEADER);
+  const traceId = normalizeTraceId(request.headers.get(OPERA_TRACE_HEADER));
+  const publicHeaders = rawHeaders.filter(([name]) => name.toLowerCase() !== ACCOUNT_WAIT_HEADER &&
+    name.toLowerCase() !== OPERA_TRACE_HEADER && name !== CLAUDE_COMPACT_HEADER);
   if (publicHeaders.length !== rawHeaders.length) {
     const headers = Object.fromEntries(publicHeaders);
     clientRawRequest = { ...clientRawRequest, headers };
@@ -275,7 +279,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
   if (bypassResponse) return responseErrorForClient(bypassResponse.response || bypassResponse, options);
 
-  const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, options };
+  const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, options, traceId };
   const comboModels = await getComboModels(modelStr);
   if (comboModels) return responseErrorForClient(await handleChatCombo(body, modelStr, comboModels, {
     ...context, comboResolvedName: (await getModelInfo(modelStr)).model,
@@ -405,7 +409,7 @@ async function handleChatCombo(body, modelStr, comboModels, context, inheritedCo
 }
 
 async function handleSingleModelChat(body, modelStr, context, requestedModel = null, inheritedComboSuffix = null) {
-  const { clientRawRequest, request, apiKey, comboLookup, path, options } = context;
+  const { clientRawRequest, request, apiKey, comboLookup, path, options, traceId } = context;
   let accountWaitDeadlineAt = Number.isFinite(options.holdUntil) ? options.holdUntil : null;
   if (Number.isFinite(options.holdForMs)) {
     const memberDeadline = Date.now() + Math.max(0, options.holdForMs);
@@ -529,6 +533,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       credentials: refreshedCredentials,
       log,
       clientRawRequest,
+      traceId,
+      saveStreamTrace: streamTraceEnabled() ? saveStreamTrace : undefined,
       connectionId: credentials.connectionId,
       userAgent,
       apiKey,
