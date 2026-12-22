@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { CODEX_LOCK_STATUS_PREFIX, CODEX_ROUTE_LOCK_PREFIX, getCodexRouteLocks, hasCodexRouteLock } from "../../../sse/services/codexReauth.js";
 
 const CATALOG_SCOPE = "providerModels";
 
@@ -91,7 +92,8 @@ function resetHealthStateOnActivation(existing, patch) {
   };
 
   for (const key of Object.keys(existing || {})) {
-    if (key.startsWith(MODEL_LOCK_PREFIX)) normalized[key] = null;
+    if (key.startsWith(MODEL_LOCK_PREFIX) || (existing.provider === "codex" &&
+      (key.startsWith(CODEX_ROUTE_LOCK_PREFIX) || key.startsWith(CODEX_LOCK_STATUS_PREFIX)))) normalized[key] = null;
   }
 
   // Both OAuth reconnection and a duplicate sign-in activate the row inside this transaction.
@@ -340,7 +342,7 @@ export async function createProviderConnection(data) {
 }
 
 // Critical: OAuth refresh token race — atomic merge inside transaction
-export async function updateProviderConnection(id, data, expectedCredentials = null) {
+export async function updateProviderConnection(id, data, expectedCredentials = null, expectedHealth = null) {
   const db = await getAdapter();
   let result;
   let resync = false;
@@ -355,8 +357,48 @@ export async function updateProviderConnection(id, data, expectedCredentials = n
       result = null;
       return;
     }
+    const now = Date.now();
+    if (expectedHealth && (existing.provider !== "codex" ||
+      existing.lastErrorAt !== expectedHealth.lastErrorAt || existing.errorCode !== expectedHealth.errorCode ||
+      [...Object.keys(existing), ...Object.keys(expectedHealth)].some(key =>
+        (key.startsWith(MODEL_LOCK_PREFIX) || key.startsWith(CODEX_ROUTE_LOCK_PREFIX) || key.startsWith(CODEX_LOCK_STATUS_PREFIX)) &&
+        (existing[key] ?? null) !== (expectedHealth[key] ?? null)) ||
+      (data.testStatus === "active" && hasCodexRouteLock(existing, now)))) {
+      result = null;
+      return;
+    }
     const normalized = resetHealthStateOnActivation(existing, data);
-    const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };
+    const merged = { ...existing, ...normalized, updatedAt: new Date(now).toISOString() };
+    if (existing.provider === "codex") {
+      if (data.testStatus === "unavailable") {
+        const routeLocks = new Set(getCodexRouteLocks(existing, now));
+        for (const key of Object.keys(merged)) {
+          if (!key.startsWith(MODEL_LOCK_PREFIX)) continue;
+          const marker = CODEX_ROUTE_LOCK_PREFIX + key;
+          const statusKey = CODEX_LOCK_STATUS_PREFIX + key;
+          if ((Number(data.errorCode) === 429 || Number(existing[statusKey] ?? existing.errorCode) === 429 || routeLocks.has(key)) &&
+              Date.parse(existing[key]) > (Date.parse(merged[key]) || 0) && Date.parse(existing[key]) > now) {
+            merged[key] = existing[key];
+            merged[statusKey] = existing[statusKey] ?? existing.errorCode;
+          }
+          const previousRoute = routeLocks.has(key) ? Date.parse(existing[marker] || existing[key]) : 0;
+          const routeUntil = Math.max(previousRoute, Date.parse(data[marker]) || 0);
+          if (routeUntil > now) {
+            merged[marker] = new Date(routeUntil).toISOString();
+            merged.codexRouteLocksTracked = true;
+          }
+        }
+      }
+      for (const key of Object.keys(merged)) {
+        if (key.startsWith(CODEX_ROUTE_LOCK_PREFIX) &&
+            (!(Date.parse(merged[key]) > now) || !(Date.parse(merged[key.slice(CODEX_ROUTE_LOCK_PREFIX.length)]) > now))) {
+          delete merged[key];
+        }
+        if (key.startsWith(CODEX_LOCK_STATUS_PREFIX) && !(Date.parse(merged[key.slice(CODEX_LOCK_STATUS_PREFIX.length)]) > now)) {
+          delete merged[key];
+        }
+      }
+    }
     upsert(db, merged);
     const changed = catalogSourceChanged(existing, merged);
     if (changed) clearUnusedCatalog(db, existing.provider, id);

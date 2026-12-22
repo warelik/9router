@@ -195,6 +195,7 @@ export async function GET(request, { params }) {
     const isRateLimited = Number(connection.errorCode) === 429;
     const readOptions = { force: force || isRateLimited };
     const readStartedAt = Date.now();
+    const expectedHealth = connection.provider === "codex" ? connection : null;
 
     // Fetch usage from provider API
     let usage = await getUsageForProvider(connection, proxyOptions, readOptions);
@@ -218,7 +219,7 @@ export async function GET(request, { params }) {
 
     if (isRateLimited) {
       try {
-        await releaseRateLimitFromUsage(connection.id, usage, readStartedAt);
+        await releaseRateLimitFromUsage(connection.id, usage, readStartedAt, ...(expectedHealth ? [expectedHealth] : []));
       } catch (error) {
         console.warn(`[Usage] ${connection.provider}: failed to release 429 lock: ${error.message}`);
       }

@@ -149,10 +149,11 @@ export function getModelLockKey(model) {
  * Reads flat field `modelLock_${model}` (or `modelLock___all` when model=null).
  */
 export function isModelLockActive(connection, model) {
-  const key = getModelLockKey(model);
-  const expiry = connection[key] || connection[MODEL_LOCK_ALL];
-  if (!expiry) return false;
-  return new Date(expiry).getTime() > Date.now();
+  return getModelLockUntil(connection, model) > Date.now();
+}
+
+export function getModelLockUntil(connection, model) {
+  return Math.max(Date.parse(connection[getModelLockKey(model)]) || 0, Date.parse(connection[MODEL_LOCK_ALL]) || 0);
 }
 
 /**
@@ -166,7 +167,7 @@ export function getEarliestModelLockUntil(connection) {
   for (const [key, val] of Object.entries(connection)) {
     if (!key.startsWith(MODEL_LOCK_PREFIX) || !val) continue;
     const t = new Date(val).getTime();
-    if (t <= now) continue;
+    if (!(t > now)) continue;
     if (!earliest || t < earliest) earliest = t;
   }
   return earliest ? new Date(earliest).toISOString() : null;
@@ -175,9 +176,9 @@ export function getEarliestModelLockUntil(connection) {
 /**
  * Build update object to set a model lock on a connection.
  */
-export function buildModelLockUpdate(model, cooldownMs) {
+export function buildModelLockUpdate(model, cooldownMs, now = Date.now()) {
   const key = getModelLockKey(model);
-  return { [key]: new Date(Date.now() + cooldownMs).toISOString() };
+  return { [key]: new Date(now + cooldownMs).toISOString() };
 }
 
 /**

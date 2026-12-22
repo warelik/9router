@@ -134,7 +134,7 @@ export async function getCodexUsage(accessToken, proxyOptions = null) {
 
     return {
       plan: data.plan_type || data.summary?.plan || "unknown",
-      limitReached: getCodexRateLimitBody(normalRateLimit)?.limit_reached || false,
+      limitReached: getCodexRateLimitBody(normalRateLimit)?.limit_reached ?? null,
       reviewLimitReached: getCodexRateLimitBody(reviewRateLimit)?.limit_reached || false,
       sparkLimitReached: getCodexRateLimitBody(sparkRateLimit)?.limit_reached || false,
       resetCredits: { availableCount: availableResetCredits },
