@@ -1,0 +1,62 @@
+From 01bbf1a49e72c62b69b0a22a4ec62c23ca8060ed Mon Sep 17 00:00:00 2001
+From: downstream <downstream@local>
+Date: Tue, 22 Dec 2026 12:32:48 +0000
+Subject: [PATCH] Keep connection settings on duplicate Codex sign-in
+
+---
+ src/lib/db/repos/connectionsRepo.js   |  6 +++++-
+ tests/unit/codex-reauth-state.test.js | 24 ++++++++++++++++++++++++
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/src/lib/db/repos/connectionsRepo.js b/src/lib/db/repos/connectionsRepo.js
+index 81dfeb9..7630f3f 100644
+--- a/src/lib/db/repos/connectionsRepo.js
++++ b/src/lib/db/repos/connectionsRepo.js
+@@ -283,7 +283,11 @@ export async function createProviderConnection(data) {
+         err.existingName = existing.name;
+         throw err;
+       }
+-      const normalized = resetHealthStateOnActivation(existing, data);
++      const normalized = { ...resetHealthStateOnActivation(existing, data) };
++      if (existing.provider === "codex" && data.authType === "oauth") {
++        normalized.providerSpecificData = { ...existing.providerSpecificData, ...normalized.providerSpecificData };
++        for (const key of ["name", "priority", "isActive", "globalPriority", "defaultModel"]) normalized[key] = existing[key];
++      }
+       const merged = { ...existing, ...normalized, updatedAt: now };
+       if (catalogSourceChanged(existing, merged)) clearUnusedCatalog(db, existing.provider, existing.id);
+       upsert(db, merged);
+diff --git a/tests/unit/codex-reauth-state.test.js b/tests/unit/codex-reauth-state.test.js
+index 973f4bf..3269ecb 100644
+--- a/tests/unit/codex-reauth-state.test.js
++++ b/tests/unit/codex-reauth-state.test.js
+@@ -174,6 +174,30 @@ describe("persisted Codex reauthorization state", () => {
+     expect(fetchMock).toHaveBeenCalledTimes(1);
+   });
+ 
++  it("keeps settings on duplicate Codex sign-in without sharing them across workspaces", async () => {
++    const settings = { name: "Custom account", priority: 3, isActive: false, globalPriority: 4, defaultModel: "fixture-model" };
++    const account = await seed({
++      ...settings,
++      providerSpecificData: { chatgptAccountId: "fixture-account", proxyPoolId: "fixture-proxy", planType: "plus" },
++    });
++    const login = {
++      name: "Provider name", priority: 1, isActive: true,
++      accessToken: "access-relogin", refreshToken: "refresh-relogin", testStatus: "active",
++      providerSpecificData: { chatgptAccountId: "fixture-account", planType: "pro" },
++    };
++    const relogged = await seed(login);
++    expect(relogged.id).toBe(account.id);
++    expect(await db.getProviderConnectionById(account.id)).toMatchObject({
++      ...settings, accessToken: login.accessToken, refreshToken: login.refreshToken,
++      providerSpecificData: { chatgptAccountId: "fixture-account", proxyPoolId: "fixture-proxy", planType: "pro" },
++    });
++    const other = await seed({ providerSpecificData: { chatgptAccountId: "other-workspace", planType: "team" } });
++    expect(other.id).not.toBe(account.id);
++    expect(other.isActive).toBe(true);
++    expect(other.name).not.toBe(settings.name);
++    expect(other.providerSpecificData).not.toHaveProperty("proxyPoolId");
++  });
++
+   it("uses current account binding and retains resolved proxy fields for a stale request", async () => {
+     const account = await seed();
+     const caller = {

@@ -1,0 +1,933 @@
+From c69cb753999f83de7078d3b620b379cfc47cd1eb Mon Sep 17 00:00:00 2001
+From: downstream <downstream@local>
+Date: Tue, 22 Dec 2026 12:49:05 +0000
+Subject: [PATCH] Keep Codex route deadlines through quota checks and
+ concurrent completions
+
+---
+ open-sse/executors/codex.js                 |  47 +++---
+ open-sse/services/accountFallback.js        |  15 +-
+ open-sse/services/combo.js                  |   2 +-
+ open-sse/services/usage/codex.js            |   2 +-
+ src/app/api/usage/[connectionId]/route.js   |   3 +-
+ src/lib/db/repos/connectionsRepo.js         |  48 ++++++-
+ src/sse/handlers/chat.js                    |  14 +-
+ src/sse/services/auth.js                    |  83 ++++++++---
+ src/sse/services/codexQuotaRecovery.js      |  14 +-
+ src/sse/services/codexReauth.js             |  23 +++
+ tests/unit/codex-quota-recovery.test.js     |  52 ++++++-
+ tests/unit/codex-route-limits.test.js       | 151 ++++++++++++++++++++
+ tests/unit/combo-hold-production.test.js    |  58 +++++++-
+ tests/unit/usage-release-rate-limit.test.js |   2 +
+ 14 files changed, 445 insertions(+), 69 deletions(-)
+ create mode 100644 tests/unit/codex-route-limits.test.js
+
+diff --git a/open-sse/executors/codex.js b/open-sse/executors/codex.js
+index 3363cdb..8c35d9f 100644
+--- a/open-sse/executors/codex.js
++++ b/open-sse/executors/codex.js
+@@ -646,29 +646,32 @@ export class CodexExecutor extends BaseExecutor {
+     return { matched: null, message: null, accountFallback: false, startupOverload: false, status: null, replacementBody };
+   }
+ 
+-  // Parse Codex usage_limit_reached to extract precise resetsAtMs; fallback to default otherwise
+   parseError(response, bodyText) {
+-    if (response.status === 429 && bodyText) {
+-      try {
+-        const json = JSON.parse(bodyText);
+-        const err = json?.error;
+-        if (err?.type === "usage_limit_reached") {
+-          const now = Date.now();
+-          let resetsAtMs = null;
+-          if (typeof err.resets_at === "number" && err.resets_at > 0) {
+-            const ms = err.resets_at * 1000;
+-            if (ms > now) resetsAtMs = ms;
+-          }
+-          if (!resetsAtMs && typeof err.resets_in_seconds === "number" && err.resets_in_seconds > 0) {
+-            resetsAtMs = now + err.resets_in_seconds * 1000;
+-          }
+-          if (resetsAtMs) {
+-            return { status: 429, message: err.message || bodyText, resetsAtMs };
+-          }
+-        }
+-      } catch { /* fall through to default */ }
+-    }
+-    return super.parseError(response, bodyText);
++    const fallback = super.parseError(response, bodyText);
++    if (response.status !== 429) return fallback;
++    const now = Date.now();
++    const valid = ms => Number.isFinite(ms) && ms > now && ms <= 8.64e15;
++    const header = response.headers?.get("retry-after")?.trim() || "";
++    const headerDate = Date.parse(header);
++    const headerReset = /^\d+$/.test(header)
++      ? now + Number(header) * 1000
++      : Number.isFinite(headerDate) && new Date(headerDate).toUTCString() === header ? headerDate : NaN;
++    let err;
++    try { err = JSON.parse(bodyText)?.error; } catch { /* Retry-After still applies. */ }
++    const routeLimited = err?.type === "route_rate_limit_exceeded" || err?.code === "route_rate_limit_exceeded";
++    const usageLimited = err?.type === "usage_limit_reached" || err?.code === "usage_limit_reached";
++    const absolute = typeof err?.resets_at === "number" ? err.resets_at * 1000 : NaN;
++    const relative = typeof err?.resets_in_seconds === "number" ? now + err.resets_in_seconds * 1000 : NaN;
++    const bodyReset = routeLimited || usageLimited ? (valid(absolute) ? absolute : relative) : NaN;
++    const resetsAtMs = Math.max(valid(headerReset) ? headerReset : 0, valid(bodyReset) ? bodyReset : 0);
++    const message = typeof err?.message === "string" && err.message ? err.message : fallback.message;
++    return {
++      ...fallback,
++      message: routeLimited && !/route_rate_limit_exceeded/i.test(message || "")
++        ? `route_rate_limit_exceeded: ${message || "Too many requests"}`
++        : message,
++      ...(resetsAtMs && { resetsAtMs }),
++    };
+   }
+ 
+   /**
+diff --git a/open-sse/services/accountFallback.js b/open-sse/services/accountFallback.js
+index d9a0c3b..b60e7c0 100644
+--- a/open-sse/services/accountFallback.js
++++ b/open-sse/services/accountFallback.js
+@@ -149,10 +149,11 @@ export function getModelLockKey(model) {
+  * Reads flat field `modelLock_${model}` (or `modelLock___all` when model=null).
+  */
+ export function isModelLockActive(connection, model) {
+-  const key = getModelLockKey(model);
+-  const expiry = connection[key] || connection[MODEL_LOCK_ALL];
+-  if (!expiry) return false;
+-  return new Date(expiry).getTime() > Date.now();
++  return getModelLockUntil(connection, model) > Date.now();
++}
++
++export function getModelLockUntil(connection, model) {
++  return Math.max(Date.parse(connection[getModelLockKey(model)]) || 0, Date.parse(connection[MODEL_LOCK_ALL]) || 0);
+ }
+ 
+ /**
+@@ -166,7 +167,7 @@ export function getEarliestModelLockUntil(connection) {
+   for (const [key, val] of Object.entries(connection)) {
+     if (!key.startsWith(MODEL_LOCK_PREFIX) || !val) continue;
+     const t = new Date(val).getTime();
+-    if (t <= now) continue;
++    if (!(t > now)) continue;
+     if (!earliest || t < earliest) earliest = t;
+   }
+   return earliest ? new Date(earliest).toISOString() : null;
+@@ -175,9 +176,9 @@ export function getEarliestModelLockUntil(connection) {
+ /**
+  * Build update object to set a model lock on a connection.
+  */
+-export function buildModelLockUpdate(model, cooldownMs) {
++export function buildModelLockUpdate(model, cooldownMs, now = Date.now()) {
+   const key = getModelLockKey(model);
+-  return { [key]: new Date(Date.now() + cooldownMs).toISOString() };
++  return { [key]: new Date(now + cooldownMs).toISOString() };
+ }
+ 
+ /**
+diff --git a/open-sse/services/combo.js b/open-sse/services/combo.js
+index 47541f8..e3c90a4 100644
+--- a/open-sse/services/combo.js
++++ b/open-sse/services/combo.js
+@@ -750,7 +750,7 @@ export async function handleComboChat({
+   let status = allDisabled ? 503 : (lastStatus || (skippedEmptyStream ? 502 : 503));
+   // The wait deadline was configured and has now expired: report the router's
+   // own 502 rather than relaying an upstream 429/503 to the client.
+-  if (holdDeadlineAt && (status === 429 || status === 503)) status = 502;
++  if (holdDeadlineAt && Date.now() >= holdDeadlineAt && (status === 429 || status === 503)) status = 502;
+   const msg = lastError || lastEmptyError || "All combo models unavailable";
+ 
+   const now = Date.now();
+diff --git a/open-sse/services/usage/codex.js b/open-sse/services/usage/codex.js
+index 9dd8a9f..a8f3c30 100644
+--- a/open-sse/services/usage/codex.js
++++ b/open-sse/services/usage/codex.js
+@@ -134,7 +134,7 @@ export async function getCodexUsage(accessToken, proxyOptions = null) {
+ 
+     return {
+       plan: data.plan_type || data.summary?.plan || "unknown",
+-      limitReached: getCodexRateLimitBody(normalRateLimit)?.limit_reached || false,
++      limitReached: getCodexRateLimitBody(normalRateLimit)?.limit_reached ?? null,
+       reviewLimitReached: getCodexRateLimitBody(reviewRateLimit)?.limit_reached || false,
+       sparkLimitReached: getCodexRateLimitBody(sparkRateLimit)?.limit_reached || false,
+       resetCredits: { availableCount: availableResetCredits },
+diff --git a/src/app/api/usage/[connectionId]/route.js b/src/app/api/usage/[connectionId]/route.js
+index 0db2bb1..eb12458 100644
+--- a/src/app/api/usage/[connectionId]/route.js
++++ b/src/app/api/usage/[connectionId]/route.js
+@@ -195,6 +195,7 @@ export async function GET(request, { params }) {
+     const isRateLimited = Number(connection.errorCode) === 429;
+     const readOptions = { force: force || isRateLimited };
+     const readStartedAt = Date.now();
++    const expectedHealth = connection.provider === "codex" ? connection : null;
+ 
+     // Fetch usage from provider API
+     let usage = await getUsageForProvider(connection, proxyOptions, readOptions);
+@@ -218,7 +219,7 @@ export async function GET(request, { params }) {
+ 
+     if (isRateLimited) {
+       try {
+-        await releaseRateLimitFromUsage(connection.id, usage, readStartedAt);
++        await releaseRateLimitFromUsage(connection.id, usage, readStartedAt, ...(expectedHealth ? [expectedHealth] : []));
+       } catch (error) {
+         console.warn(`[Usage] ${connection.provider}: failed to release 429 lock: ${error.message}`);
+       }
+diff --git a/src/lib/db/repos/connectionsRepo.js b/src/lib/db/repos/connectionsRepo.js
+index 7630f3f..348503e 100644
+--- a/src/lib/db/repos/connectionsRepo.js
++++ b/src/lib/db/repos/connectionsRepo.js
+@@ -1,6 +1,7 @@
+ import { v4 as uuidv4 } from "uuid";
+ import { getAdapter } from "../driver.js";
+ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
++import { CODEX_LOCK_STATUS_PREFIX, CODEX_ROUTE_LOCK_PREFIX, getCodexRouteLocks, hasCodexRouteLock } from "../../../sse/services/codexReauth.js";
+ 
+ const CATALOG_SCOPE = "providerModels";
+ 
+@@ -91,7 +92,8 @@ function resetHealthStateOnActivation(existing, patch) {
+   };
+ 
+   for (const key of Object.keys(existing || {})) {
+-    if (key.startsWith(MODEL_LOCK_PREFIX)) normalized[key] = null;
++    if (key.startsWith(MODEL_LOCK_PREFIX) || (existing.provider === "codex" &&
++      (key.startsWith(CODEX_ROUTE_LOCK_PREFIX) || key.startsWith(CODEX_LOCK_STATUS_PREFIX)))) normalized[key] = null;
+   }
+ 
+   // Both OAuth reconnection and a duplicate sign-in activate the row inside this transaction.
+@@ -340,7 +342,7 @@ export async function createProviderConnection(data) {
+ }
+ 
+ // Critical: OAuth refresh token race — atomic merge inside transaction
+-export async function updateProviderConnection(id, data, expectedCredentials = null) {
++export async function updateProviderConnection(id, data, expectedCredentials = null, expectedHealth = null) {
+   const db = await getAdapter();
+   let result;
+   let resync = false;
+@@ -355,8 +357,48 @@ export async function updateProviderConnection(id, data, expectedCredentials = n
+       result = null;
+       return;
+     }
++    const now = Date.now();
++    if (expectedHealth && (existing.provider !== "codex" ||
++      existing.lastErrorAt !== expectedHealth.lastErrorAt || existing.errorCode !== expectedHealth.errorCode ||
++      [...Object.keys(existing), ...Object.keys(expectedHealth)].some(key =>
++        (key.startsWith(MODEL_LOCK_PREFIX) || key.startsWith(CODEX_ROUTE_LOCK_PREFIX) || key.startsWith(CODEX_LOCK_STATUS_PREFIX)) &&
++        (existing[key] ?? null) !== (expectedHealth[key] ?? null)) ||
++      (data.testStatus === "active" && hasCodexRouteLock(existing, now)))) {
++      result = null;
++      return;
++    }
+     const normalized = resetHealthStateOnActivation(existing, data);
+-    const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };
++    const merged = { ...existing, ...normalized, updatedAt: new Date(now).toISOString() };
++    if (existing.provider === "codex") {
++      if (data.testStatus === "unavailable") {
++        const routeLocks = new Set(getCodexRouteLocks(existing, now));
++        for (const key of Object.keys(merged)) {
++          if (!key.startsWith(MODEL_LOCK_PREFIX)) continue;
++          const marker = CODEX_ROUTE_LOCK_PREFIX + key;
++          const statusKey = CODEX_LOCK_STATUS_PREFIX + key;
++          if ((Number(data.errorCode) === 429 || Number(existing[statusKey] ?? existing.errorCode) === 429 || routeLocks.has(key)) &&
++              Date.parse(existing[key]) > (Date.parse(merged[key]) || 0) && Date.parse(existing[key]) > now) {
++            merged[key] = existing[key];
++            merged[statusKey] = existing[statusKey] ?? existing.errorCode;
++          }
++          const previousRoute = routeLocks.has(key) ? Date.parse(existing[marker] || existing[key]) : 0;
++          const routeUntil = Math.max(previousRoute, Date.parse(data[marker]) || 0);
++          if (routeUntil > now) {
++            merged[marker] = new Date(routeUntil).toISOString();
++            merged.codexRouteLocksTracked = true;
++          }
++        }
++      }
++      for (const key of Object.keys(merged)) {
++        if (key.startsWith(CODEX_ROUTE_LOCK_PREFIX) &&
++            (!(Date.parse(merged[key]) > now) || !(Date.parse(merged[key.slice(CODEX_ROUTE_LOCK_PREFIX.length)]) > now))) {
++          delete merged[key];
++        }
++        if (key.startsWith(CODEX_LOCK_STATUS_PREFIX) && !(Date.parse(merged[key.slice(CODEX_LOCK_STATUS_PREFIX.length)]) > now)) {
++          delete merged[key];
++        }
++      }
++    }
+     upsert(db, merged);
+     const changed = catalogSourceChanged(existing, merged);
+     if (changed) clearUnusedCatalog(db, existing.provider, id);
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index 251abde..59a4d8a 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -453,6 +453,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+       requestedModel: requestedModel || model,
+       ...(provider === "codex" && { reportReauth: true }),
+     });
++    if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
+     if (provider === "codex" && credentials?.codexReauthRequired && !credentials.connectionId) {
+       return errorResponseForClient(HTTP_STATUS.UNAUTHORIZED, CODEX_REAUTH_MESSAGE, options);
+     }
+@@ -466,7 +467,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+         && (!credentials.lastErrorCode || ACCOUNT_WAITABLE_STATUSES.has(Number(credentials.lastErrorCode)));
+       const unlockInsideDeadline = !Number.isFinite(retryAfterMs) || retryAfterMs <= accountWaitDeadlineAt;
+       const canWait = accountWaitDeadlineAt && now < accountWaitDeadlineAt && !request?.signal?.aborted
+-        && unlockInsideDeadline && (lockedByWaitableError || hasRetryableExcludedAccount);
++        && unlockInsideDeadline && (lockedByWaitableError || (provider !== "codex" && hasRetryableExcludedAccount));
+       if (canWait) {
+         const targetMs = Number.isFinite(retryAfterMs) ? retryAfterMs : now + 1000;
+         const waitMs = Math.min(Math.max(targetMs - now, 250), accountWaitDeadlineAt - now);
+@@ -474,7 +475,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+           waitedForAccount = true;
+           log.info("CHAT", `[${provider}/${model}] waiting ${Math.round(waitMs)}ms for a free account (${Math.round((accountWaitDeadlineAt - now) / 1000)}s left)`);
+           await sleepAbortable(waitMs, request?.signal);
+-          if (!request?.signal?.aborted && Date.now() < accountWaitDeadlineAt) {
++          if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
++          if (Date.now() < accountWaitDeadlineAt) {
+             for (const id of retryableConnectionIds) excludeConnectionIds.delete(id);
+             continue;
+           }
+@@ -482,10 +484,11 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+       }
+ 
+       if (lastNativeResponse) return lastNativeResponse;
+-      const waitExpired = waitedForAccount && accountWaitDeadlineAt && Date.now() >= accountWaitDeadlineAt;
++      const waitExpired = (provider === "codex" || waitedForAccount) && accountWaitDeadlineAt && Date.now() >= accountWaitDeadlineAt;
+       if (credentials?.allRateLimited) {
+-        const errorMsg = lastError || credentials.lastError || "Unavailable";
+-        const status = waitExpired ? HTTP_STATUS.BAD_GATEWAY : HTTP_STATUS.SERVICE_UNAVAILABLE;
++        const errorMsg = (provider === "codex" ? credentials.lastError || lastError : lastError || credentials.lastError) || "Unavailable";
++        const codex429 = provider === "codex" && Number(credentials.lastErrorCode) === HTTP_STATUS.RATE_LIMITED;
++        const status = waitExpired ? HTTP_STATUS.BAD_GATEWAY : codex429 ? HTTP_STATUS.RATE_LIMITED : HTTP_STATUS.SERVICE_UNAVAILABLE;
+         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+         const response = unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
+         const projected = await responseErrorForClient(response, options);
+@@ -527,6 +530,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+     const { active, presets } = chatSettings.customPromptConfig || {};
+     const promptPreset = chatSettings.customPromptEnabled && presets?.find(p => p.name === active);
+     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
++    if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
+     const result = await handleChatCore({
+       body: { ...body, model: `${provider}/${model}` },
+       modelInfo: { provider, model },
+diff --git a/src/sse/services/auth.js b/src/sse/services/auth.js
+index 4371d4d..3261a04 100644
+--- a/src/sse/services/auth.js
++++ b/src/sse/services/auth.js
+@@ -1,14 +1,14 @@
+ import { getProviderConnections, getProviderConnectionById, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
+ import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
+-import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, MODEL_LOCK_PREFIX, MODEL_LOCK_ALL } from "open-sse/services/accountFallback.js";
+-import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
++import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, getModelLockKey, getModelLockUntil, MODEL_LOCK_PREFIX, MODEL_LOCK_ALL } from "open-sse/services/accountFallback.js";
++import { ACCOUNT_WAITABLE_STATUSES, MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+ import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
+ import { ACCOUNT_START_LIMIT_PER_MIN } from "open-sse/config/runtimeConfig.js";
+ import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
+ import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
+ import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
+ import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
+-import { isCodexAccessBlocked } from "./codexReauth.js";
++import { CODEX_LOCK_STATUS_PREFIX, CODEX_ROUTE_LOCK_PREFIX, getCodexRouteLocks, hasNonQuotaLock, isCodexAccessBlocked, isCodexRouteError } from "./codexReauth.js";
+ import * as log from "../utils/logger.js";
+ 
+ // Providers whose usage endpoint can prove an upstream rate limit was reset early.
+@@ -84,6 +84,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
+   }
+ 
+   // Every account is locked: wait for the probe, then select again.
++  if (providerId === "codex" && credentials.skipQuotaRecovery) return credentials;
+   if (!await recoverRateLimitLocks(providerId, model)) return credentials;
+   return selectProviderCredentials(provider, excludeConnectionIds, model, options);
+ }
+@@ -155,6 +156,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+ 
+     // Filter out model-locked, excluded, start-saturated, and Antigravity quota-exhausted connections.
+     const selectionNow = Date.now();
++    const modelEnabled = c => {
++      const enabled = c.providerSpecificData?.enabledModels;
++      return providerId !== "codex" || !Array.isArray(enabled) || !enabled.length || !requestedModel || enabled.includes(requestedModel);
++    };
+     const routingConnections = providerId === "codex"
+       ? connections.filter(c => !isCodexAccessBlocked(c, selectionNow))
+       : connections;
+@@ -167,8 +172,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+         if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
+       }
+       if (accountStartSaturatedUntil(c.id, selectionNow)) return false;
+-      const enabled = c.providerSpecificData?.enabledModels;
+-      if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
++      if (!modelEnabled(c)) return false;
+       // Antigravity: skip if live quota exhausted for this model
+       if (isAntigravity && model && antigravityQuotaCache) {
+         const connQuotas = antigravityQuotaCache.get(c.id);
+@@ -195,6 +199,39 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+     if (availableConnections.length === 0) {
+       // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
+       if (routingConnections.length === 0) return options?.reportReauth ? { codexReauthRequired: true } : null;
++      if (providerId === "codex") {
++        let earliest = null;
++        let permanent = null;
++        let recoverable = false;
++        const modelLock = getModelLockKey(model);
++        for (const c of routingConnections) {
++          if (!modelEnabled(c)) continue;
++          const lockUntil = getModelLockUntil(c, model);
++          if (lockUntil > selectionNow && Number(c.errorCode) === 429 && !hasNonQuotaLock(c, selectionNow)) recoverable = true;
++          const routeLocks = getCodexRouteLocks(c, selectionNow);
++          const locks = [...new Set([modelLock, MODEL_LOCK_ALL])]
++            .map(key => ({ until: Date.parse(c[key]), status: routeLocks.includes(key) ? 429 : c[CODEX_LOCK_STATUS_PREFIX + key] ?? c.errorCode }))
++            .filter(lock => lock.until > selectionNow);
++          const permanentLock = locks.find(lock => lock.status && !ACCOUNT_WAITABLE_STATUSES.has(Number(lock.status)));
++          const status = permanentLock?.status ?? locks.find(lock => lock.until === lockUntil)?.status ?? null;
++          const waitable = !permanentLock;
++          if (excludeSet.has(c.id) && !(lockUntil > selectionNow && status && waitable)) continue;
++          const until = Math.max(lockUntil, accountStartSaturatedUntil(c.id, selectionNow) || 0);
++          if (!(until > selectionNow)) continue;
++          const candidate = { c, until, status };
++          if (waitable && (!earliest || until < earliest.until)) earliest = candidate;
++          if (!waitable && (!permanent || until < permanent.until)) permanent = candidate;
++        }
++        const candidate = earliest || permanent;
++        if (!candidate) return null;
++        const retryAfter = new Date(candidate.until).toISOString();
++        return {
++          allRateLimited: true, retryAfter, retryAfterHuman: formatRetryAfter(retryAfter),
++          lastError: candidate.status && Number(candidate.status) === Number(candidate.c.errorCode) ? candidate.c.lastError || null : null,
++          lastErrorCode: candidate.status,
++          ...(!recoverable && { skipQuotaRecovery: true }),
++        };
++      }
+       const lockedConns = routingConnections.filter(c => isModelLockActive(c, model));
+       const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
+       // Start-saturated accounts also free up with time; their slot expiry is
+@@ -348,6 +385,8 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
+   const connections = await getProviderConnections({ provider });
+   const conn = connections.find(c => c.id === connectionId);
+   const backoffLevel = conn?.backoffLevel || 0;
++  const providerId = resolveProviderId(provider || conn?.provider);
++  const now = Date.now();
+ 
+   // GitHub premium-request exhaustion is account-wide until the next UTC month.
+   const githubResetAtMs = githubMonthlyResetMs(status, errorText, provider);
+@@ -358,25 +397,29 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
+     shouldFallback = true;
+     cooldownMs = githubResetAtMs - Date.now();
+     newBackoffLevel = 0;
+-  } else if (resetsAtMs && resetsAtMs > Date.now()) {
++  } else if (Number.isFinite(resetsAtMs) && resetsAtMs > now && resetsAtMs <= 8.64e15) {
+     shouldFallback = true;
+     // Antigravity quota API and Anthropic's unified 5h/7d windows provide an
+     // exact reset. Do not truncate those to the generic 30-minute cap.
+-    const providerId = resolveProviderId(provider);
+-    cooldownMs = providerId === "antigravity" || providerId === "claude"
+-      ? resetsAtMs - Date.now()
+-      : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
++    cooldownMs = providerId === "antigravity" || providerId === "claude" || providerId === "codex"
++      ? resetsAtMs - now
++      : Math.min(resetsAtMs - now, MAX_RATE_LIMIT_COOLDOWN_MS);
+     newBackoffLevel = 0;
+   } else {
+-    ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));
++    ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel, providerId));
+   }
+   if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
+ 
+   const reason = typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error";
+-  const lockUpdate = buildModelLockUpdate(githubResetAtMs ? null : model, cooldownMs);
++  const lockUpdate = buildModelLockUpdate(githubResetAtMs ? null : model, cooldownMs, now);
++  const lockKey = Object.keys(lockUpdate)[0];
+ 
+   await updateProviderConnection(connectionId, {
+     ...lockUpdate,
++    ...(providerId === "codex" && { [CODEX_LOCK_STATUS_PREFIX + lockKey]: status }),
++    ...(providerId === "codex" && status === 429 && {
++      [CODEX_ROUTE_LOCK_PREFIX + lockKey]: isCodexRouteError(errorText) ? lockUpdate[lockKey] : null,
++    }),
+     testStatus: "unavailable",
+     lastError: reason,
+     errorCode: status,
+@@ -384,7 +427,6 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
+     backoffLevel: newBackoffLevel ?? backoffLevel
+   });
+ 
+-  const lockKey = Object.keys(lockUpdate)[0];
+   const connName = conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8);
+   log.warn("AUTH", `${connName} locked ${lockKey} for ${Math.round(cooldownMs / 1000)}s [${status}]`);
+ 
+@@ -407,6 +449,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
+ export async function clearAccountError(connectionId, currentConnection, model = null) {
+   if (!connectionId || connectionId === "noauth") return;
+   const conn = currentConnection._connection || currentConnection;
++  const isCodex = conn.provider === "codex";
+   const now = Date.now();
+   const allLockKeys = Object.keys(conn).filter(k => k.startsWith("modelLock_"));
+ 
+@@ -414,8 +457,7 @@ export async function clearAccountError(connectionId, currentConnection, model =
+ 
+   // Keys to clear: current model's lock + all expired locks
+   const keysToClear = allLockKeys.filter(k => {
+-    if (model && k === `modelLock_${model}`) return true; // succeeded model
+-    if (model && k === "modelLock___all") return true;    // account-level lock
++    if (!isCodex && model && (k === `modelLock_${model}` || k === MODEL_LOCK_ALL)) return true;
+     const expiry = conn[k];
+     return expiry && new Date(expiry).getTime() <= now;   // expired
+   });
+@@ -442,7 +484,9 @@ export async function clearAccountError(connectionId, currentConnection, model =
+     });
+   }
+ 
+-  await updateProviderConnection(connectionId, clearObj);
++  if (Object.keys(clearObj).length) {
++    await updateProviderConnection(connectionId, clearObj, ...(isCodex ? [null, conn] : []));
++  }
+ }
+ 
+ const RATE_LIMIT_STATUS = 429;
+@@ -480,7 +524,7 @@ function isLockReleasedByUsage(provider, usage, lockKey) {
+  * @param {number} readStartedAt - ms timestamp taken before the usage read
+  * @returns {Promise<boolean>} true when the account was unlocked
+  */
+-export async function releaseRateLimitFromUsage(connectionId, usage, readStartedAt) {
++export async function releaseRateLimitFromUsage(connectionId, usage, readStartedAt, expectedHealth = null) {
+   if (!usage?.quotas || usage.message) return false;
+   // Re-read: a fresh 429 may have landed while usage was in flight.
+   const conn = await getProviderConnectionById(connectionId);
+@@ -488,6 +532,8 @@ export async function releaseRateLimitFromUsage(connectionId, usage, readStarted
+   if (new Date(conn.lastErrorAt).getTime() > readStartedAt) return false;
+ 
+   const now = Date.now();
++  const isCodex = conn.provider === "codex";
++  if (isCodex && hasNonQuotaLock(conn, now)) return false;
+   const lockKeys = Object.keys(conn).filter((k) => k.startsWith(MODEL_LOCK_PREFIX) && conn[k]);
+   const activeLocks = lockKeys.filter((k) => new Date(conn[k]).getTime() > now);
+   let released;
+@@ -507,7 +553,8 @@ export async function releaseRateLimitFromUsage(connectionId, usage, readStarted
+   if (released.length === activeLocks.length) {
+     Object.assign(update, { testStatus: "active", lastError: null, errorCode: null, lastErrorAt: null, backoffLevel: 0 });
+   }
+-  await updateProviderConnection(conn.id, update);
++  const saved = await updateProviderConnection(conn.id, update, ...(isCodex ? [null, expectedHealth || conn] : []));
++  if (isCodex && !saved) return false;
+   log.info("AUTH", `${conn.provider} | usage shows quota available, released ${released.length || "stale"} 429 lock(s) for ${conn.id?.slice(0, 8)}`);
+   return true;
+ }
+diff --git a/src/sse/services/codexQuotaRecovery.js b/src/sse/services/codexQuotaRecovery.js
+index 9ab20e0..191665c 100644
+--- a/src/sse/services/codexQuotaRecovery.js
++++ b/src/sse/services/codexQuotaRecovery.js
+@@ -14,7 +14,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+ import { isModelLockActive, buildClearModelLocksUpdate } from "open-sse/services/accountFallback.js";
+ import { getCodexUsage } from "open-sse/services/usage.js";
+ import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
+-import { isCodexAccessBlocked } from "./codexReauth.js";
++import { hasNonQuotaLock, isCodexAccessBlocked } from "./codexReauth.js";
+ import * as log from "../utils/logger.js";
+ 
+ // A genuinely limited account keeps failing requests, so cap the probes at one
+@@ -28,7 +28,7 @@ function buildProxyOptions(config) {
+     connectionProxyUrl: config.connectionProxyUrl || "",
+     connectionNoProxy: config.connectionNoProxy || "",
+     vercelRelayUrl: config.vercelRelayUrl || "",
+-    strictProxy: false,
++    strictProxy: config.strictProxy === true,
+   };
+ }
+ 
+@@ -44,17 +44,18 @@ async function probeConnection(conn) {
+     } catch (refreshError) {
+       log.debug("AUTH", `codex | refresh before usage probe failed: ${refreshError.message}`);
+     }
+-    if (!connection.accessToken || isCodexAccessBlocked(connection)) return false;
++    if (!connection.accessToken || isCodexAccessBlocked(connection) || hasNonQuotaLock(connection)) return false;
+ 
+     const usage = await getCodexUsage(connection.accessToken, proxyOptions);
+     // A non-OK usage response carries a message, not limitReached. Treat any
+     // answer other than an explicit "not limited" as a reason to keep the lock.
+     if (usage?.limitReached !== false) return false;
+ 
+-    await updateProviderConnection(connection.id, {
++    const updated = await updateProviderConnection(connection.id, {
+       testStatus: "active",
+       ...buildClearModelLocksUpdate(connection),
+-    });
++    }, null, conn);
++    if (!updated) return false;
+     log.info("AUTH", `codex | upstream usage reset detected, cleared locks for ${connection.id?.slice(0, 8)}`);
+     return true;
+   } catch (error) {
+@@ -80,7 +81,8 @@ export async function recoverCodexRateLimitLocks(providerId, model) {
+     }
+ 
+     const locked = connections.filter((conn) =>
+-      !isCodexAccessBlocked(conn, now) && isModelLockActive(conn, model) && Number(conn.errorCode) === 429
++      !isCodexAccessBlocked(conn, now) && !hasNonQuotaLock(conn, now) &&
++      isModelLockActive(conn, model) && Number(conn.errorCode) === 429
+     );
+     if (locked.length === 0) return false;
+ 
+diff --git a/src/sse/services/codexReauth.js b/src/sse/services/codexReauth.js
+index 45585b0..58543a0 100644
+--- a/src/sse/services/codexReauth.js
++++ b/src/sse/services/codexReauth.js
+@@ -1,4 +1,27 @@
++import { MODEL_LOCK_PREFIX } from "open-sse/services/accountFallback.js";
++
+ export const CODEX_REAUTH_MESSAGE = "Codex connection requires sign-in again.";
++export const CODEX_ROUTE_LOCK_PREFIX = "codexRouteUntil:";
++export const CODEX_LOCK_STATUS_PREFIX = "codexLockStatus:";
++export const isCodexRouteError = error => /route_rate_limit_exceeded/i.test(String(error));
++
++export function getCodexRouteLocks(conn, now = Date.now()) {
++  const keys = Object.keys(conn);
++  const hasMarkers = keys.some(key => key.startsWith(CODEX_ROUTE_LOCK_PREFIX));
++  const legacy = !conn.codexRouteLocksTracked && !hasMarkers && isCodexRouteError(conn.lastError);
++  return keys.filter(key => key.startsWith(MODEL_LOCK_PREFIX) && Date.parse(conn[key]) > now &&
++    (legacy || Date.parse(conn[CODEX_ROUTE_LOCK_PREFIX + key]) > now));
++}
++
++export function hasCodexRouteLock(conn, now = Date.now()) {
++  return getCodexRouteLocks(conn, now).length > 0;
++}
++
++export function hasNonQuotaLock(conn, now = Date.now()) {
++  return hasCodexRouteLock(conn, now) || Object.keys(conn).some(key =>
++    key.startsWith(MODEL_LOCK_PREFIX) && Date.parse(conn[key]) > now &&
++    Number(conn[CODEX_LOCK_STATUS_PREFIX + key] ?? conn.errorCode) !== 429);
++}
+ 
+ export function isCodexAccessBlocked(credentials, now = Date.now()) {
+   return credentials.codexReauthRequired === true && (
+diff --git a/tests/unit/codex-quota-recovery.test.js b/tests/unit/codex-quota-recovery.test.js
+index 79f4254..d78a578 100644
+--- a/tests/unit/codex-quota-recovery.test.js
++++ b/tests/unit/codex-quota-recovery.test.js
+@@ -76,22 +76,68 @@ beforeEach(() => {
+   mocks.resolveConnectionProxyConfig.mockResolvedValue({});
+   mocks.getSettings.mockResolvedValue({ providerStrategies: {} });
+   mocks.refreshAndUpdateCredentials.mockImplementation(async (connection) => ({ connection, refreshed: false }));
++  mocks.updateProviderConnection.mockResolvedValue({ id: "codex-1" });
+ });
+ 
+ describe("Codex usage lock recovery", () => {
+   it("clears a stale lock when upstream reports the limit is gone", async () => {
+     const locked = lockedConnection();
+     mocks.getProviderConnections.mockResolvedValue([locked]);
++    mocks.resolveConnectionProxyConfig.mockResolvedValue({ strictProxy: true });
+     mocks.getCodexUsage.mockResolvedValue({ limitReached: false, quotas: { session: { used: 10 } } });
+ 
+     const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
+ 
+     await expect(recoverCodexRateLimitLocks("codex", MODEL)).resolves.toBe(true);
+-    expect(mocks.getCodexUsage).toHaveBeenCalledWith("token", expect.objectContaining({ strictProxy: false }));
++    expect(mocks.getCodexUsage).toHaveBeenCalledWith("token", expect.objectContaining({ strictProxy: true }));
+     expect(mocks.updateProviderConnection).toHaveBeenCalledWith("codex-1", expect.objectContaining({
+       testStatus: "active",
+       [`modelLock_${MODEL}`]: null,
+-    }));
++    }), null, locked);
++  });
++
++  it("skips both legacy route limits and mixed model route/billing locks", async () => {
++    const legacy = lockedConnection({ lastError: "route_rate_limit_exceeded" });
++    const mixed = lockedConnection({
++      id: "codex-mixed", modelLock_other: LOCK_UNTIL, "codexRouteUntil:modelLock_other": LOCK_UNTIL,
++    });
++    mocks.getProviderConnections.mockResolvedValue([legacy, mixed]);
++    const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
++    await expect(recoverCodexRateLimitLocks("codex", MODEL)).resolves.toBe(false);
++    expect(mocks.getCodexUsage).not.toHaveBeenCalled();
++    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
++  });
++
++  it("does not re-query for a synchronous usage probe when every Codex account has a non-quota lock", async () => {
++    mocks.getProviderConnections.mockResolvedValue([
++      lockedConnection({ lastError: "route_rate_limit_exceeded" }),
++      lockedConnection({
++        id: "codex-mixed-auth", modelLock_other: LOCK_UNTIL, "codexLockStatus:modelLock_other": 401,
++      }),
++    ]);
++    const { getProviderCredentials } = await import("@/sse/services/auth.js");
++    await expect(getProviderCredentials("codex", null, MODEL)).resolves.toMatchObject({ allRateLimited: true });
++    expect(mocks.getProviderConnections).toHaveBeenCalledTimes(1);
++    expect(mocks.getCodexUsage).not.toHaveBeenCalled();
++  });
++
++  it("does not report recovery when a rejection lands during the quota probe", async () => {
++    const before = lockedConnection();
++    const after = { ...before, errorCode: 429, lastErrorAt: new Date().toISOString(), modelLock_other: LOCK_UNTIL };
++    let releaseUsage;
++    const usageRead = new Promise(resolve => { releaseUsage = resolve; });
++    mocks.getProviderConnections.mockResolvedValue([before]);
++    mocks.getCodexUsage.mockReturnValue(usageRead);
++    const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
++    const pending = recoverCodexRateLimitLocks("codex", MODEL);
++    await vi.waitFor(() => expect(mocks.getCodexUsage).toHaveBeenCalledTimes(1));
++    mocks.getProviderConnections.mockResolvedValue([after]);
++    mocks.updateProviderConnection.mockResolvedValueOnce(null);
++    releaseUsage({ limitReached: false });
++    await expect(pending).resolves.toBe(false);
++    expect(mocks.updateProviderConnection).toHaveBeenCalledWith("codex-1", {
++      testStatus: "active", [`modelLock_${MODEL}`]: null,
++    }, null, before);
+   });
+ 
+   it("keeps the lock while upstream still reports the limit", async () => {
+@@ -157,6 +203,6 @@ describe("Codex usage lock recovery", () => {
+     expect(credentials).toMatchObject({ connectionId: "codex-1", availableAccountCount: 1 });
+     expect(mocks.updateProviderConnection).toHaveBeenCalledWith("codex-1", expect.objectContaining({
+       testStatus: "active",
+-    }));
++    }), null, locked);
+   });
+ });
+diff --git a/tests/unit/codex-route-limits.test.js b/tests/unit/codex-route-limits.test.js
+new file mode 100644
+index 0000000..02fbaae
+--- /dev/null
++++ b/tests/unit/codex-route-limits.test.js
+@@ -0,0 +1,151 @@
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
++import { CodexExecutor } from "../../open-sse/executors/codex.js";
++
++vi.mock("../../open-sse/index.js", () => ({}));
++vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
++  proxyAwareFetch: vi.fn(async () => { throw new Error("unexpected fixture fetch"); }),
++}));
++
++let db, auth, dir;
++let seq = 0;
++const model = "gpt-5.5";
++const lock = `modelLock_${model}`;
++const globalLock = "modelLock___all";
++const marker = `codexRouteUntil:${lock}`;
++const date = ms => new Date(ms).toISOString();
++const routeError = "route_rate_limit_exceeded";
++
++beforeAll(async () => {
++  dir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-route-limits-"));
++  vi.stubEnv("DATA_DIR", dir);
++  const { getAdapter } = await import("../../src/lib/db/driver.js");
++  await getAdapter();
++  db = await import("../../src/lib/db/repos/connectionsRepo.js");
++  auth = await import("../../src/sse/services/auth.js");
++});
++beforeEach(async () => {
++  await db.deleteProviderConnectionsByProvider("codex");
++});
++afterAll(() => {
++  globalThis._dbAdapter?.instance?.close();
++  delete globalThis._dbAdapter;
++  vi.unstubAllEnvs();
++  if (dir) fs.rmSync(dir, { recursive: true, force: true });
++});
++
++function seed(options = {}) {
++  const id = ++seq;
++  return db.createProviderConnection({
++    provider: "codex", authType: "oauth", email: `fixture-${id}@example.test`,
++    accessToken: `fixture-${id}`, providerSpecificData: { chatgptAccountId: `fixture-${id}` },
++    ...options,
++  });
++}
++
++it("keeps Codex route type and chooses the later valid reset", () => {
++  const now = 1_800_000_000_000;
++  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
++  const executor = new CodexExecutor();
++  const parse = (header, error) => executor.parseError(
++    new Response(null, { status: 429, headers: { "Retry-After": header } }),
++    typeof error === "string" ? error : JSON.stringify({ error }),
++  );
++  try {
++    expect(parse("7200", { code: routeError, message: "Try later", resets_in_seconds: 2400 })).toMatchObject({
++      resetsAtMs: now + 7_200_000, message: expect.stringContaining(routeError),
++    });
++    expect(parse(new Date(now + 120_000).toUTCString(), { type: "usage_limit_reached", resets_at: now / 1000 + 3600 }).resetsAtMs).toBe(now + 3_600_000);
++    expect(parse("120", "<invalid body>").resetsAtMs).toBe(now + 120_000);
++    expect(parse(new Date(now + 180_000).toUTCString(), "{").resetsAtMs).toBe(now + 180_000);
++    for (const bad of ["-1", "1.2", "tomorrow", "99999999999999999999", "Mon, 30 Feb 2099 01:00:00 GMT", new Date(now - 1_000).toUTCString()]) {
++      expect(parse(bad, { type: routeError, resets_in_seconds: 1e30 }).resetsAtMs).toBeFalsy();
++    }
++  } finally {
++    clock.mockRestore();
++  }
++});
++
++it("does not clear a newer rejection in stale success or shorten it with a later short 429", async () => {
++  const conn = await seed({ testStatus: "unavailable" });
++  const snapshot = await db.updateProviderConnection(conn.id, { [lock]: date(Date.now() - 1000) });
++  const until = Math.floor(Date.now() / 1000) * 1000 + 3_600_000;
++  await auth.markAccountUnavailable(conn.id, 429, routeError, "codex", model, until);
++  await auth.clearAccountError(conn.id, snapshot, model);
++  expect(Date.parse((await db.getProviderConnectionById(conn.id))[lock])).toBeCloseTo(until, -1);
++  await Promise.all([
++    auth.markAccountUnavailable(conn.id, 429, "usage_limit_reached", "codex", model, Date.now() + 2000),
++    auth.markAccountUnavailable(conn.id, 429, "usage_limit_reached", "codex", "gpt-other", Date.now() + 5000),
++  ]);
++  const saved = await db.getProviderConnectionById(conn.id);
++  expect(saved).toMatchObject({ [lock]: expect.any(String), [marker]: expect.any(String), errorCode: 429 });
++  expect(Date.parse(saved[lock])).toBeCloseTo(until, -1);
++  expect(await auth.releaseRateLimitFromUsage(conn.id, { quotas: {}, limitReached: false }, Date.now())).toBe(false);
++});
++
++it("reports the earliest eligible account's effective model/global deadline, not an unrelated lock", async () => {
++  const now = Date.now();
++  const first = await seed();
++  const second = await seed();
++  const disabled = await seed({ providerSpecificData: { chatgptAccountId: "disabled-model", enabledModels: ["other"] } });
++  await db.updateProviderConnection(first.id, {
++    [lock]: date(now - 1000), [globalLock]: date(now + 15_000), modelLock_other: date(now + 1000),
++    errorCode: 503, lastError: "first",
++  });
++  await db.updateProviderConnection(second.id, { [lock]: date(now + 8000), errorCode: 429, lastError: "second" });
++  await db.updateProviderConnection(disabled.id, { [lock]: date(now + 100), errorCode: 429 });
++  expect(await auth.getProviderCredentials("codex", new Set([second.id]), model)).toMatchObject({
++    allRateLimited: true, retryAfter: date(now + 8000), lastError: "second", lastErrorCode: 429,
++  });
++  await db.updateProviderConnection(first.id, { isActive: false });
++  await db.updateProviderConnection(second.id, { isActive: false });
++  expect(await auth.getProviderCredentials("codex", null, model)).toBeNull();
++});
++
++it("keeps a legacy route lock through a newer billing error, then recovers real quota when no route lock applies", async () => {
++  const conn = await seed();
++  const now = Date.now();
++  await db.updateProviderConnection(conn.id, { [lock]: date(now + 30_000), lastError: routeError, errorCode: 429 });
++  await auth.markAccountUnavailable(conn.id, 429, "usage_limit_reached", "codex", "other", now + 60_000);
++  expect(await auth.releaseRateLimitFromUsage(conn.id, { quotas: {}, limitReached: false }, Date.now())).toBe(false);
++  const saved = await db.getProviderConnectionById(conn.id);
++  expect(saved[marker]).toBe(date(now + 30_000));
++  await db.updateProviderConnection(conn.id, { [lock]: date(now - 1000) });
++  expect(await auth.releaseRateLimitFromUsage(conn.id, { quotas: {}, limitReached: null }, Date.now())).toBe(false);
++  expect(await auth.releaseRateLimitFromUsage(conn.id, { quotas: {}, limitReached: false }, Date.now())).toBe(true);
++  expect(await db.getProviderConnectionById(conn.id)).toMatchObject({ testStatus: "active", errorCode: null, modelLock_other: null });
++});
++
++it("keeps each model's status when another model is rejected and prefers a waitable account to a permanent lock", async () => {
++  const now = Date.now();
++  const waitable = await seed();
++  const permanent = await seed();
++  await auth.markAccountUnavailable(waitable.id, 429, "usage_limit_reached", "codex", model, now + 60_000);
++  await auth.markAccountUnavailable(waitable.id, 401, "unauthorized", "codex", "other", now + 8000);
++  await auth.markAccountUnavailable(permanent.id, 401, "unauthorized", "codex", model, now + 9000);
++  expect(await auth.getProviderCredentials("codex", null, model)).toMatchObject({
++    allRateLimited: true, retryAfter: date(now + 60_000), lastErrorCode: 429, lastError: null,
++  });
++});
++
++it("does not release mixed live 401 and 429 locks or shorten a 429 with a different status", async () => {
++  const conn = await seed();
++  const now = Date.now();
++  await auth.markAccountUnavailable(conn.id, 429, "usage_limit_reached", "codex", model, now + 60_000);
++  await auth.markAccountUnavailable(conn.id, 503, "unavailable", "codex", model, now + 5000);
++  expect(await db.getProviderConnectionById(conn.id)).toMatchObject({
++    [lock]: date(now + 60_000), [`codexLockStatus:${lock}`]: 429,
++  });
++  await auth.markAccountUnavailable(conn.id, 401, "unauthorized", "codex", "other", now + 8000);
++  await auth.markAccountUnavailable(conn.id, 429, "usage_limit_reached", "codex", model, now + 60_000);
++  const usage = { quotas: {}, limitReached: false };
++  expect(await auth.releaseRateLimitFromUsage(conn.id, usage, Date.now())).toBe(false);
++  expect(await db.getProviderConnectionById(conn.id)).toMatchObject({
++    [lock]: date(now + 60_000), modelLock_other: date(now + 8000), errorCode: 429,
++  });
++  await db.updateProviderConnection(conn.id, { modelLock_other: date(now - 1000) });
++  expect(await auth.releaseRateLimitFromUsage(conn.id, usage, Date.now())).toBe(true);
++  expect(await db.getProviderConnectionById(conn.id)).toMatchObject({ [lock]: null, errorCode: null });
++});
+diff --git a/tests/unit/combo-hold-production.test.js b/tests/unit/combo-hold-production.test.js
+index c189a0b..7a929a3 100644
+--- a/tests/unit/combo-hold-production.test.js
++++ b/tests/unit/combo-hold-production.test.js
+@@ -55,11 +55,12 @@ const role = 'data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant"}
+ const content = (text) => `data: {"id":"x","choices":[{"index":0,"delta":{"content":"${text}"},"finish_reason":null}]}\n\n`;
+ const done = "data: [DONE]\n\n";
+ 
+-function post(body, headers = {}) {
++function post(body, headers = {}, signal) {
+   return new Request("http://localhost/v1/chat/completions", {
+     method: "POST",
+     headers: { "Content-Type": "application/json", ...headers },
+     body: JSON.stringify(body),
++    signal,
+   });
+ }
+ 
+@@ -282,7 +283,7 @@ describe("production combo account waiting", () => {
+       { "x-9router-account-wait-ms": "99999999" },
+     ), null, { holdUntil: holdMs ? now + holdMs : null, sourceFormatOverride: "gemini" });
+     expect(Date.now()).toBe(now);
+-    expect(response.status).toBe(holdMs ? 502 : 503);
++    expect(response.status).toBe(503);
+     expect(response.headers.get("Retry-After")).toBe("60");
+     await expect(response.json()).resolves.toMatchObject({ error: { code: response.status, status: "UNAVAILABLE" } });
+     expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(2);
+@@ -332,4 +333,57 @@ describe("production combo account waiting", () => {
+     await expect(response.text()).resolves.toContain("from-model-a");
+     expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(2);
+   });
++
++  it("preserves an out-of-window Codex 429 and Retry-After through a live budget", async () => {
++    const now = Date.now();
++    mocks.getProviderCredentials.mockResolvedValue({
++      allRateLimited: true, retryAfter: new Date(now + 3600_000).toISOString(), lastErrorCode: 429, lastError: "route_rate_limit_exceeded",
++    });
++    const response = await handleChat(post({ model: "codex/gpt-5.5", messages: [{ role: "user", content: "hi" }] }),
++      null, { holdUntil: now + 900 });
++    expect(response.status).toBe(429);
++    expect(Number(response.headers.get("Retry-After"))).toBeGreaterThan(3500);
++    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
++    expect(mocks.handleChatCore).not.toHaveBeenCalled();
++  });
++
++  it("does not convert a combo's out-of-window Codex 429 to 502 before its deadline", async () => {
++    vi.useFakeTimers();
++    const now = Date.now();
++    fx.combos.push({ id: "c2", name: "CodexOnly", models: ["codex/gpt-5.5"] });
++    try {
++      mocks.getProviderCredentials.mockResolvedValue({
++        allRateLimited: true, retryAfter: new Date(now + 60_000).toISOString(), lastErrorCode: 429, lastError: "route_rate_limit_exceeded",
++      });
++      const response = await handleChat(post({ model: "CodexOnly", messages: [{ role: "user", content: "hi" }] }),
++        null, { holdUntil: now + 900 });
++      expect(Date.now()).toBe(now);
++      expect(response.status).toBe(429);
++      expect(response.headers.get("Retry-After")).toBe("60");
++      expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
++      expect(mocks.handleChatCore).not.toHaveBeenCalled();
++    } finally {
++      fx.combos.pop();
++    }
++  });
++
++  it.each(["while sleeping", "during selection"])("does not dispatch on Codex cancellation %s", async phase => {
++    vi.useFakeTimers();
++    const controller = new AbortController();
++    const now = Date.now();
++    mocks.getProviderCredentials.mockImplementationOnce(async () => {
++      if (phase === "during selection") {
++        controller.abort("cancelled");
++        return { connectionId: "conn-a" };
++      }
++      return { allRateLimited: true, retryAfter: new Date(now + 5000).toISOString(), lastErrorCode: 429 };
++    });
++    const pending = handleChat(post({ model: "codex/gpt-5.5", messages: [{ role: "user", content: "hi" }] }, {}, controller.signal),
++      null, { holdUntil: now + 6000 });
++    await vi.advanceTimersByTimeAsync(100);
++    if (!controller.signal.aborted) controller.abort("cancelled");
++    await expect(pending).resolves.toMatchObject({ status: 499 });
++    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
++    expect(mocks.handleChatCore).not.toHaveBeenCalled();
++  });
+ });
+diff --git a/tests/unit/usage-release-rate-limit.test.js b/tests/unit/usage-release-rate-limit.test.js
+index a806b40..0da057d 100644
+--- a/tests/unit/usage-release-rate-limit.test.js
++++ b/tests/unit/usage-release-rate-limit.test.js
+@@ -104,7 +104,9 @@ describe("releaseRateLimitFromUsage", () => {
+     mocks.getProviderConnectionById.mockResolvedValue(codex);
+     // review window exhausted, normal limit free
+     const usage = { limitReached: false, quotas: { review_weekly: { used: 100, total: 100 } } };
++    mocks.updateProviderConnection.mockResolvedValueOnce(codex);
+     expect(await releaseRateLimitFromUsage("acc-1", usage, READ_STARTED)).toBe(true);
++    expect(mocks.updateProviderConnection).toHaveBeenCalledWith("acc-1", { "modelLock_gpt-5.5": null, ...CLEARED_STATUS }, null, codex);
+     mocks.updateProviderConnection.mockClear();
+     expect(await releaseRateLimitFromUsage("acc-1", { ...usage, limitReached: true }, READ_STARTED)).toBe(false);
+   });

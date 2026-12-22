@@ -1,0 +1,696 @@
+From a3c7b6c458c03d91ce7b5bd625d5540de90bbfd2 Mon Sep 17 00:00:00 2001
+From: downstream <downstream@local>
+Date: Tue, 22 Dec 2026 12:41:06 +0000
+Subject: [PATCH] Only fail over Muse before dispatch and veto replay on
+ ambiguous outcomes
+
+---
+ open-sse/config/runtimeConfig.js              |   2 +
+ open-sse/executors/base.js                    |   4 +-
+ open-sse/handlers/chatCore.js                 |  85 ++++--
+ .../handlers/chatCore/streamingHandler.js     |   5 +-
+ open-sse/services/combo.js                    |  18 +-
+ open-sse/utils/proxyFetch.js                  |  27 ++
+ open-sse/utils/streamTrace.js                 |   8 +-
+ src/sse/handlers/chat.js                      |  11 +-
+ src/sse/services/auth.js                      |   1 +
+ tests/unit/muse-relay-safety.test.js          | 247 ++++++++++++++++++
+ 10 files changed, 375 insertions(+), 33 deletions(-)
+ create mode 100644 tests/unit/muse-relay-safety.test.js
+
+diff --git a/open-sse/config/runtimeConfig.js b/open-sse/config/runtimeConfig.js
+index 430bff3..e7dd5f7 100644
+--- a/open-sse/config/runtimeConfig.js
++++ b/open-sse/config/runtimeConfig.js
+@@ -18,6 +18,8 @@ export const HTTP_STATUS = {
+   GATEWAY_TIMEOUT: 504
+ };
+ 
++export const MUSE_WARP_PROXY = "socks5://127.0.0.1:18080";
++
+ // Re-export error config (backward compat)
+ export { ERROR_TYPES, DEFAULT_ERROR_MESSAGES, BACKOFF_CONFIG, COOLDOWN_MS } from "./errorConfig.js";
+ 
+diff --git a/open-sse/executors/base.js b/open-sse/executors/base.js
+index 0438e44..546ba95 100644
+--- a/open-sse/executors/base.js
++++ b/open-sse/executors/base.js
+@@ -145,7 +145,9 @@ export class BaseExecutor {
+       const connectCtrl = new AbortController();
+       const timeoutMs = this.config?.timeoutMs || FETCH_CONNECT_TIMEOUT_MS;
+       const connectTimer = setTimeout(() => {
+-        connectCtrl.abort(new Error(`Upstream did not send response headers within ${timeoutMs} ms`));
++        const error = new Error(`Upstream did not send response headers within ${timeoutMs} ms`);
++        if (this.provider === "muse") error.name = "TimeoutError";
++        connectCtrl.abort(error);
+       }, timeoutMs);
+       const mergedSignal = signal ? AbortSignal.any([signal, connectCtrl.signal]) : connectCtrl.signal;
+ 
+diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
+index f15469f..f6deea5 100644
+--- a/open-sse/handlers/chatCore.js
++++ b/open-sse/handlers/chatCore.js
+@@ -61,7 +61,7 @@ export function stripContinuityFields(body) {
+  * @param {object} options.credentials - Provider credentials
+  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
+  */
+-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, traceId, saveStreamTrace, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
++export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, resolveMuseReserve, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, traceId, saveStreamTrace, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
+   if (credentials) credentials._geminiServerPartsSessionId = null;
+   const { provider, model } = modelInfo;
+   if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+@@ -470,6 +470,15 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+   const streamTrace = nativeResponses && stream && clientRequestedStreaming
+     ? createStreamTrace({ traceId, requestStartTime, connectionId, proxyOptions, save: saveStreamTrace })
+     : null;
++  const isMuse = provider === "muse";
++  const noRetry = { "x-should-retry": "false" };
++  if (isMuse && resolveMuseReserve) {
++    proxyOptions.resolveMuseReserve = resolveMuseReserve;
++    proxyOptions.onMuseRoute = route => {
++      streamTrace?.route(route);
++      if (!streamTrace && route === "warp") log?.info?.("PROXY", "MUSE | primary connect failed; using WARP reserve");
++    };
++  }
+ 
+   if (proxyOptions.vercelRelayUrl) {
+     const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
+@@ -530,9 +539,10 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     }
+     reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
+   } catch (error) {
+-    const cancelled = nativeResponses ? clientSignal?.aborted === true : error.name === "AbortError";
+-    const timedOut = nativeResponses && !cancelled && error.name === "TimeoutError";
++    const cancelled = nativeResponses || isMuse ? clientSignal?.aborted === true : error?.name === "AbortError";
++    const timedOut = (nativeResponses || isMuse) && !cancelled && error?.name === "TimeoutError";
+     const status = cancelled ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : timedOut ? HTTP_STATUS.GATEWAY_TIMEOUT : HTTP_STATUS.BAD_GATEWAY;
++    if (isMuse) streamController.handleComplete();
+     streamTrace?.finish({ status, cause: cancelled ? "client_signal" : timedOut ? "timeout" : providerResponse ? "unknown" : "network" });
+     pending?.finish(true);
+     appendRequestLog({ model, provider, connectionId, status: `FAILED ${status}` }).catch(() => { });
+@@ -555,7 +565,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     if (log?.errorLine) {
+       log.errorLine(reqTag, "✗", `ERROR ${status} · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
+     }
+-    return createErrorResult(status, errMsg);
++    return createErrorResult(status, errMsg, undefined, isMuse ? noRetry : null);
+   }
+ 
+   let codexRefreshBlocked;
+@@ -617,6 +627,8 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+ 
+   // Provider returned error
+   if (!providerResponse.ok) {
++    const museTimeout = isMuse && providerResponse.status === 524;
++    const museTimeoutMessage = "Muse HTTP 524: upstream timeout; generation outcome unknown";
+     streamTrace?.finish({ status: providerResponse.status, cause: "upstream_http" });
+     let nativeErrorResponse = null;
+     if (nativeGemini) {
+@@ -629,8 +641,14 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+         status: providerResponse.status, statusText: providerResponse.statusText, headers,
+       });
+     }
+-    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor)
+-      .finally(() => pending?.finish(true));
++    if (museTimeout) providerResponse.body?.cancel().catch(() => {});
++    const { statusCode, message, resetsAtMs } = museTimeout
++      ? { statusCode: 524, message: museTimeoutMessage }
++      : await parseUpstreamError(providerResponse, executor).finally(() => pending?.finish(true));
++    if (museTimeout) {
++      pending?.finish(true);
++      streamController.handleComplete();
++    }
+     if (nativeErrorResponse && provider === GOOGLE_AI_PLAN_PROVIDER) {
+       const payload = await nativeErrorResponse.clone().json().catch(() => null);
+       const upstreamError = (Array.isArray(payload) ? payload[0] : payload)?.error;
+@@ -666,6 +684,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+       log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
+     }
+     reqLogger.logError(new Error(message), finalBody || translatedBody);
++    if (museTimeout) return createErrorResult(statusCode, museTimeoutMessage, undefined, noRetry);
+     if (codexRefreshBlocked) {
+       return { ...createErrorResult(statusCode, codexRefreshBlocked), codexReauthRequired: true };
+     }
+@@ -683,33 +702,49 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
+   pending?.touch();
+ 
+-  // Provider forced streaming but client wants JSON. The Responses wire always
+-  // streams upstream (openaiToOpenAIResponsesRequest pins stream:true), so a
+-  // non-stream OpenAI/native client behind a Responses upstream must also take
+-  // this path — handleForcedSSEToJson returns null when the body is not SSE.
+-  if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
+-    const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog, codexCompact });
+-    if (result) { streamController.handleComplete(); return result; }
+-  }
+-
+-  // True non-streaming response
+-  if (!stream) {
+-    const result = await handleNonStreamingResponse({ ...sharedCtx, credentials, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
+-    streamController.handleComplete();
++  const protectMuseResult = result => {
++    if (!isMuse) return result;
++    if (!result.success && clientSignal?.aborted) {
++      return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", undefined, noRetry);
++    }
++    result.response?.headers.set("x-should-retry", "false");
+     return result;
+-  }
+-
+-  // Streaming response
+-  const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
++  };
+   try {
++    // Provider forced streaming but client wants JSON. The Responses wire always
++    // streams upstream (openaiToOpenAIResponsesRequest pins stream:true), so a
++    // non-stream OpenAI/native client behind a Responses upstream must also take
++    // this path — handleForcedSSEToJson returns null when the body is not SSE.
++    if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
++      const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog, codexCompact });
++      if (result) { streamController.handleComplete(); return protectMuseResult(result); }
++    }
++
++    // True non-streaming response
++    if (!stream) {
++      const result = await handleNonStreamingResponse({ ...sharedCtx, credentials, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
++      streamController.handleComplete();
++      return protectMuseResult(result);
++    }
++
++    // Streaming response
++    const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
+     return await handleStreamingResponse({
+       ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent,
+       reqLogger, toolNameMap, customToolNames, streamController, streamDetailId, credentials,
+-      onStreamComplete, onTerminal: trackDone, streamTrace,
++      onStreamComplete, onTerminal: trackDone, streamTrace, preventReplay: isMuse,
+     });
+   } catch (error) {
+-    streamTrace?.finish({ status: HTTP_STATUS.BAD_GATEWAY, cause: "unknown", missingTerminal: true });
++    const cancelled = isMuse && clientSignal?.aborted === true;
++    const status = cancelled ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : HTTP_STATUS.BAD_GATEWAY;
++    streamTrace?.finish({ status, cause: cancelled ? "client_signal" : "unknown", missingTerminal: true });
+     pending?.finish(true);
++    if (isMuse) {
++      streamController.handleComplete();
++      providerResponse.body?.cancel().catch(() => {});
++      await appendLog({ status: `FAILED ${status}` });
++      return createErrorResult(status, cancelled ? "Request aborted" : "Muse response could not be processed; generation outcome unknown", undefined, noRetry);
++    }
+     throw error;
+   }
+ }
+diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
+index da7e2b1..96677ff 100644
+--- a/open-sse/handlers/chatCore/streamingHandler.js
++++ b/open-sse/handlers/chatCore/streamingHandler.js
+@@ -77,7 +77,7 @@ async function errorPrefix(body) {
+ /**
+  * Handle streaming response — pipe provider SSE through transform stream to client.
+  */
+-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onTerminal, streamDetailId, pxpipe, reqTag, log, credentials, nativeResponseProjection, streamTrace, stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS }) {
++export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onTerminal, streamDetailId, pxpipe, reqTag, log, credentials, nativeResponseProjection, streamTrace, preventReplay, stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS }) {
+   // When upstream returns HTML/text instead of SSE (e.g. Cloudflare 5xx error
+   // page), piping it through the SSE transform stream causes Next.js
+   // "failed to pipe response" and crashes the chat router. Read a bounded prefix,
+@@ -115,7 +115,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+         } : {}),
+       } }), {
+         status,
+-        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', ...upstreamResponseHeaders(providerResponse.headers) },
++        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', ...upstreamResponseHeaders(providerResponse.headers), ...(preventReplay && { "x-should-retry": "false" }) },
+       }),
+     };
+   }
+@@ -184,6 +184,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+     response: new Response(transformedBody, { headers: {
+       ...SSE_HEADERS,
+       ...upstreamResponseHeaders(providerResponse.headers),
++      ...(preventReplay && { "x-should-retry": "false" }),
+       // Gemini streamGenerateContent also supports native JSON framing when
+       // alt=sse is absent. Its transparent body must keep the upstream media type.
+       ...(sourceFormat === FORMATS.GEMINI && targetFormat === FORMATS.GEMINI && upstreamContentType
+diff --git a/open-sse/services/combo.js b/open-sse/services/combo.js
+index 3338aeb..47541f8 100644
+--- a/open-sse/services/combo.js
++++ b/open-sse/services/combo.js
+@@ -4,9 +4,9 @@
+ 
+ import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
+ import { classifyClaudeError } from "../utils/claudeCloaking.js";
+-import { COMBO_MODEL_WAIT_MS } from "../config/runtimeConfig.js";
++import { COMBO_MODEL_WAIT_MS, HTTP_STATUS } from "../config/runtimeConfig.js";
+ import { ACCOUNT_WAITABLE_STATUSES } from "../config/errorConfig.js";
+-import { unavailableResponse } from "../utils/error.js";
++import { errorResponse, unavailableResponse } from "../utils/error.js";
+ import { CAPABILITY_TIER, createCapabilityRanker } from "./capacityAdapter.js";
+ import { parseModel } from "./model.js";
+ import { extractTextContent } from "../translator/formats/gemini.js";
+@@ -579,6 +579,12 @@ export async function handleComboChat({
+         ? Math.max(0, Math.min(COMBO_MODEL_WAIT_MS, holdDeadlineAt - Date.now()))
+         : undefined;
+       const result = await run(structuredClone(body), modelStr, defer, holdMs);
++      if (result.status === HTTP_STATUS.CLIENT_CLOSED_REQUEST) return result;
++      if (clientSignal?.aborted) {
++        result.body?.cancel().catch(() => {});
++        break;
++      }
++      if (result.headers?.get?.("x-should-retry") === "false") return result;
+       
+       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
+       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
+@@ -589,12 +595,17 @@ export async function handleComboChat({
+         try {
+           peeked = await peekComboResponse(result, nativeResponseProjection);
+         } catch {
++          if (clientSignal?.aborted) break;
+           onFailure?.(modelStr);
+           lastError = "Upstream stream failed before producing content";
+           lastStatus = 502;
+           log.warn("COMBO", `empty-peek error on ${modelStr}, trying next`, { status: 502 });
+           continue;
+         }
++        if (clientSignal?.aborted) {
++          (peeked?.response || result).body?.cancel().catch(() => {});
++          break;
++        }
+ 
+         if (!peeked) {
+           // Non-streaming (or non-SSE) response — not this peek's job. The zero-content
+@@ -709,6 +720,7 @@ export async function handleComboChat({
+       if (!lastStatus) lastStatus = result.status;
+       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
+     } catch (error) {
++      if (clientSignal?.aborted) break;
+       // Catch unexpected exceptions to ensure fallback continues
+       onFailure?.(modelStr);
+       lastError = error.message || String(error);
+@@ -718,6 +730,8 @@ export async function handleComboChat({
+ 
+   }
+ 
++  if (clientSignal?.aborted) return errorResponse(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
++
+   // At least one member rejected the request itself. Hand back that member's own
+   // response — status and body — rather than the synthesized envelope below: the
+   // synthesized one reaches the client as a 200 carrying an error object, which
+diff --git a/open-sse/utils/proxyFetch.js b/open-sse/utils/proxyFetch.js
+index 4b620e5..1c73b5c 100644
+--- a/open-sse/utils/proxyFetch.js
++++ b/open-sse/utils/proxyFetch.js
+@@ -1,6 +1,7 @@
+ import { Readable } from "stream";
+ import {
+   MEMORY_CONFIG,
++  MUSE_WARP_PROXY,
+   FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+   STALE_SOCKET_ERROR_CODES,
+   NON_STALE_SOCKET_ERROR_CODES,
+@@ -12,6 +13,7 @@ import { dbg } from "./debugLog.js";
+ import { ensureClaudeCliVersion, applyClaudeCliVersion } from "./claudeCliVersion.js";
+ 
+ const CLAUDE_UA_PROBE = /claude-cli\/\d/;
++const MUSE_PRECONNECT_ERRORS = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"]);
+ function hasClaudeCliHeader(headers) {
+   if (!headers) return false;
+   const values = headers instanceof Headers ? [...headers.values()] : Array.isArray(headers) ? headers.map((h) => h[1]) : Object.values(headers);
+@@ -540,6 +542,31 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
+       "x-relay-target": `${parsed.protocol}//${parsed.host}`,
+       "x-relay-path": `${parsed.pathname}${parsed.search}`,
+     };
++    if (proxyOptions.resolveMuseReserve && proxyOptions.strictProxy === true) {
++      if (parsed.origin !== "https://api.meta.ai" || parsed.username || parsed.password ||
++          new URL(vercelRelayUrl).protocol !== "https:") throw new Error("Invalid Muse relay configuration");
++      const primaryHeaders = new Headers(options.headers);
++      primaryHeaders.delete("x-opera-trace");
++      primaryHeaders.delete("proxy-authorization");
++      primaryHeaders.set("x-relay-target", parsed.origin);
++      primaryHeaders.set("x-relay-path", `${parsed.pathname}${parsed.search}`);
++      proxyOptions.onMuseRoute?.("relay");
++      try {
++        return await rawFetch(vercelRelayUrl, { ...options, headers: primaryHeaders, redirect: "error" });
++      } catch (error) {
++        if (options.signal?.aborted || !MUSE_PRECONNECT_ERRORS.has(error?.cause?.code) || typeof options.body !== "string") throw error;
++        let reserve;
++        try { reserve = await proxyOptions.resolveMuseReserve(); } catch { throw error; }
++        if (reserve !== MUSE_WARP_PROXY || options.signal?.aborted) throw error;
++        const dispatcher = await getDispatcher(MUSE_WARP_PROXY);
++        if (options.signal?.aborted) throw error;
++        const headers = new Headers(primaryHeaders);
++        headers.delete("x-relay-target");
++        headers.delete("x-relay-path");
++        proxyOptions.onMuseRoute?.("warp");
++        return await rawFetch(url, { ...options, headers, redirect: "error", dispatcher });
++      }
++    }
+     return await rawFetch(vercelRelayUrl, { ...options, headers: relayHeaders });
+   }
+ 
+diff --git a/open-sse/utils/streamTrace.js b/open-sse/utils/streamTrace.js
+index 7a95003..8f2fa31 100644
+--- a/open-sse/utils/streamTrace.js
++++ b/open-sse/utils/streamTrace.js
+@@ -10,7 +10,7 @@ const CAUSES = new Set([
+   "client_signal", "downstream_cancel", "read_timeout", "upstream_disconnect",
+   "network", "timeout", "upstream_http", "unknown",
+ ]);
+-const ROUTES = new Set(["relay", "proxy", "default"]);
++const ROUTES = new Set(["relay", "proxy", "default", "warp"]);
+ const id = () => randomUUID().replaceAll("-", "");
+ const hash = value => typeof value === "string" && value ? createHash("sha256").update(value).digest("hex").slice(0, 16) : undefined;
+ const number = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+@@ -28,6 +28,7 @@ export function sanitizeStreamTrace(record) {
+     accountFingerprint: fingerprint(record.accountFingerprint),
+     providerRequestFingerprint: fingerprint(record.providerRequestFingerprint),
+     transport: ROUTES.has(record.transport) ? record.transport : "default",
++    primaryCause: record.primaryCause === "connect_failed" ? record.primaryCause : undefined,
+     headersMs: number(record.headersMs),
+     firstEventMs: number(record.firstEventMs),
+     lastEventMs: number(record.lastEventMs),
+@@ -66,6 +67,11 @@ export function createStreamTrace({ traceId, requestStartTime = Date.now(), conn
+     Promise.resolve().then(() => save(sanitizeStreamTrace(record))).catch(() => {});
+   };
+   return {
++    route(route) {
++      if (finished || !ROUTES.has(route)) return;
++      record.transport = route;
++      if (route === "warp") record.primaryCause = "connect_failed";
++    },
+     headers(response) {
+       record.headersMs ??= elapsed();
+       record.upstreamStatus = response.status;
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index cffcb6d..251abde 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -10,7 +10,7 @@ import {
+   isValidApiKey,
+ } from "../services/auth.js";
+ import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
+-import { getSettings } from "@/lib/localDb";
++import { getProxyPools, getSettings } from "@/lib/localDb";
+ import { getCombos } from "@/lib/db/index.js";
+ import { saveStreamTrace, streamTraceEnabled } from "@/lib/db/repos/streamTraceRepo.js";
+ import { normalizeTraceId, OPERA_TRACE_HEADER } from "open-sse/utils/streamTrace.js";
+@@ -28,7 +28,7 @@ import {
+   createCapabilityRanker, CAPABILITY_TIER,
+ } from "open-sse/services/capacityAdapter.js";
+ import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
+-import { HTTP_STATUS, ACCOUNT_WAIT_DEADLINE_MS } from "open-sse/config/runtimeConfig.js";
++import { HTTP_STATUS, ACCOUNT_WAIT_DEADLINE_MS, MUSE_WARP_PROXY } from "open-sse/config/runtimeConfig.js";
+ import { ACCOUNT_WAITABLE_STATUSES } from "open-sse/config/errorConfig.js";
+ import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
+ import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
+@@ -448,6 +448,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+   let waitedForAccount = false;
+ 
+   while (true) {
++    if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
+     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+       requestedModel: requestedModel || model,
+       ...(provider === "codex" && { reportReauth: true }),
+@@ -535,6 +536,11 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+       clientRawRequest,
+       traceId,
+       saveStreamTrace: streamTraceEnabled() ? saveStreamTrace : undefined,
++      ...(provider === "muse" && refreshedCredentials.providerSpecificData?.museCloudflareRelay === true &&
++        refreshedCredentials.providerSpecificData.strictProxy === true && {
++          resolveMuseReserve: async () => (await getProxyPools()).find(p =>
++            p.type === "http" && p.isActive === true && p.strictProxy === true && p.proxyUrl === MUSE_WARP_PROXY && !p.noProxy)?.proxyUrl,
++        }),
+       connectionId: credentials.connectionId,
+       userAgent,
+       apiKey,
+@@ -607,6 +613,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+     });
+ 
+     if (result.success) return result.response;
++    if (result.response?.headers?.get("x-should-retry") === "false") return chatCoreErrorResponse(result, options);
+     if (result.requestScoped) return requestScopedResponse(chatCoreErrorResponse(result, options));
+     if (result.status === 499 || request?.signal?.aborted) return chatCoreErrorResponse(result, options);
+     if (provider === "codex" && result.codexReauthRequired) {
+diff --git a/src/sse/services/auth.js b/src/sse/services/auth.js
+index dd9f068..4371d4d 100644
+--- a/src/sse/services/auth.js
++++ b/src/sse/services/auth.js
+@@ -316,6 +316,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+         connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
+         vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
+         strictProxy: resolvedProxy.strictProxy === true,
++        ...(providerId === "muse" && { museCloudflareRelay: resolvedProxy.source === "cloudflare" }),
+       },
+       connectionId: connection.id,
+       // Eligible accounts left for this request. Executors use it to tell whether an
+diff --git a/tests/unit/muse-relay-safety.test.js b/tests/unit/muse-relay-safety.test.js
+new file mode 100644
+index 0000000..c05541f
+--- /dev/null
++++ b/tests/unit/muse-relay-safety.test.js
+@@ -0,0 +1,247 @@
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++
++const fx = vi.hoisted(() => {
++  const muse = "muse/muse-spark-1.3-contributor";
++  return {
++    muse,
++    combos: [{ name: "Outer", models: ["Inner", "openai/outer-backup"] }, { name: "Inner", models: [muse, "openai/inner-backup"] }],
++    fetch: vi.fn(), select: vi.fn(), pools: vi.fn(), markUnavailable: vi.fn(), append: vi.fn(async () => {}),
++  };
++});
++vi.mock("undici", async importOriginal => ({ ...await importOriginal(), fetch: fx.fetch }));
++vi.mock("@/lib/localDb", () => ({
++  getSettings: async () => ({ requireApiKey: false, comboStrategy: "fallback" }),
++  getModelAliases: async () => ({}),
++  getComboByName: async name => fx.combos.find(c => c.name === name) || null,
++  getProviderNodes: async () => [],
++  getCombos: async () => fx.combos,
++  getProviderConnections: async () => [],
++  getProviderConnectionById: async () => null,
++  getCustomModels: async () => [],
++  getProxyPools: fx.pools,
++}));
++vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
++vi.mock("@/lib/db/repos/combosRepo.js", () => ({ getCombos: async () => fx.combos }));
++vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeyByKey: async () => null }));
++vi.mock("@/lib/usageDb.js", () => ({
++  trackPendingRequest: () => ({ finish() {}, touch() {} }),
++  appendRequestLog: fx.append,
++  saveRequestDetail: vi.fn(async () => {}),
++  saveRequestUsage: vi.fn(async () => {}),
++}));
++vi.mock("@/sse/services/auth.js", () => ({
++  getProviderCredentials: fx.select,
++  markAccountUnavailable: fx.markUnavailable,
++  clearAccountError: vi.fn(),
++  extractApiKey: () => null,
++  isValidApiKey: async () => false,
++}));
++vi.mock("@/sse/services/tokenRefresh.js", () => ({
++  checkAndRefreshToken: async (_provider, credentials) => credentials,
++  updateProviderCredentials: vi.fn(),
++}));
++
++const { handleChat } = await import("../../src/sse/handlers/chat.js");
++const { proxyAwareFetch } = await import("../../open-sse/utils/proxyFetch.js");
++const { MUSE_WARP_PROXY, FETCH_CONNECT_TIMEOUT_MS, STREAM_STALL_TIMEOUT_MS } = await import("../../open-sse/config/runtimeConfig.js");
++const { FORMATS } = await import("../../open-sse/translator/formats.js");
++const { getExecutor } = await import("../../open-sse/executors/index.js");
++const { handleComboChat } = await import("../../open-sse/services/combo.js");
++const relay = "https://fixture-relay.example.test/";
++const target = "https://api.meta.ai/v1/responses";
++const encoder = new TextEncoder();
++const completed = 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n';
++const tool = 'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"id":"tool-fixture","type":"function_call","call_id":"call-fixture","name":"lookup"}}\n\n';
++const sse = body => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
++const networkError = code => new TypeError("fetch failed", { cause: Object.assign(new Error("fixture"), { code }) });
++const config = { strictProxy: true, museCloudflareRelay: true, vercelRelayUrl: relay };
++const request = (signal, model = "Outer", stream = true) => new Request("http://localhost/v1/responses", {
++  method: "POST", headers: { "Content-Type": "application/json" },
++  body: JSON.stringify({ model, stream, input: "fixture", tools: [{ type: "function", name: "lookup", parameters: { type: "object" } }] }),
++  signal,
++});
++const run = (signal, model, stream) => handleChat(request(signal, model, stream), null, { sourceFormatOverride: FORMATS.OPENAI_RESPONSES });
++
++beforeEach(() => {
++  vi.clearAllMocks();
++  fx.fetch.mockReset().mockRejectedValue(new Error("unexpected fixture fetch"));
++  fx.pools.mockResolvedValue([{ type: "http", isActive: true, strictProxy: true, proxyUrl: MUSE_WARP_PROXY }]);
++  fx.select.mockImplementation(async (_provider, exclusions) => {
++    const id = ["first", "second", "third"].find(key => !exclusions?.has(key));
++    return id ? { connectionId: id, accessToken: `fixture-${id}`, providerSpecificData: config } : null;
++  });
++  fx.markUnavailable.mockResolvedValue({ shouldFallback: true });
++});
++afterEach(() => vi.useRealTimers());
++
++it("switches once to the exact SOCKS reserve on DNS failure with the same body, auth and signal", async () => {
++  fx.fetch.mockRejectedValueOnce(networkError("ENOTFOUND")).mockResolvedValueOnce(sse(completed));
++  const resolveMuseReserve = vi.fn(async () => MUSE_WARP_PROXY);
++  const onMuseRoute = vi.fn();
++  const signal = new AbortController().signal;
++  await proxyAwareFetch(target, {
++    method: "POST", body: '{"input":"fixture"}', signal,
++    headers: { Authorization: "Bearer fixture", "X-Relay-Path": "/untrusted", "X-Opera-Trace": "untrusted", "Proxy-Authorization": "untrusted" },
++  }, { ...config, resolveMuseReserve, onMuseRoute });
++  expect(resolveMuseReserve).toHaveBeenCalledTimes(1);
++  expect(fx.fetch).toHaveBeenCalledTimes(2);
++  const [[firstURL, first], [nextURL, next]] = fx.fetch.mock.calls;
++  expect([firstURL, nextURL]).toEqual([relay, target]);
++  expect(first.headers.get("x-relay-path")).toBe("/v1/responses");
++  expect(next.headers.get("authorization")).toBe(first.headers.get("authorization"));
++  for (const header of ["x-relay-target", "x-relay-path", "x-opera-trace", "proxy-authorization"]) expect(next.headers.has(header)).toBe(false);
++  expect(first).toMatchObject({ signal, redirect: "error", body: next.body });
++  expect(next).toMatchObject({ signal, redirect: "error", dispatcher: expect.any(Object) });
++  expect(onMuseRoute.mock.calls).toEqual([["relay"], ["warp"]]);
++});
++
++it("does not start the reserve if the client aborts during pool lookup", async () => {
++  const client = new AbortController();
++  fx.fetch.mockRejectedValueOnce(networkError("ECONNREFUSED"));
++  const resolveMuseReserve = vi.fn(async () => { client.abort(); return MUSE_WARP_PROXY; });
++  await expect(proxyAwareFetch(target, { body: "{}", signal: client.signal }, { ...config, resolveMuseReserve })).rejects.toThrow("fetch failed");
++  expect(resolveMuseReserve).toHaveBeenCalledTimes(1);
++  expect(fx.fetch).toHaveBeenCalledTimes(1);
++});
++
++it.each([
++  { pools: [] },
++  { pools: [{ type: "http", isActive: false, strictProxy: true, proxyUrl: MUSE_WARP_PROXY }] },
++  { pools: [{ type: "cloudflare", isActive: true, strictProxy: true, proxyUrl: MUSE_WARP_PROXY }] },
++])("fails closed without an active HTTP-type reserve (%j)", async ({ pools }) => {
++  fx.pools.mockResolvedValue(pools);
++  fx.fetch.mockRejectedValueOnce(networkError("ENOTFOUND"));
++  const response = await run();
++  expect(response.status).toBe(502);
++  expect(response.headers.get("x-should-retry")).toBe("false");
++  expect(fx.pools).toHaveBeenCalledTimes(1);
++  expect(fx.fetch).toHaveBeenCalledTimes(1);
++  expect(fx.markUnavailable).not.toHaveBeenCalled();
++});
++
++it("uses an active HTTP-type reserve from pool selection without selecting another account", async () => {
++  fx.fetch.mockRejectedValueOnce(networkError("ENOTFOUND")).mockResolvedValueOnce(sse(completed));
++  const response = await run();
++  expect(response.status).toBe(200);
++  expect(await response.text()).toContain("response.completed");
++  expect(fx.select).toHaveBeenCalledTimes(1);
++  expect(fx.fetch.mock.calls.map(([url, options]) => [url, options.headers.get("authorization")])).toEqual([
++    [relay, "Bearer fixture-first"], [target, "Bearer fixture-first"],
++  ]);
++});
++
++it("returns a buffered Responses EOF failure through nested combos without replay", async () => {
++  fx.fetch.mockResolvedValueOnce(sse('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n'));
++  const response = await run(undefined, undefined, false);
++  expect(response.status).toBe(502);
++  expect(response.headers.get("x-should-retry")).toBe("false");
++  expect((await response.json()).error.message).toMatch(/without a successful terminal|failed to convert/i);
++  expect(fx.select).toHaveBeenCalledTimes(1);
++  expect(fx.fetch).toHaveBeenCalledTimes(1);
++  expect(fx.pools).not.toHaveBeenCalled();
++  expect(fx.markUnavailable).not.toHaveBeenCalled();
++});
++
++it("returns the original HTTP 524 through account selection and nested combos", async () => {
++  vi.useFakeTimers();
++  const executor = getExecutor("muse");
++  const config = executor.config;
++  executor.config = { ...config, timeoutMs: 130_000 };
++  const cancel = vi.fn();
++  fx.fetch.mockImplementationOnce(async () => {
++    await new Promise(resolve => setTimeout(resolve, 125_000));
++    return new Response(new ReadableStream({ cancel }), { status: 524, headers: { "Content-Type": "text/html" } });
++  });
++  const pending = run();
++  let response;
++  try {
++    await vi.advanceTimersByTimeAsync(125_000);
++    response = await pending;
++  } finally {
++    executor.config = config;
++  }
++  expect(response.status).toBe(524);
++  expect(response.headers.get("x-should-retry")).toBe("false");
++  expect(await response.text()).toContain("generation outcome unknown");
++  expect(cancel).toHaveBeenCalledTimes(1);
++  expect(fx.append).toHaveBeenCalledWith(expect.objectContaining({ status: "FAILED 524" }));
++  expect(fx.select).toHaveBeenCalledTimes(1);
++  expect(fx.fetch).toHaveBeenCalledTimes(1);
++  expect(fx.pools).not.toHaveBeenCalled();
++  expect(fx.markUnavailable).not.toHaveBeenCalled();
++});
++
++it("never rotates after an ambiguous reset after send", async () => {
++  fx.fetch.mockRejectedValueOnce(networkError("ECONNRESET"));
++  const response = await run();
++  expect(response.status).toBe(502);
++  expect(response.headers.get("x-should-retry")).toBe("false");
++  expect(fx.fetch).toHaveBeenCalledTimes(1);
++  expect(fx.pools).not.toHaveBeenCalled();
++  expect(fx.markUnavailable).not.toHaveBeenCalled();
++});
++
++it("retains normal 429 failover, with sequential accounts on the primary", async () => {
++  fx.fetch.mockResolvedValueOnce(Response.json({ error: { message: "rate limit" } }, { status: 429 })).mockResolvedValueOnce(sse(completed));
++  const response = await run(undefined, fx.muse);
++  expect(response.status).toBe(200);
++  await response.text();
++  expect(fx.fetch.mock.calls.map(([url, options]) => [url, options.headers.get("authorization")])).toEqual([
++    [relay, "Bearer fixture-first"], [relay, "Bearer fixture-second"],
++  ]);
++  expect(fx.pools).not.toHaveBeenCalled();
++});
++
++it("does not start another request when headers time out", async () => {
++  vi.useFakeTimers();
++  fx.fetch.mockImplementationOnce((_url, { signal }) => new Promise((_, reject) => {
++    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
++  }));
++  const pending = run();
++  await vi.advanceTimersByTimeAsync(FETCH_CONNECT_TIMEOUT_MS + 1);
++  const response = await pending;
++  expect(response.status).toBe(504);
++  expect(response.headers.get("x-should-retry")).toBe("false");
++  expect(fx.fetch).toHaveBeenCalledTimes(1);
++  expect(fx.pools).not.toHaveBeenCalled();
++});
++
++it.each([false, true])("never duplicates generation on stream stall (tool started=%s)", async started => {
++  vi.useFakeTimers();
++  fx.fetch.mockResolvedValueOnce(sse(new ReadableStream({
++    start(controller) { if (started) controller.enqueue(encoder.encode(tool)); },
++  })));
++  const response = await run();
++  expect(response.headers.get("x-should-retry")).toBe("false");
++  const text = response.text();
++  await vi.advanceTimersByTimeAsync(STREAM_STALL_TIMEOUT_MS + 1);
++  const wire = await text;
++  expect(wire).toContain("response.failed");
++  expect(wire.split("call-fixture").length - 1).toBe(started ? 1 : 0);
++  expect(fx.fetch).toHaveBeenCalledTimes(1);
++  expect(fx.pools).not.toHaveBeenCalled();
++});
++
++it.each(["wait", "peek"])("does not dispatch a further combo member after cancellation during %s", async stage => {
++  vi.useFakeTimers();
++  const client = new AbortController();
++  let upstream;
++  let markWaiting;
++  const waiting = new Promise(resolve => { markWaiting = resolve; });
++  const first = stage === "wait"
++    ? Response.json({ error: { message: "busy" } }, { status: 429, headers: { "Retry-After": "1" } })
++    : sse(new ReadableStream({ start(controller) { upstream = controller; } }));
++  const handleSingleModel = vi.fn(async () => first);
++  const result = handleComboChat({
++    body: {}, models: stage === "wait" ? ["muse/first"] : ["muse/first", "muse/backup"],
++    handleSingleModel, clientSignal: client.signal,
++    holdDeadlineAt: Date.now() + 4000,
++    log: { info: (_tag, message) => { if (message.includes("waiting")) markWaiting(); }, warn() {} },
++  });
++  if (stage === "wait") await waiting;
++  else await vi.advanceTimersByTimeAsync(1);
++  client.abort("fixture abort");
++  if (stage === "peek") upstream.close();
++  await expect(result).resolves.toMatchObject({ status: 499 });
++  expect(handleSingleModel).toHaveBeenCalledTimes(1);
++});

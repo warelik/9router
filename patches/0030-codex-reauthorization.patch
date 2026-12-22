@@ -1,0 +1,942 @@
+From ed814fc362e11db9e605680ef2085a0328797958 Mon Sep 17 00:00:00 2001
+From: downstream <downstream@local>
+Date: Tue, 22 Dec 2026 12:22:23 +0000
+Subject: [PATCH] Persist Codex reauthorization per credential generation
+ without discarding valid access
+
+---
+ open-sse/handlers/chatCore.js                 |  18 +-
+ open-sse/handlers/codexStt.js                 |   4 +-
+ open-sse/services/oauthCredentialManager.js   |   4 +-
+ open-sse/services/tokenRefresh/providers.js   |  10 +-
+ open-sse/services/usage/codex.js              |   5 +-
+ .../dashboard/providers/[id]/ConnectionRow.js |   2 +
+ src/app/api/usage/[connectionId]/route.js     |  21 +-
+ src/lib/db/repos/connectionsRepo.js           |  16 +-
+ src/sse/handlers/chat.js                      |  38 +++-
+ src/sse/handlers/stt.js                       |  32 ++-
+ src/sse/services/auth.js                      |  15 +-
+ src/sse/services/backgroundTokenRefresh.js    |   1 +
+ src/sse/services/codexQuotaRecovery.js        |   5 +-
+ src/sse/services/codexReauth.js               |   9 +
+ src/sse/services/tokenRefresh.js              |  96 +++++++-
+ tests/unit/codex-reauth-state.test.js         | 208 ++++++++++++++++++
+ tests/unit/codex-refresh-token.test.js        |   4 +
+ .../unit/codex-stt-persisted-refresh.test.js  |   2 +
+ 18 files changed, 455 insertions(+), 35 deletions(-)
+ create mode 100644 src/sse/services/codexReauth.js
+ create mode 100644 tests/unit/codex-reauth-state.test.js
+
+diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
+index f02b283..ab6cb46 100644
+--- a/open-sse/handlers/chatCore.js
++++ b/open-sse/handlers/chatCore.js
+@@ -60,7 +60,7 @@ export function stripContinuityFields(body) {
+  * @param {object} options.credentials - Provider credentials
+  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
+  */
+-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
++export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
+   if (credentials) credentials._geminiServerPartsSessionId = null;
+   const { provider, model } = modelInfo;
+   if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+@@ -548,6 +548,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
+   }
+ 
++  let codexRefreshBlocked;
+   // Handle 401/403 - try token refresh (skip for noAuth providers)
+   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
+     try {
+@@ -556,6 +557,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+       // refreshWithRetry's 2nd/3rd attempt reuses the already-consumed RT →
+       // invalid_grant → auth_failed retryable=false.
+       const newCredentials = await refreshWithRetry(async () => {
++        if (refreshCodex) return refreshCodex(credentials, providerResponse.status);
+         const result = await executor.refreshCredentials(credentials, log);
+         if (result?.refreshToken && result.refreshToken !== credentials.refreshToken) {
+           if (result.accessToken) credentials.accessToken = result.accessToken;
+@@ -563,10 +565,12 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+         }
+         return result;
+       }, 3, log);
+-      if (newCredentials?.accessToken || newCredentials?.copilotToken) {
++      if (refreshCodex && newCredentials?.error === "unrecoverable_refresh_error") {
++        codexRefreshBlocked = newCredentials.message;
++      } else if (newCredentials?.accessToken || newCredentials?.copilotToken) {
+         if (log?.line) log.line(reqTag, "🔑", `TOKEN REFRESHED · ${provider}/${model}`);
+         Object.assign(credentials, newCredentials);
+-        if (onCredentialsRefreshed) {
++        if (!refreshCodex && onCredentialsRefreshed) {
+           try { await onCredentialsRefreshed(newCredentials); } catch (e) { log?.warn?.("TOKEN", `onCredentialsRefreshed failed: ${e.message}`); }
+         }
+         try {
+@@ -585,13 +589,14 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+             proxyOptions,
+             providerOverrides,
+           });
+-          if (retryResult.response.ok) {
++          if (retryResult.response.ok || refreshCodex) {
++            if (refreshCodex) providerResponse.body?.cancel().catch(() => {});
+             providerResponse = retryResult.response;
+             providerUrl = retryResult.url;
+             providerResponseFormat = retryResult.responseFormat || targetFormat;
+           }
+         } catch { log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`); }
+-      } else {
++      } else if (!newCredentials?.skipped) {
+         log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed`);
+       }
+     } catch (e) {
+@@ -649,6 +654,9 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+       log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
+     }
+     reqLogger.logError(new Error(message), finalBody || translatedBody);
++    if (codexRefreshBlocked) {
++      return { ...createErrorResult(statusCode, codexRefreshBlocked), codexReauthRequired: true };
++    }
+     const result = createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
+     return nativeErrorResponse ? { ...result, response: nativeErrorResponse, nativeResponse: true } : result;
+   }
+diff --git a/open-sse/handlers/codexStt.js b/open-sse/handlers/codexStt.js
+index b1af072..39ff60f 100644
+--- a/open-sse/handlers/codexStt.js
++++ b/open-sse/handlers/codexStt.js
+@@ -80,7 +80,9 @@ export async function transcribeCodex({ formData, credentials, signal: clientSig
+     }, proxyOptions);
+     if (!response.ok) {
+       await response.body?.cancel();
+-      return createErrorResult(response.status >= 400 && response.status <= 599 ? response.status : 502, "Codex transcription failed");
++      const result = createErrorResult(response.status >= 400 && response.status <= 599 ? response.status : 502, "Codex transcription failed");
++      if (response.status === 401) result.upstreamAuthRejected = true;
++      return result;
+     }
+     const bytes = await readBounded(response.body, 1024 * 1024, signal, 502);
+     let data;
+diff --git a/open-sse/services/oauthCredentialManager.js b/open-sse/services/oauthCredentialManager.js
+index 75bebd5..2aed7d5 100644
+--- a/open-sse/services/oauthCredentialManager.js
++++ b/open-sse/services/oauthCredentialManager.js
+@@ -128,7 +128,9 @@ function getRefreshLockKey(provider, credentials) {
+     credentials?.name ||
+     credentials?.refreshToken?.slice?.(-16) ||
+     "default";
+-  return `${provider}:${stableId}`;
++  return provider === "codex"
++    ? JSON.stringify([provider, stableId, credentials?.lastRefreshAt, credentials?.refreshToken, credentials?.accessToken])
++    : `${provider}:${stableId}`;
+ }
+ 
+ export async function withCredentialRefreshLock(provider, credentials, refreshFn) {
+diff --git a/open-sse/services/tokenRefresh/providers.js b/open-sse/services/tokenRefresh/providers.js
+index 2e5e360..97083ac 100644
+--- a/open-sse/services/tokenRefresh/providers.js
++++ b/open-sse/services/tokenRefresh/providers.js
+@@ -275,19 +275,15 @@ export async function refreshCodexToken(refreshToken, log) {
+       if (!response.ok) {
+         const errorText = await response.text();
+         const failure = classifyOAuthRefreshError(errorText, response.status);
+-        if (failure.permanent) {
++        if (failure.permanent && (response.status === 400 || response.status === 401 || response.status === 403)) {
+           log?.error?.("TOKEN_REFRESH", "Codex refresh token already used or invalid. Re-auth required.", {
+             status: response.status,
+-            code: failure.code,
+           });
+           return { error: "unrecoverable_refresh_error", code: failure.code };
+         }
+ 
+         log?.error?.("TOKEN_REFRESH", "Failed to refresh Codex token", {
+           status: response.status,
+-          error: errorText,
+-          code: failure.code,
+-          permanent: failure.permanent,
+         });
+         return null;
+       }
+@@ -307,8 +303,8 @@ export async function refreshCodexToken(refreshToken, log) {
+         idToken: tokens.id_token,
+         expiresIn: tokens.expires_in,
+       };
+-    } catch (error) {
+-      log?.error?.("TOKEN_REFRESH", `Network error refreshing Codex token: ${error.message}`);
++    } catch {
++      log?.error?.("TOKEN_REFRESH", "Network error refreshing Codex token");
+       return null;
+     }
+   }, log);
+diff --git a/open-sse/services/usage/codex.js b/open-sse/services/usage/codex.js
+index 67d91c4..9dd8a9f 100644
+--- a/open-sse/services/usage/codex.js
++++ b/open-sse/services/usage/codex.js
+@@ -115,7 +115,10 @@ export async function getCodexUsage(accessToken, proxyOptions = null) {
+     }, proxyOptions);
+ 
+     if (!response.ok) {
+-      return { message: `Codex connected. Usage API temporarily unavailable (${response.status}).` };
++      return {
++        message: `Codex connected. Usage API temporarily unavailable (${response.status}).`,
++        ...(response.status === 401 && { upstreamAuthRejected: true }),
++      };
+     }
+ 
+     const data = await response.json();
+diff --git a/src/app/(dashboard)/dashboard/providers/[id]/ConnectionRow.js b/src/app/(dashboard)/dashboard/providers/[id]/ConnectionRow.js
+index 97f9d0d..4ee87ec 100644
+--- a/src/app/(dashboard)/dashboard/providers/[id]/ConnectionRow.js
++++ b/src/app/(dashboard)/dashboard/providers/[id]/ConnectionRow.js
+@@ -231,6 +231,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
+               </span>
+             )}
+             <span className="text-xs text-text-muted">#{connection.priority}</span>
++            {connection.codexReauthRequired && <Badge variant="warning" size="sm">Sign in again</Badge>}
+             {connection.globalPriority && (
+               <span className="text-xs text-text-muted">Auto: {connection.globalPriority}</span>
+             )}
+@@ -352,6 +353,7 @@ ConnectionRow.propTypes = {
+     isActive: PropTypes.bool,
+     lastError: PropTypes.string,
+     priority: PropTypes.number,
++    codexReauthRequired: PropTypes.bool,
+     globalPriority: PropTypes.number,
+   }).isRequired,
+   proxyPools: PropTypes.arrayOf(PropTypes.shape({
+diff --git a/src/app/api/usage/[connectionId]/route.js b/src/app/api/usage/[connectionId]/route.js
+index ec5d8a3..0db2bb1 100644
+--- a/src/app/api/usage/[connectionId]/route.js
++++ b/src/app/api/usage/[connectionId]/route.js
+@@ -9,6 +9,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+ import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
+ import { isLeaseConnection } from "open-sse/services/minimaxCodeLease.js";
+ import { releaseRateLimitFromUsage } from "@/sse/services/auth.js";
++import { CODEX_REAUTH_MESSAGE, isCodexAccessBlocked } from "@/sse/services/codexReauth.js";
+ 
+ // Detect auth-expired messages returned by usage providers instead of throwing
+ const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
+@@ -23,7 +24,14 @@ function isAuthExpiredMessage(usage) {
+  * @param {boolean} force - Skip needsRefresh check and always attempt refresh
+  * @returns Promise<{ connection, refreshed: boolean }>
+  */
+-export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null) {
++export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null, accessRejected = false) {
++  if (connection.provider === "codex" && connection.id) {
++    const { checkAndRefreshToken } = await import("@/sse/services/tokenRefresh.js");
++    const credentials = await checkAndRefreshToken("codex", { ...connection, _connection: connection }, { force, accessRejected });
++    if (isCodexAccessBlocked(credentials) || !credentials.accessToken) throw new Error(CODEX_REAUTH_MESSAGE);
++    if (force && credentials.codexReauthRequired) throw new Error(CODEX_REAUTH_MESSAGE);
++    return { connection: credentials._connection, refreshed: credentials.accessToken !== connection.accessToken };
++  }
+   // Re-read latest tokens: OpenAI rotates the refresh token on every refresh, and
+   // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
+   const latest = connection.id ? await getProviderConnectionById(connection.id) : null;
+@@ -193,11 +201,16 @@ export async function GET(request, { params }) {
+ 
+     // If provider returned an auth-expired message instead of throwing,
+     // force-refresh token and retry once (OAuth only)
+-    if (isOAuth && isAuthExpiredMessage(usage) && connection.refreshToken) {
++    const codexAccessRejected = connection.provider === "codex" && usage?.upstreamAuthRejected === true;
++    if (isOAuth && (codexAccessRejected || (connection.refreshToken && isAuthExpiredMessage(usage)))) {
+       try {
+-        const retryResult = await refreshAndUpdateCredentials(connection, true, proxyOptions);
++        const retryResult = connection.provider === "codex"
++          ? await refreshAndUpdateCredentials(connection, true, proxyOptions, codexAccessRejected)
++          : await refreshAndUpdateCredentials(connection, true, proxyOptions);
+         connection = retryResult.connection;
+-        usage = await getUsageForProvider(connection, proxyOptions, readOptions);
++        if (connection.provider !== "codex" || retryResult.refreshed) {
++          usage = await getUsageForProvider(connection, proxyOptions, readOptions);
++        }
+       } catch (retryError) {
+         console.warn(`[Usage] ${connection.provider}: force refresh failed: ${retryError.message}`);
+       }
+diff --git a/src/lib/db/repos/connectionsRepo.js b/src/lib/db/repos/connectionsRepo.js
+index d7a3828..81dfeb9 100644
+--- a/src/lib/db/repos/connectionsRepo.js
++++ b/src/lib/db/repos/connectionsRepo.js
+@@ -71,6 +71,13 @@ const OPTIONAL_FIELDS = [
+ const MODEL_LOCK_PREFIX = "modelLock_";
+ 
+ function resetHealthStateOnActivation(existing, patch) {
++  if (existing.provider === "codex") {
++    if (patch.refreshToken && patch.refreshToken !== existing.refreshToken) {
++      patch = { ...patch, codexReauthRequired: false, codexAccessRejected: false };
++    } else if (Object.hasOwn(patch, "accessToken") && patch.accessToken !== existing.accessToken) {
++      patch = { ...patch, codexAccessRejected: false };
++    }
++  }
+   if (patch?.testStatus !== "active") return patch;
+ 
+   const normalized = {
+@@ -329,7 +336,7 @@ export async function createProviderConnection(data) {
+ }
+ 
+ // Critical: OAuth refresh token race — atomic merge inside transaction
+-export async function updateProviderConnection(id, data) {
++export async function updateProviderConnection(id, data, expectedCredentials = null) {
+   const db = await getAdapter();
+   let result;
+   let resync = false;
+@@ -337,6 +344,13 @@ export async function updateProviderConnection(id, data) {
+     const row = db.get(`SELECT * FROM providerConnections WHERE id = ?`, [id]);
+     if (!row) { result = null; return; }
+     const existing = rowToConn(row);
++    if (expectedCredentials && (existing.provider !== "codex" ||
++      existing.refreshToken !== expectedCredentials.refreshToken ||
++      existing.accessToken !== expectedCredentials.accessToken ||
++      existing.lastRefreshAt !== expectedCredentials.lastRefreshAt)) {
++      result = null;
++      return;
++    }
+     const normalized = resetHealthStateOnActivation(existing, data);
+     const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };
+     upsert(db, merged);
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index 3cbdd49..8714f58 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -32,6 +32,7 @@ import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
+ import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
+ import * as log from "../utils/logger.js";
+ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
++import { CODEX_REAUTH_MESSAGE, isCodexAccessBlocked } from "../services/codexReauth.js";
+ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
+ import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
+ import { extractClientApiKey, getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
+@@ -443,7 +444,13 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+   let waitedForAccount = false;
+ 
+   while (true) {
+-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
++    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
++      requestedModel: requestedModel || model,
++      ...(provider === "codex" && { reportReauth: true }),
++    });
++    if (provider === "codex" && credentials?.codexReauthRequired && !credentials.connectionId) {
++      return errorResponseForClient(HTTP_STATUS.UNAUTHORIZED, CODEX_REAUTH_MESSAGE, options);
++    }
+ 
+     // All accounts unavailable
+     if (!credentials || credentials.allRateLimited) {
+@@ -492,6 +499,13 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+ 
+     // Account selection shown in the unified "▶" line (acc:...)
+     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
++    if (provider === "codex" && isCodexAccessBlocked(refreshedCredentials)) {
++      excludeConnectionIds.add(credentials.connectionId);
++      lastStatus = HTTP_STATUS.UNAUTHORIZED;
++      lastError = CODEX_REAUTH_MESSAGE;
++      lastHeaders = null;
++      continue;
++    }
+ 
+     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
+     if ((provider === "antigravity" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
+@@ -545,6 +559,18 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+       // Detect source format by endpoint + body
+       sourceFormatOverride: options.sourceFormatOverride || (request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null),
+       serverPartsTenant: options.serverPartsTenant,
++      ...(provider === "codex" && {
++        refreshCodex: async (denied, status) => {
++          const renewed = await checkAndRefreshToken(provider, denied, {
++            force: true, reactive: true, accessRejected: status === HTTP_STATUS.UNAUTHORIZED,
++          });
++          if (isCodexAccessBlocked(renewed)) return { error: "unrecoverable_refresh_error", message: CODEX_REAUTH_MESSAGE };
++          if (renewed.codexReauthRequired && renewed.accessToken === denied.accessToken) return { skipped: true };
++          if (!renewed.accessToken || renewed.accessToken === denied.accessToken) return null;
++          const { accessToken, refreshToken, idToken, expiresAt, expiresIn, lastRefreshAt, providerSpecificData, codexReauthRequired, codexAccessRejected } = renewed;
++          return { accessToken, refreshToken, idToken, expiresAt, expiresIn, lastRefreshAt, providerSpecificData, codexReauthRequired, codexAccessRejected };
++        },
++      }),
+       onCredentialsRefreshed: async (newCreds) => {
+         await updateProviderCredentials(credentials.connectionId, {
+           ...newCreds,
+@@ -558,6 +584,9 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+         clearAntigravityStrikes(credentials.connectionId, model);
+       },
+       onRequestFailure: async ({ status, error, resetsAtMs }) => {
++        if (provider === "codex" && status === HTTP_STATUS.UNAUTHORIZED) {
++          await checkAndRefreshToken(provider, refreshedCredentials, { accessRejected: true, markRejectedOnly: true });
++        }
+         // Headers may already be sent. Retain the failed stream and make the
+         // account/model unavailable to subsequent requests through the usual path.
+         if (provider === "antigravity" && (status === 409 || status === 429)) {
+@@ -574,6 +603,13 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+     if (result.success) return result.response;
+     if (result.requestScoped) return requestScopedResponse(chatCoreErrorResponse(result, options));
+     if (result.status === 499 || request?.signal?.aborted) return chatCoreErrorResponse(result, options);
++    if (provider === "codex" && result.codexReauthRequired) {
++      excludeConnectionIds.add(credentials.connectionId);
++      lastStatus = result.status;
++      lastError = result.error;
++      lastHeaders = null;
++      continue;
++    }
+ 
+     // A request-scoped Claude failure (model-level 429, entitlement refusal,
+     // transport error) belongs to this request. Rotating accounts or cooling
+diff --git a/src/sse/handlers/stt.js b/src/sse/handlers/stt.js
+index 0bcc788..961d11d 100644
+--- a/src/sse/handlers/stt.js
++++ b/src/sse/handlers/stt.js
+@@ -11,6 +11,7 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
+ import { AI_PROVIDERS } from "@/shared/constants/providers";
+ import * as log from "../utils/logger.js";
+ import { checkAndRefreshToken } from "../services/tokenRefresh.js";
++import { CODEX_REAUTH_MESSAGE, isCodexAccessBlocked } from "../services/codexReauth.js";
+ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
+ 
+ // Providers requiring credentials for STT
+@@ -89,7 +90,10 @@ export async function handleStt(request) {
+   while (true) {
+     let credentials = isXai
+       ? await getProviderCredentials(provider, excludeConnectionIds, model, { authType: "apikey" })
+-      : await getProviderCredentials(provider, excludeConnectionIds, model);
++      : await getProviderCredentials(provider, excludeConnectionIds, model, provider === "codex" ? { reportReauth: true } : undefined);
++    if (provider === "codex" && credentials?.codexReauthRequired && !credentials.connectionId) {
++      return errorResponse(HTTP_STATUS.UNAUTHORIZED, CODEX_REAUTH_MESSAGE);
++    }
+ 
+     if (!credentials || credentials.allRateLimited) {
+       if (credentials?.allRateLimited) {
+@@ -107,16 +111,33 @@ export async function handleStt(request) {
+     try {
+       const isCodex = provider === "codex";
+       if (isCodex) credentials = await checkAndRefreshToken(provider, credentials);
++      if (isCodex && isCodexAccessBlocked(credentials)) {
++        excludeConnectionIds.add(credentials.connectionId);
++        lastStatus = HTTP_STATUS.UNAUTHORIZED;
++        lastError = CODEX_REAUTH_MESSAGE;
++        continue;
++      }
+       const proxyOptions = isCodex
+         ? await resolveConnectionProxyConfig(credentials._connection?.providerSpecificData || credentials.providerSpecificData)
+         : undefined;
+       const args = { provider, model, formData, credentials, sttConfig: AI_PROVIDERS[provider]?.sttConfig, transport: modelTransport, signal: request.signal, proxyOptions };
+       if (isXai) args.proxyOptions = await resolveConnectionProxyConfig(credentials._connection?.providerSpecificData || credentials.providerSpecificData);
+       result = await handleSttCore(args);
+-      if (isCodex && result.status === 401 && credentials.refreshToken && !request.signal.aborted) {
++      if (isCodex && result.status === HTTP_STATUS.UNAUTHORIZED && result.upstreamAuthRejected && !request.signal.aborted) {
+         const previous = credentials.accessToken;
+-        credentials = await checkAndRefreshToken(provider, credentials, { force: true });
+-        if (credentials.accessToken !== previous) result = await handleSttCore({ ...args, credentials });
++        credentials = await checkAndRefreshToken(provider, credentials, { force: true, accessRejected: true });
++        if (isCodexAccessBlocked(credentials)) {
++          excludeConnectionIds.add(credentials.connectionId);
++          lastStatus = HTTP_STATUS.UNAUTHORIZED;
++          lastError = CODEX_REAUTH_MESSAGE;
++          continue;
++        }
++        if (credentials.accessToken && credentials.accessToken !== previous) {
++          result = await handleSttCore({ ...args, credentials });
++          if (result.upstreamAuthRejected) {
++            await checkAndRefreshToken(provider, credentials, { accessRejected: true, markRejectedOnly: true });
++          }
++        }
+       }
+       if (result.success) {
+         if (isCodex) await clearAccountError(credentials.connectionId, credentials, model);
+@@ -131,6 +152,9 @@ export async function handleStt(request) {
+     if (provider === "codex" && [400, 413, 504].includes(result.status)) {
+       return result.response || errorResponse(result.status, result.error);
+     }
++    if (provider === "codex" && result.status === HTTP_STATUS.UNAUTHORIZED && !result.upstreamAuthRejected) {
++      return result.response || errorResponse(result.status, result.error);
++    }
+ 
+     if (isXai && [400, 413, 415, 422, 504].includes(result.status)) {
+       return result.response || errorResponse(result.status, result.error);
+diff --git a/src/sse/services/auth.js b/src/sse/services/auth.js
+index 4c60b81..dd9f068 100644
+--- a/src/sse/services/auth.js
++++ b/src/sse/services/auth.js
+@@ -8,6 +8,7 @@ import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.
+ import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
+ import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
+ import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
++import { isCodexAccessBlocked } from "./codexReauth.js";
+ import * as log from "../utils/logger.js";
+ 
+ // Providers whose usage endpoint can prove an upstream rate limit was reset early.
+@@ -154,7 +155,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+ 
+     // Filter out model-locked, excluded, start-saturated, and Antigravity quota-exhausted connections.
+     const selectionNow = Date.now();
+-    const availableConnections = connections.filter(c => {
++    const routingConnections = providerId === "codex"
++      ? connections.filter(c => !isCodexAccessBlocked(c, selectionNow))
++      : connections;
++    const availableConnections = routingConnections.filter(c => {
+       if (excludeSet.has(c.id)) return false;
+       if (isModelLockActive(c, model)) return false;
+       if (isAzureDeployment) {
+@@ -190,11 +194,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+ 
+     if (availableConnections.length === 0) {
+       // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
+-      const lockedConns = connections.filter(c => isModelLockActive(c, model));
++      if (routingConnections.length === 0) return options?.reportReauth ? { codexReauthRequired: true } : null;
++      const lockedConns = routingConnections.filter(c => isModelLockActive(c, model));
+       const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
+       // Start-saturated accounts also free up with time; their slot expiry is
+       // a valid retryAfter for the allRateLimited contract (callers may wait).
+-      for (const c of connections) {
++      for (const c of routingConnections) {
+         const saturatedUntil = accountStartSaturatedUntil(c.id, selectionNow);
+         if (saturatedUntil) expiries.push(new Date(saturatedUntil).toISOString());
+       }
+@@ -296,6 +301,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+       expiresAt: connection.expiresAt,
+       expiresIn: connection.expiresIn,
+       lastRefreshAt: connection.lastRefreshAt,
++      ...(providerId === "codex" && {
++        codexReauthRequired: connection.codexReauthRequired === true,
++        codexAccessRejected: connection.codexAccessRejected === true,
++      }),
+       projectId: connection.projectId,
+       connectionName: connection.displayName || connection.name || connection.email || connection.id,
+       copilotToken: connection.providerSpecificData?.copilotToken,
+diff --git a/src/sse/services/backgroundTokenRefresh.js b/src/sse/services/backgroundTokenRefresh.js
+index b83bf33..1d94b70 100644
+--- a/src/sse/services/backgroundTokenRefresh.js
++++ b/src/sse/services/backgroundTokenRefresh.js
+@@ -55,6 +55,7 @@ export function selectConnectionsNeedingRefresh(connections, nowMs = Date.now())
+     const authType = String(conn.authType || "").toLowerCase().replace(/_/g, "");
+     if (authType !== "oauth") continue;
+     if (!conn.refreshToken) continue;
++    if (conn.provider === "codex" && conn.codexReauthRequired) continue;
+ 
+     const expiresAtMs = getCredentialExpiryMs(conn);
+     if (expiresAtMs === null) continue;
+diff --git a/src/sse/services/codexQuotaRecovery.js b/src/sse/services/codexQuotaRecovery.js
+index 9e013be..9ab20e0 100644
+--- a/src/sse/services/codexQuotaRecovery.js
++++ b/src/sse/services/codexQuotaRecovery.js
+@@ -14,6 +14,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+ import { isModelLockActive, buildClearModelLocksUpdate } from "open-sse/services/accountFallback.js";
+ import { getCodexUsage } from "open-sse/services/usage.js";
+ import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
++import { isCodexAccessBlocked } from "./codexReauth.js";
+ import * as log from "../utils/logger.js";
+ 
+ // A genuinely limited account keeps failing requests, so cap the probes at one
+@@ -43,7 +44,7 @@ async function probeConnection(conn) {
+     } catch (refreshError) {
+       log.debug("AUTH", `codex | refresh before usage probe failed: ${refreshError.message}`);
+     }
+-    if (!connection.accessToken) return false;
++    if (!connection.accessToken || isCodexAccessBlocked(connection)) return false;
+ 
+     const usage = await getCodexUsage(connection.accessToken, proxyOptions);
+     // A non-OK usage response carries a message, not limitReached. Treat any
+@@ -79,7 +80,7 @@ export async function recoverCodexRateLimitLocks(providerId, model) {
+     }
+ 
+     const locked = connections.filter((conn) =>
+-      isModelLockActive(conn, model) && Number(conn.errorCode) === 429
++      !isCodexAccessBlocked(conn, now) && isModelLockActive(conn, model) && Number(conn.errorCode) === 429
+     );
+     if (locked.length === 0) return false;
+ 
+diff --git a/src/sse/services/codexReauth.js b/src/sse/services/codexReauth.js
+new file mode 100644
+index 0000000..45585b0
+--- /dev/null
++++ b/src/sse/services/codexReauth.js
+@@ -0,0 +1,9 @@
++export const CODEX_REAUTH_MESSAGE = "Codex connection requires sign-in again.";
++
++export function isCodexAccessBlocked(credentials, now = Date.now()) {
++  return credentials.codexReauthRequired === true && (
++    credentials.codexAccessRejected === true ||
++    !credentials.accessToken ||
++    !(Date.parse(credentials.expiresAt || credentials.tokenExpiresAt) > now)
++  );
++}
+diff --git a/src/sse/services/tokenRefresh.js b/src/sse/services/tokenRefresh.js
+index 5443e8c..f9a9be5 100644
+--- a/src/sse/services/tokenRefresh.js
++++ b/src/sse/services/tokenRefresh.js
+@@ -21,7 +21,8 @@ import {
+   getAllAccessTokens as _getAllAccessTokens,
+   refreshKiroToken as _refreshKiroToken,
+   refreshNousToken as _refreshNousToken,
+-  getRefreshLeadMs as _getRefreshLeadMs
++  getRefreshLeadMs as _getRefreshLeadMs,
++  isUnrecoverableRefreshError,
+ } from "open-sse/services/tokenRefresh.js";
+ import {
+   refreshProviderCredentials as _refreshProviderCredentials,
+@@ -164,7 +165,7 @@ function _refreshProjectId(provider, connectionId, accessToken) {
+  * @param {object} newCredentials
+  * @returns {Promise<boolean>}
+  */
+-export async function updateProviderCredentials(connectionId, newCredentials) {
++export async function updateProviderCredentials(connectionId, newCredentials, expectedCredentials = null) {
+   try {
+     const updates = {};
+ 
+@@ -199,7 +200,9 @@ export async function updateProviderCredentials(connectionId, newCredentials) {
+     }
+     if (newCredentials.projectId)            updates.projectId = newCredentials.projectId;
+ 
+-    const result = await updateProviderConnection(connectionId, updates);
++    const result = expectedCredentials
++      ? await updateProviderConnection(connectionId, updates, expectedCredentials)
++      : await updateProviderConnection(connectionId, updates);
+     log.info("TOKEN_REFRESH", "Credentials updated in localDb", {
+       connectionId,
+       success: !!result
+@@ -214,6 +217,78 @@ export async function updateProviderCredentials(connectionId, newCredentials) {
+   }
+ }
+ 
++const RESOLVED_PROXY_FIELDS = [
++  "connectionProxyEnabled", "connectionProxyUrl", "connectionNoProxy",
++  "connectionProxyPoolId", "vercelRelayUrl", "strictProxy",
++];
++
++function adoptCodexCredentials(credentials, latest) {
++  const refreshToken = latest.codexReauthRequired ? undefined : latest.refreshToken;
++  const resolvedProxy = {};
++  if (credentials._connection && credentials.providerSpecificData) {
++    for (const field of RESOLVED_PROXY_FIELDS) {
++      if (Object.hasOwn(credentials.providerSpecificData, field)) resolvedProxy[field] = credentials.providerSpecificData[field];
++    }
++  }
++  return {
++    ...credentials,
++    refreshToken,
++    accessToken: latest.accessToken,
++    idToken: latest.idToken,
++    providerSpecificData: credentials._connection
++      ? { ...latest.providerSpecificData, ...resolvedProxy }
++      : latest.providerSpecificData ?? credentials.providerSpecificData,
++    expiresAt: latest.expiresAt || latest.tokenExpiresAt,
++    expiresIn: latest.expiresIn,
++    lastRefreshAt: latest.lastRefreshAt,
++    codexReauthRequired: latest.codexReauthRequired === true,
++    codexAccessRejected: latest.codexAccessRejected === true,
++    ...(credentials._connection && { _connection: { ...latest, refreshToken } }),
++  };
++}
++
++async function checkPersistedCodex(credentials, latest, options) {
++  const creds = adoptCodexCredentials(credentials, latest);
++  const reload = async () => {
++    const current = await getProviderConnectionById(latest.id);
++    return current?.provider === "codex" ? adoptCodexCredentials(credentials, current)
++      : adoptCodexCredentials(credentials, { codexReauthRequired: true });
++  };
++  const sameAccess = Boolean(credentials.accessToken) && latest.accessToken === credentials.accessToken;
++  if (latest.codexReauthRequired) {
++    if (options.accessRejected && sameAccess && !latest.codexAccessRejected) {
++      const updated = await updateProviderConnection(latest.id, { codexAccessRejected: true }, latest);
++      return updated ? adoptCodexCredentials(credentials, updated) : reload();
++    }
++    return creds;
++  }
++  if (options.markRejectedOnly || ((options.reactive || options.accessRejected) && !sameAccess)) return creds;
++  if (!creds.refreshToken || (!options.force && !_shouldRefreshCredentials("codex", creds))) return creds;
++
++  const fresh = await _refreshProviderCredentials("codex", creds, log);
++  if (isUnrecoverableRefreshError(fresh)) {
++    const updated = await updateProviderConnection(latest.id, {
++      codexReauthRequired: true,
++      ...(options.accessRejected && sameAccess && { codexAccessRejected: true }),
++    }, latest);
++    return updated ? adoptCodexCredentials(credentials, updated) : reload();
++  }
++  if (fresh?.accessToken) {
++    await updateProviderCredentials(latest.id, {
++      ...fresh,
++      existingProviderSpecificData: latest.providerSpecificData,
++    }, latest);
++  }
++  const current = await getProviderConnectionById(latest.id);
++  if (current?.provider !== "codex") return adoptCodexCredentials(credentials, { codexReauthRequired: true });
++  if (options.accessRejected && sameAccess && current.codexReauthRequired && !current.codexAccessRejected &&
++      current.accessToken === latest.accessToken && current.refreshToken === latest.refreshToken && current.lastRefreshAt === latest.lastRefreshAt) {
++    const updated = await updateProviderConnection(current.id, { codexAccessRejected: true }, current);
++    return updated ? adoptCodexCredentials(credentials, updated) : reload();
++  }
++  return adoptCodexCredentials(credentials, current);
++}
++
+ // ─── Local-specific: proactive token refresh ─────────────────────────────────
+ 
+ /**
+@@ -222,7 +297,8 @@ export async function updateProviderCredentials(connectionId, newCredentials) {
+  *
+  * @param {string} provider
+  * @param {object} credentials
+- * @param {{ force?: boolean }} [options]  force=true skips the on-request lead check
++ * @param {{ force?: boolean, reactive?: boolean, accessRejected?: boolean, markRejectedOnly?: boolean }} [options]
++ *   force=true skips the on-request lead check
+  *   (used by background scheduler which applies a larger lead). Request path omits this.
+  * @returns {Promise<object>} updated credentials object
+  */
+@@ -235,7 +311,14 @@ export async function checkAndRefreshToken(provider, credentials, options = {})
+   // Adopt latest DB tokens: OpenAI rotates the refresh token on every refresh, and
+   // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
+   if (creds.connectionId) {
+-    const latest = await getProviderConnectionById(creds.connectionId).catch(() => null);
++    const latest = await getProviderConnectionById(creds.connectionId).catch(error => {
++      if (provider === "codex") throw error;
++      return null;
++    });
++    if (provider === "codex") {
++      if (latest?.provider === "codex") return checkPersistedCodex(creds, latest, options);
++      if (latest || creds._connection) return adoptCodexCredentials(creds, { codexReauthRequired: true });
++    }
+     const latestRefreshMs = Date.parse(latest?.lastRefreshAt || "");
+     const credsRefreshMs = Date.parse(creds.lastRefreshAt || "");
+     const dbIsNewer = Number.isFinite(latestRefreshMs)
+@@ -252,6 +335,9 @@ export async function checkAndRefreshToken(provider, credentials, options = {})
+   }
+ 
+   const force = options?.force === true;
++  if (provider === "codex" && (creds.codexReauthRequired || options.markRejectedOnly)) {
++    return adoptCodexCredentials(creds, creds);
++  }
+ 
+   // ── 1. Regular access-token expiry ────────────────────────────────────────
+   if (force || _shouldRefreshCredentials(provider, creds)) {
+diff --git a/tests/unit/codex-reauth-state.test.js b/tests/unit/codex-reauth-state.test.js
+new file mode 100644
+index 0000000..973f4bf
+--- /dev/null
++++ b/tests/unit/codex-reauth-state.test.js
+@@ -0,0 +1,208 @@
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
++  proxyAwareFetch: (...args) => globalThis.fetch(...args),
++}));
++vi.mock("../../src/sse/services/codexQuotaRecovery.js", () => ({ recoverCodexRateLimitLocks: async () => false }));
++vi.mock("../../open-sse/index.js", () => ({}));
++
++let db;
++let dir;
++let refresh;
++let fetchMock;
++let getProviderCredentials;
++let refreshUsage;
++let sequence = 0;
++
++async function openDb() {
++  vi.resetModules();
++  const { getAdapter } = await import("../../src/lib/db/driver.js");
++  await getAdapter();
++  db = await import("../../src/lib/db/repos/connectionsRepo.js");
++  ({ checkAndRefreshToken: refresh } = await import("../../src/sse/services/tokenRefresh.js"));
++  ({ getProviderCredentials } = await import("../../src/sse/services/auth.js"));
++  ({ refreshAndUpdateCredentials: refreshUsage } = await import("../../src/app/api/usage/[connectionId]/route.js"));
++  vi.stubGlobal("fetch", fetchMock);
++}
++
++function closeDb() {
++  globalThis._dbAdapter?.instance?.close();
++  delete globalThis._dbAdapter;
++}
++
++beforeAll(async () => {
++  dir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-codex-reauth-"));
++  vi.stubEnv("DATA_DIR", dir);
++  fetchMock = vi.fn();
++  await openDb();
++});
++
++beforeEach(async () => {
++  fetchMock.mockReset().mockRejectedValue(new Error("unexpected fixture request"));
++  await db.deleteProviderConnectionsByProvider("codex");
++});
++
++afterAll(() => {
++  closeDb();
++  vi.unstubAllGlobals();
++  vi.unstubAllEnvs();
++  fs.rmSync(dir, { recursive: true, force: true });
++});
++
++const recent = () => new Date().toISOString();
++const tomorrow = () => new Date(Date.now() + 86_400_000).toISOString();
++const invalidated = () => Response.json({ error: { code: "refresh_token_invalidated" } }, { status: 401 });
++const rotated = () => Response.json({ access_token: "access-rotated", refresh_token: "refresh-rotated", expires_in: 3600 });
++
++function seed(overrides = {}) {
++  const id = ++sequence;
++  return db.createProviderConnection({
++    provider: "codex", authType: "oauth", email: "fixture@example.test",
++    accessToken: `access-original-${id}`, refreshToken: `refresh-original-${id}`, expiresAt: tomorrow(),
++    lastRefreshAt: new Date(Date.now() - 9 * 86_400_000).toISOString(),
++    providerSpecificData: { chatgptAccountId: "fixture-account" }, ...overrides,
++  });
++}
++
++function deferredFetch(response) {
++  let release, started;
++  const ready = new Promise(resolve => { started = resolve; });
++  fetchMock.mockImplementationOnce(async () => {
++    await new Promise(resolve => { release = resolve; started(); });
++    return response();
++  });
++  return { ready, release: () => release() };
++}
++
++describe("persisted Codex reauthorization state", () => {
++  it("records one rejection across concurrent refreshes and keeps serving valid access after restart", async () => {
++    const account = await seed({ expiresAt: new Date(Date.now() + 20 * 60_000).toISOString() });
++    fetchMock.mockResolvedValueOnce(invalidated());
++    const [first, second] = await Promise.all([refresh("codex", account), refresh("codex", account)]);
++    for (const result of [first, second]) {
++      expect(result).toMatchObject({ codexReauthRequired: true, codexAccessRejected: false, accessToken: account.accessToken });
++      expect(result.refreshToken).toBeUndefined();
++    }
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++
++    await db.updateProviderConnection(account.id, { testStatus: "active" });
++    closeDb();
++    await openDb();
++    const saved = await db.getProviderConnectionById(account.id);
++    expect(saved).toMatchObject({ codexReauthRequired: true, accessToken: account.accessToken, refreshToken: account.refreshToken });
++    expect(await refresh("codex", account, { force: true })).toMatchObject({ codexReauthRequired: true, refreshToken: undefined });
++    const { runBackgroundTokenRefreshTick } = await import("../../src/sse/services/backgroundTokenRefresh.js");
++    await runBackgroundTokenRefreshTick();
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++
++  it.each([invalidated, rotated])("does not overwrite a new login with a stale in-flight refresh (%s)", async (reply) => {
++    const account = await seed();
++    const pending = deferredFetch(reply);
++    const oldAttempt = refresh("codex", account);
++    await pending.ready;
++    const freshLogin = {
++      accessToken: "access-new-login", refreshToken: "refresh-new-login", lastRefreshAt: account.lastRefreshAt,
++    };
++    await db.updateProviderConnection(account.id, freshLogin);
++    pending.release();
++    const result = await oldAttempt;
++    expect(result).toMatchObject({ ...freshLogin, codexReauthRequired: false });
++    expect(await db.getProviderConnectionById(account.id)).toMatchObject(freshLogin);
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++
++  it("keeps in-flight grants separate across logins with the same timestamp", async () => {
++    const account = await seed();
++    const pending = deferredFetch(invalidated);
++    const oldAttempt = refresh("codex", account);
++    await pending.ready;
++    try {
++      await db.updateProviderConnection(account.id, { accessToken: "access-new", refreshToken: "refresh-new" });
++      fetchMock.mockImplementationOnce(async () => rotated());
++      expect(await refresh("codex", account, { force: true })).toMatchObject({ accessToken: "access-rotated", codexReauthRequired: false });
++    } finally {
++      pending.release();
++      await oldAttempt;
++    }
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++  });
++
++  it("excludes expired or rejected marked access, keeps valid access, and clears markers on duplicate login", async () => {
++    const account = await seed({ priority: 1 });
++    const backup = await seed({ email: "backup@example.test", priority: 2, lastRefreshAt: recent() });
++    fetchMock.mockResolvedValueOnce(invalidated());
++    const marked = await refresh("codex", account);
++    expect((await getProviderCredentials("codex")).connectionId).toBe(account.id);
++    await db.updateProviderConnection(account.id, { expiresAt: "2000-01-01T00:00:00.000Z" });
++    expect((await getProviderCredentials("codex")).connectionId).toBe(backup.id);
++    await db.updateProviderConnection(account.id, { expiresAt: tomorrow() });
++    const forbidden = await refresh("codex", marked, { force: true, reactive: true });
++    expect(forbidden.codexAccessRejected).toBe(false);
++    await refresh("codex", { ...marked, accessToken: "access-from-different-request" }, { force: true, accessRejected: true });
++    expect((await db.getProviderConnectionById(account.id)).codexAccessRejected).toBeFalsy();
++    const rejected = await refresh("codex", marked, { force: true, accessRejected: true });
++    expect(rejected.codexAccessRejected).toBe(true);
++    expect((await getProviderCredentials("codex")).connectionId).toBe(backup.id);
++    await db.updateProviderConnection(account.id, { accessToken: "access-replaced-alone" });
++    expect(await db.getProviderConnectionById(account.id)).toMatchObject({ codexReauthRequired: true, codexAccessRejected: false });
++    const loggedIn = await seed({ priority: 1, accessToken: "access-fresh", refreshToken: "refresh-fresh", lastRefreshAt: recent() });
++    expect(loggedIn).toMatchObject({ id: account.id, codexReauthRequired: false, codexAccessRejected: false });
++    expect((await getProviderCredentials("codex")).connectionId).toBe(account.id);
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++
++  it.each(["network", "rate limit"])("does not persist a permanent rejection on %s", async (failure) => {
++    const account = await seed();
++    if (failure === "network") fetchMock.mockRejectedValueOnce(new Error("fixture network error"));
++    else fetchMock.mockResolvedValueOnce(Response.json({ error: { code: "refresh_token_invalidated" } }, { status: 429 }));
++    expect(await refresh("codex", account)).toMatchObject({ codexReauthRequired: false, accessToken: account.accessToken });
++    expect((await db.getProviderConnectionById(account.id)).codexReauthRequired).toBeFalsy();
++  });
++
++  it("only reports permanently unavailable accounts to opting-in callers", async () => {
++    const account = await seed({ expiresAt: "2000-01-01T00:00:00.000Z" });
++    fetchMock.mockResolvedValueOnce(invalidated());
++    await refresh("codex", account);
++    expect(await getProviderCredentials("codex")).toBeNull();
++    expect(await getProviderCredentials("codex", null, null, { reportReauth: true }))
++      .toEqual({ codexReauthRequired: true });
++    await refresh("codex", account, { force: true });
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++
++  it("uses current account binding and retains resolved proxy fields for a stale request", async () => {
++    const account = await seed();
++    const caller = {
++      ...account, _connection: account,
++      providerSpecificData: { ...account.providerSpecificData, workspaceId: "stale", connectionProxyUrl: "http://proxy.example.test", strictProxy: true },
++    };
++    await db.updateProviderConnection(account.id, {
++      accessToken: "fresh-access", refreshToken: "fresh-refresh",
++      providerSpecificData: { chatgptAccountId: "fresh-account", workspaceId: "fresh-workspace" },
++    });
++    const adopted = await refresh("codex", caller, { force: true, accessRejected: true });
++    expect(adopted.accessToken).toBe("fresh-access");
++    expect(adopted.providerSpecificData).toEqual({
++      chatgptAccountId: "fresh-account", workspaceId: "fresh-workspace",
++      connectionProxyUrl: "http://proxy.example.test", strictProxy: true,
++    });
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++
++  it("uses persisted Codex state for usage and distinguishes an upstream 401 from other forced reads", async () => {
++    const account = await seed();
++    fetchMock.mockResolvedValueOnce(invalidated());
++    const { connection, refreshed } = await refreshUsage(account);
++    expect(refreshed).toBe(false);
++    expect(connection).toMatchObject({ codexReauthRequired: true, refreshToken: undefined, accessToken: account.accessToken });
++    await expect(refreshUsage(connection, true)).rejects.toThrow("requires sign-in again");
++    expect((await db.getProviderConnectionById(account.id)).codexAccessRejected).toBeFalsy();
++    await expect(refreshUsage(connection, true, null, true)).rejects.toThrow("requires sign-in again");
++    expect((await db.getProviderConnectionById(account.id)).codexAccessRejected).toBe(true);
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/tests/unit/codex-refresh-token.test.js b/tests/unit/codex-refresh-token.test.js
+index a833c08..03d9c05 100644
+--- a/tests/unit/codex-refresh-token.test.js
++++ b/tests/unit/codex-refresh-token.test.js
+@@ -9,6 +9,10 @@
+ 
+ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+ 
++vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
++  proxyAwareFetch: (...args) => globalThis.fetch(...args),
++}));
++
+ const originalFetch = global.fetch;
+ 
+ describe("Codex Refresh Token", () => {
+diff --git a/tests/unit/codex-stt-persisted-refresh.test.js b/tests/unit/codex-stt-persisted-refresh.test.js
+index b31025c..899d4d2 100644
+--- a/tests/unit/codex-stt-persisted-refresh.test.js
++++ b/tests/unit/codex-stt-persisted-refresh.test.js
+@@ -52,4 +52,6 @@ it("rejects invalid refreshed tokens before contacting transcription upstream",
+   const response = await POST(request());
+   expect(response.status).toBe(401);
+   expect(await response.text()).not.toContain("credential");
++  expect(mocks.refresh).toHaveBeenCalledTimes(1);
++  expect(mocks.httpsRequest).not.toHaveBeenCalled();
+ });

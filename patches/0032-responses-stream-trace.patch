@@ -1,0 +1,884 @@
+From 758b4a692f657be61e4676eb9e6a17b869c5d315 Mon Sep 17 00:00:00 2001
+From: downstream <downstream@local>
+Date: Tue, 22 Dec 2026 12:32:48 +0000
+Subject: [PATCH] Correlate native Responses attempts and preserve terminal and
+ interruption evidence
+
+---
+ open-sse/config/runtimeConfig.js              |   1 +
+ open-sse/handlers/chatCore.js                 |  31 ++-
+ .../handlers/chatCore/streamingHandler.js     |  10 +-
+ open-sse/utils/stream.js                      |  32 ++-
+ open-sse/utils/streamHandler.js               |  85 +++++++-
+ open-sse/utils/streamTrace.js                 | 101 +++++++++
+ src/lib/db/repos/streamTraceRepo.js           |  29 +++
+ src/sse/handlers/chat.js                      |  12 +-
+ tests/unit/responses-stream-trace.test.js     | 205 ++++++++++++++++++
+ 9 files changed, 479 insertions(+), 27 deletions(-)
+ create mode 100644 open-sse/utils/streamTrace.js
+ create mode 100644 src/lib/db/repos/streamTraceRepo.js
+ create mode 100644 tests/unit/responses-stream-trace.test.js
+
+diff --git a/open-sse/config/runtimeConfig.js b/open-sse/config/runtimeConfig.js
+index 17f3951..430bff3 100644
+--- a/open-sse/config/runtimeConfig.js
++++ b/open-sse/config/runtimeConfig.js
+@@ -2,6 +2,7 @@ import { FORMATS } from "../translator/formats.js";
+ 
+ // HTTP status codes
+ export const HTTP_STATUS = {
++  OK: 200,
+   BAD_REQUEST: 400,
+   UNAUTHORIZED: 401,
+   PAYMENT_REQUIRED: 402,
+diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
+index ab6cb46..f15469f 100644
+--- a/open-sse/handlers/chatCore.js
++++ b/open-sse/handlers/chatCore.js
+@@ -8,6 +8,7 @@ import { toPortableResponsesInput } from "../translator/formats/responsesApi.js"
+ import { hasUndeliverableAgentMessage, preparePortableCollaboration } from "../translator/concerns/portableCollaboration.js";
+ import { normalizeClaudePassthrough, anchorClaudeCache, addDefaultThinking } from "../translator/formats/claude.js";
+ import { createStreamController } from "../utils/streamHandler.js";
++import { createStreamTrace } from "../utils/streamTrace.js";
+ import { refreshWithRetry } from "../services/tokenRefresh.js";
+ import { GOOGLE_AI_PLAN_PROVIDER } from "../services/googleAiPlanAuth.js";
+ import { createRequestLogger } from "../utils/requestLogger.js";
+@@ -60,7 +61,7 @@ export function stripContinuityFields(body) {
+  * @param {object} options.credentials - Provider credentials
+  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
+  */
+-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
++export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, traceId, saveStreamTrace, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
+   if (credentials) credentials._geminiServerPartsSessionId = null;
+   const { provider, model } = modelInfo;
+   if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+@@ -465,6 +466,10 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     proxyPoolId: credentials?.providerSpecificData?.connectionProxyPoolId || null,
+     strictProxy: credentials?.providerSpecificData?.strictProxy === true,
+   };
++  const nativeResponses = sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat === FORMATS.OPENAI_RESPONSES;
++  const streamTrace = nativeResponses && stream && clientRequestedStreaming
++    ? createStreamTrace({ traceId, requestStartTime, connectionId, proxyOptions, save: saveStreamTrace })
++    : null;
+ 
+   if (proxyOptions.vercelRelayUrl) {
+     const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
+@@ -514,6 +519,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+       providerOverrides,
+     });
+     providerResponse = result.response;
++    streamTrace?.headers(providerResponse);
+     providerUrl = result.url;
+     providerHeaders = result.headers;
+     finalBody = result.transformedBody;
+@@ -524,28 +530,32 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     }
+     reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
+   } catch (error) {
++    const cancelled = nativeResponses ? clientSignal?.aborted === true : error.name === "AbortError";
++    const timedOut = nativeResponses && !cancelled && error.name === "TimeoutError";
++    const status = cancelled ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : timedOut ? HTTP_STATUS.GATEWAY_TIMEOUT : HTTP_STATUS.BAD_GATEWAY;
++    streamTrace?.finish({ status, cause: cancelled ? "client_signal" : timedOut ? "timeout" : providerResponse ? "unknown" : "network" });
+     pending?.finish(true);
+-    appendRequestLog({ model, provider, connectionId, status: `FAILED ${error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });
++    appendRequestLog({ model, provider, connectionId, status: `FAILED ${status}` }).catch(() => { });
+     saveRequestDetail(buildRequestDetail({
+       provider, model, connectionId,
+       latency: { ttft: 0, total: Date.now() - requestStartTime },
+       tokens: { prompt_tokens: 0, completion_tokens: 0 },
+       request: extractRequestConfig(body, stream),
+       providerRequest: translatedBody || null,
+-      response: { error: error.message || String(error), status: error.name === "AbortError" ? 499 : 502, thinking: null },
++      response: { error: error.message || String(error), status, thinking: null },
+       pxpipe: pxpipeSummary,
+       status: "error"
+     })).catch(() => { });
+ 
+-    if (error.name === "AbortError") {
++    if (cancelled) {
+       streamController.handleError(error);
+       return createErrorResult(499, "Request aborted");
+     }
+-    const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
++    const errMsg = formatProviderError(error, provider, model, status);
+     if (log?.errorLine) {
+-      log.errorLine(reqTag, "✗", `ERROR 502 · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
++      log.errorLine(reqTag, "✗", `ERROR ${status} · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
+     }
+-    return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
++    return createErrorResult(status, errMsg);
+   }
+ 
+   let codexRefreshBlocked;
+@@ -592,6 +602,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+           if (retryResult.response.ok || refreshCodex) {
+             if (refreshCodex) providerResponse.body?.cancel().catch(() => {});
+             providerResponse = retryResult.response;
++            streamTrace?.headers(providerResponse);
+             providerUrl = retryResult.url;
+             providerResponseFormat = retryResult.responseFormat || targetFormat;
+           }
+@@ -606,6 +617,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+ 
+   // Provider returned error
+   if (!providerResponse.ok) {
++    streamTrace?.finish({ status: providerResponse.status, cause: "upstream_http" });
+     let nativeErrorResponse = null;
+     if (nativeGemini) {
+       const headers = new Headers(providerResponse.headers);
+@@ -667,7 +679,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     else if (claudeBinding) providerResponse = captureClaudeThinking(providerResponse, claudeBinding);
+     else providerResponse = captureSignedTurns(providerResponse, reasoning);
+   }
+-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, onRequestFailure, pxpipe: pxpipeSummary, reqTag, log, nativeResponseProjection };
++  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, onRequestFailure, pxpipe: pxpipeSummary, reqTag, log, nativeResponseProjection, traceId };
+   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
+   pending?.touch();
+ 
+@@ -693,9 +705,10 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     return await handleStreamingResponse({
+       ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent,
+       reqLogger, toolNameMap, customToolNames, streamController, streamDetailId, credentials,
+-      onStreamComplete, onTerminal: trackDone,
++      onStreamComplete, onTerminal: trackDone, streamTrace,
+     });
+   } catch (error) {
++    streamTrace?.finish({ status: HTTP_STATUS.BAD_GATEWAY, cause: "unknown", missingTerminal: true });
+     pending?.finish(true);
+     throw error;
+   }
+diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
+index af4ca9c..da7e2b1 100644
+--- a/open-sse/handlers/chatCore/streamingHandler.js
++++ b/open-sse/handlers/chatCore/streamingHandler.js
+@@ -77,7 +77,7 @@ async function errorPrefix(body) {
+ /**
+  * Handle streaming response — pipe provider SSE through transform stream to client.
+  */
+-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onTerminal, streamDetailId, pxpipe, reqTag, log, credentials, nativeResponseProjection }) {
++export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onTerminal, streamDetailId, pxpipe, reqTag, log, credentials, nativeResponseProjection, streamTrace, stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS }) {
+   // When upstream returns HTML/text instead of SSE (e.g. Cloudflare 5xx error
+   // page), piping it through the SSE transform stream causes Next.js
+   // "failed to pipe response" and crashes the chat router. Read a bounded prefix,
+@@ -98,6 +98,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+     const sanitizedTitle = (titleMatch?.[1] || '').replace(/<[^>]*>/g, '').replace(/[\r\n]+/g, ' ').trim().slice(0, 160);
+     const shortMsg = sanitizedTitle || `Upstream returned non-SSE response (${upstreamContentType})`;
+     const status = providerResponse.status >= HTTP_STATUS.BAD_REQUEST ? providerResponse.status : HTTP_STATUS.BAD_GATEWAY;
++    streamTrace?.finish({ status, cause: "unknown", missingTerminal: true });
+     if (log?.errorLine) log.errorLine(reqTag, "✗", `BLOCKED ${status} · ${provider}/${model} · non-SSE (${upstreamContentType})`);
+     else console.warn(`[STREAM] ${provider} | ${model} | blocked non-SSE response [${status}]`);
+     streamController?.handleError?.(new Error(`upstream non-SSE: ${status}`));
+@@ -161,6 +162,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+     return success;
+   };
+   const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: completeStream, onTerminal, onNativeResponseSuccess: deferNativeGeminiSuccess ? reportRequestSuccess : null, apiKey, credentials, nativeJson: nativeGeminiJson, nativeResponseProjection });
++  transformStream.setTrace?.(streamTrace);
+ 
+   // Terminal bytes when the stream aborts after HTTP 200 was already sent, so the
+   // client sees a real error instead of a silently truncated stream.
+@@ -169,13 +171,13 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+   const onAbortTerminal = nativeGeminiJson ? null : isResponsesPassthrough
+     ? buildAbortedResponsesTerminalBytes
+     : (message) => buildStreamErrorBytes(HTTP_STATUS.GATEWAY_TIMEOUT, message, sourceFormat);
+-  const stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS;
+   const transformedBody = pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal, stallTimeoutMs, nativeGeminiJson,
+-    typeof transformStream.finalizeInterruptedResponse === "function" ? (error, clientCancelled) => transformStream.finalizeInterruptedResponse({
++    typeof transformStream.finalizeInterruptedResponse === "function" ? (error, clientCancelled, cause) => transformStream.finalizeInterruptedResponse({
+       status: clientCancelled ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : HTTP_STATUS.GATEWAY_TIMEOUT,
+       error: error.message,
+       clientCancelled,
+-    }) : null);
++      ...(isResponsesPassthrough && { cause }),
++    }) : null, streamTrace);
+ 
+   return {
+     success: true,
+diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
+index ccf24f7..700abdc 100644
+--- a/open-sse/utils/stream.js
++++ b/open-sse/utils/stream.js
+@@ -181,6 +181,9 @@ export function createSSEStream(options = {}) {
+   // Track Responses API event framing for same-format passthrough (codex)
+   let currentOpenAIResponsesEvent = null;
+   let openAIResponsesTerminalSeen = false;
++  let realResponsesTerminal = false;
++  let responsesTrace = null;
++  let observedResponsesUsage;
+   let responsesFailure = null;
+   let responsesIncomplete = false;
+   let passthroughEventOpen = false;
+@@ -284,6 +287,11 @@ export function createSSEStream(options = {}) {
+ 
+   const trackResponsesEvent = (eventName, chunk, missingTerminal = false) => {
+     const name = getOpenAIResponsesEventName(eventName, chunk);
++    if (responsesTrace && !missingTerminal) {
++      responsesTrace.event(name);
++      const reported = chunk?.response?.usage ?? chunk?.usage;
++      if (reported && typeof reported === "object") observedResponsesUsage = reported;
++    }
+     const status = chunk?.response?.status ?? chunk?.status;
+     if (name === RESPONSES_EVENT.INCOMPLETE || status === RESPONSES_STATUS.INCOMPLETE) responsesIncomplete = true;
+     const upstreamError = chunk?.response?.error || chunk?.error;
+@@ -296,7 +304,10 @@ export function createSSEStream(options = {}) {
+       };
+     }
+     const terminal = !!responsesFailure || responsesIncomplete || isOpenAIResponsesTerminalEvent(name, chunk);
+-    if (terminal) openAIResponsesTerminalSeen = true;
++    if (terminal) {
++      openAIResponsesTerminalSeen = true;
++      if (!missingTerminal) realResponsesTerminal = true;
++    }
+     if (name === RESPONSES_EVENT.OUTPUT_TEXT_DELTA && typeof chunk?.delta === "string") {
+       totalContentLength += chunk.delta.length;
+       accumulatedContent += chunk.delta;
+@@ -338,9 +349,22 @@ export function createSSEStream(options = {}) {
+       : null;
+     if (observesResponses && !openAIResponsesTerminalSeen) trackResponsesEvent(RESPONSES_EVENT.FAILED, null, true);
+     const failure = nativeFailure || (observesResponses
+-      ? (interruption ? { ...interruption, error: "responses_missing_terminal", requestScoped: true } : responsesFailure)
++      ? (interruption && !realResponsesTerminal ? {
++        status: interruption.status, error: "responses_missing_terminal",
++        clientCancelled: interruption.clientCancelled, requestScoped: true,
++      } : responsesFailure)
+       : null);
+ 
++    responsesTrace?.finish({
++      status: failure?.status ?? HTTP_STATUS.OK,
++      cause: realResponsesTerminal
++        ? (responsesFailure ? "response_failed" : responsesIncomplete ? "response_incomplete" : "response_completed")
++        : interruption?.cause ?? "upstream_eof",
++      missingTerminal: !realResponsesTerminal,
++      usage: observedResponsesUsage,
++      defer: true,
++    });
++
+     if (observesResponses && failure) {
+       finalUsage = null;
+     } else if (!responsesIncomplete && !hasValidUsage(finalUsage) && totalContentLength > 0) {
+@@ -1085,6 +1109,10 @@ export function createSSEStream(options = {}) {
+     // Transport aborts skip flush; share its accounting and awaited completion.
+     resultStream.finalizeInterruptedResponse = interruption => finalizeStream(interruption);
+   }
++  if (observesResponses) {
++    resultStream.setTrace = trace => { responsesTrace = trace; };
++    resultStream.hasResponsesTerminal = () => realResponsesTerminal;
++  }
+   return resultStream;
+ }
+ 
+diff --git a/open-sse/utils/streamHandler.js b/open-sse/utils/streamHandler.js
+index ab00409..637e978 100644
+--- a/open-sse/utils/streamHandler.js
++++ b/open-sse/utils/streamHandler.js
+@@ -20,12 +20,14 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
+   const startTime = Date.now();
+   let disconnected = false;
+   let clientDisconnected = false;
++  let interruptionCause;
+   let abortTimeout = null;
+   const detachClientAbort = () => clientSignal?.removeEventListener("abort", onClientAbort);
+   const onClientAbort = () => {
+     if (disconnected) return;
+     clientDisconnected = true;
+     disconnected = true;
++    interruptionCause ??= "client_signal";
+     detachClientAbort();
+     abortController.abort(clientSignal.reason);
+     onDisconnect?.({ reason: "client_closed", duration: Date.now() - startTime });
+@@ -49,10 +51,13 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
+     isConnected: () => !disconnected,
+     onActivity,
+     isClientDisconnected: () => clientDisconnected,
++    interruptionCause: () => interruptionCause,
++    observeInterruption: cause => { interruptionCause ??= cause; },
+ 
+     // Call when client disconnects
+     handleDisconnect: (reason = "client_closed") => {
+       if (disconnected) return;
++      interruptionCause ??= "downstream_cancel";
+       clientDisconnected = true;
+       disconnected = true;
+       onFinish?.();
+@@ -122,28 +127,49 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
+  * @param {boolean} [propagateAbortErrors] - Reject interrupted JSON streams
+  * instead of treating transport closure as successful EOF.
+  */
+-export function createDisconnectAwareStream(transformStream, streamController, onAbortTerminal = null, propagateAbortErrors = false, onStreamInterrupted = null) {
++export function createDisconnectAwareStream(transformStream, streamController, onAbortTerminal = null, propagateAbortErrors = false, onStreamInterrupted = null, responses = null) {
+   const reader = transformStream.readable.getReader();
+   const writer = transformStream.writable.getWriter();
+   let terminalEmitted = false;
++  let cancelled = false;
++  const abortSignal = streamController.signal;
+   const interrupted = async (error, clientCancelled = false) => {
+     if (onStreamInterrupted) await onStreamInterrupted(error, clientCancelled);
+   };
++  const onAbort = () => {
++    if (cancelled) return;
++    responses.clearStall();
++    reader.cancel().catch(() => {});
++    interrupted(new Error("Upstream stream interrupted"), streamController.isClientDisconnected?.() === true)
++      .catch(() => {});
++    if (responses?.hasTerminal()) responses.trace?.commit();
++  };
++  const detachAbort = () => abortSignal?.removeEventListener("abort", onAbort);
+ 
+   // Emit a synthesized terminal payload (e.g. Responses response.failed + [DONE]) once
+   const emitTerminal = (controller) => {
+-    if (terminalEmitted || !onAbortTerminal) return;
++    if (terminalEmitted || !onAbortTerminal || responses?.hasTerminal()) return;
+     terminalEmitted = true;
+     try {
+       const bytes = onAbortTerminal();
+-      if (bytes) controller.enqueue(bytes);
++      if (bytes) {
++        controller.enqueue(bytes);
++        responses?.trace?.enqueued();
++      }
+     } catch { /* best-effort terminal */ }
+   };
+ 
+   return new ReadableStream({
++    start() {
++      if (!responses) return;
++      if (abortSignal?.aborted) onAbort();
++      else abortSignal?.addEventListener("abort", onAbort, { once: true });
++    },
+     async pull(controller) {
+       if (!streamController.isConnected()) {
++        detachAbort();
+         await interrupted(new Error("Upstream stream interrupted"), streamController.isClientDisconnected?.() === true);
++        if (responses) reader.cancel().catch(() => {});
+         if (propagateAbortErrors) {
+           const error = new Error("Upstream stream interrupted");
+           streamController.handleError(error);
+@@ -153,20 +179,36 @@ export function createDisconnectAwareStream(transformStream, streamController, o
+           return;
+         }
+         emitTerminal(controller);
++        responses?.trace?.commit();
+         controller.close();
+         return;
+       }
+ 
+       try {
+         const { done, value } = await reader.read();
++        if (cancelled) return;
+ 
++        if (done && responses && !streamController.isConnected()) {
++          await interrupted(new Error("Upstream stream interrupted"), streamController.isClientDisconnected?.() === true);
++          emitTerminal(controller);
++          responses.trace?.commit();
++          detachAbort();
++          controller.close();
++          return;
++        }
+         if (done) {
++          detachAbort();
+           streamController.handleComplete();
++          responses?.trace?.commit();
+           controller.close();
+           return;
+         }
+         controller.enqueue(value);
+-      } catch (error) {
++        responses?.trace?.enqueued();
++      } catch (reason) {
++        if (cancelled) return;
++        const error = responses && !(reason instanceof Error) ? new Error("Upstream stream interrupted") : reason;
++        detachAbort();
+         const wasConnected = streamController.isConnected();
+         // Controller already closed = downstream ended; not an upstream error, skip noisy log.
+         const msg0 = error?.message || "";
+@@ -202,6 +244,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
+             controller.error(error);
+           } else if (!wasConnected || isNetworkClose || onAbortTerminal) {
+             emitTerminal(controller);
++            responses?.trace?.commit();
+             controller.close();
+           } else {
+             controller.error(error);
+@@ -211,9 +254,13 @@ export function createDisconnectAwareStream(transformStream, streamController, o
+     },
+ 
+     async cancel(reason) {
++      cancelled = true;
++      detachAbort();
+       streamController.handleDisconnect(reason || "cancelled");
+-      await Promise.allSettled([reader.cancel(reason), writer.abort(reason)]);
++      const cleanup = Promise.allSettled([reader.cancel(reason), writer.abort(reason)]);
++      if (!responses) await cleanup;
+       await interrupted(new Error(String(reason || "Client cancelled the stream")), streamController.isClientDisconnected?.() !== false);
++      responses?.trace?.commit();
+     }
+   });
+ }
+@@ -236,7 +283,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
+  * @param {boolean} [propagateAbortErrors] - Preserve transport failures for
+  * native JSON framing, which cannot accept an SSE error trailer.
+  */
+-export function pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal = null, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, propagateAbortErrors = false, onStreamInterrupted = null) {
++export function pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal = null, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, propagateAbortErrors = false, onStreamInterrupted = null, trace = null) {
+   let stallTimer = null;
+   let chunkCount = 0;
+   let totalBytes = 0;
+@@ -247,11 +294,15 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
+   const clearStall = () => {
+     if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+   };
++  const responses = transformStream.hasResponsesTerminal
++    ? { trace, hasTerminal: transformStream.hasResponsesTerminal, clearStall }
++    : null;
+   const armStall = () => {
+     clearStall();
+     stallTimer = setTimeout(() => {
+       stallTimer = null;
+       abortMessage = "stream stall timeout";
++      streamController.observeInterruption?.("read_timeout");
+       dbg(tag, `STALL TIMEOUT ${stallTimeoutMs}ms | chunks=${chunkCount} | bytes=${totalBytes} | sinceLast=${Date.now() - lastChunkAt}ms`);
+       streamController.handleError?.(new Error("stream stall timeout"));
+       streamController.abort?.();
+@@ -287,13 +338,26 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
+       if (isDebugEnabled && (chunkCount <= 5 || chunkCount % 20 === 0 || gap > 5000)) {
+         dbg(tag, `chunk #${chunkCount} | size=${sz}B | gap=${gap}ms | total=${totalBytes}B`);
+       }
+-      armStall();
++      if (!responses || !streamController.signal?.aborted) armStall();
+       controller.enqueue(chunk);
+     },
+     flush() { dbg(tag, `upstream EOF | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); }
+   });
+ 
+-  const transformedBody = providerResponse.body
++  let upstream = providerResponse.body;
++  if (responses) {
++    const source = upstream.getReader();
++    source.closed.catch(() => streamController.observeInterruption?.("upstream_disconnect"));
++    upstream = new ReadableStream({
++      async pull(controller) {
++        const { done, value } = await source.read();
++        if (done) controller.close();
++        else controller.enqueue(value);
++      },
++      cancel: reason => source.cancel(reason),
++    }, { highWaterMark: 0 });
++  }
++  const transformedBody = upstream
+     .pipeThrough(upstreamTap)
+     .pipeThrough(transformStream);
+ 
+@@ -303,6 +367,9 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
+     onAbortTerminal ? () => onAbortTerminal(abortMessage) : null,
+     propagateAbortErrors,
+     onStreamInterrupted ? (error, clientCancelled) => onStreamInterrupted(
+-      new Error(abortMessage === "stream stall timeout" ? abortMessage : error?.message || abortMessage), clientCancelled) : null,
++      new Error(abortMessage === "stream stall timeout" ? abortMessage : error?.message || abortMessage),
++      clientCancelled, streamController.interruptionCause?.() ?? "unknown",
++    ) : null,
++    responses,
+   );
+ }
+diff --git a/open-sse/utils/streamTrace.js b/open-sse/utils/streamTrace.js
+new file mode 100644
+index 0000000..7a95003
+--- /dev/null
++++ b/open-sse/utils/streamTrace.js
+@@ -0,0 +1,101 @@
++import { createHash, randomUUID } from "node:crypto";
++import { RESPONSES_EVENT } from "../translator/schema/streamEvents.js";
++
++const TRACE_ID = /^[a-f0-9]{32}\.[1-9][0-9]{0,5}$/;
++const ATTEMPT_ID = /^[a-f0-9]{32}$/;
++const FINGERPRINT = /^[a-f0-9]{16}$/;
++const EVENTS = new Set([...Object.values(RESPONSES_EVENT), "other"]);
++const CAUSES = new Set([
++  "response_failed", "response_incomplete", "response_completed", "upstream_eof",
++  "client_signal", "downstream_cancel", "read_timeout", "upstream_disconnect",
++  "network", "timeout", "upstream_http", "unknown",
++]);
++const ROUTES = new Set(["relay", "proxy", "default"]);
++const id = () => randomUUID().replaceAll("-", "");
++const hash = value => typeof value === "string" && value ? createHash("sha256").update(value).digest("hex").slice(0, 16) : undefined;
++const number = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
++
++export const OPERA_TRACE_HEADER = "x-opera-trace";
++export const normalizeTraceId = value => typeof value === "string" && TRACE_ID.test(value) ? value : `${id()}.1`;
++
++export function sanitizeStreamTrace(record) {
++  if (typeof record?.traceId !== "string" || !TRACE_ID.test(record.traceId) ||
++      typeof record.attemptId !== "string" || !ATTEMPT_ID.test(record.attemptId)) return null;
++  const fingerprint = value => typeof value === "string" && FINGERPRINT.test(value) ? value : undefined;
++  return {
++    traceId: record.traceId,
++    attemptId: record.attemptId,
++    accountFingerprint: fingerprint(record.accountFingerprint),
++    providerRequestFingerprint: fingerprint(record.providerRequestFingerprint),
++    transport: ROUTES.has(record.transport) ? record.transport : "default",
++    headersMs: number(record.headersMs),
++    firstEventMs: number(record.firstEventMs),
++    lastEventMs: number(record.lastEventMs),
++    totalMs: number(record.totalMs),
++    lastEvent: EVENTS.has(record.lastEvent) ? record.lastEvent : undefined,
++    upstreamStatus: number(record.upstreamStatus),
++    status: number(record.status),
++    cause: CAUSES.has(record.cause) ? record.cause : "unknown",
++    missingTerminal: record.missingTerminal === true,
++    downstreamEnqueued: record.downstreamEnqueued === true,
++    usage: record.usage ? {
++      inputTokens: number(record.usage.inputTokens),
++      outputTokens: number(record.usage.outputTokens),
++      totalTokens: number(record.usage.totalTokens),
++      cachedTokens: number(record.usage.cachedTokens),
++      reasoningTokens: number(record.usage.reasoningTokens),
++    } : undefined,
++  };
++}
++
++export function createStreamTrace({ traceId, requestStartTime = Date.now(), connectionId, proxyOptions, save }) {
++  if (typeof save !== "function") return null;
++  const elapsed = () => Math.max(0, Date.now() - requestStartTime);
++  let finished = false;
++  let committed = false;
++  const record = {
++    traceId: normalizeTraceId(traceId),
++    attemptId: id(),
++    accountFingerprint: hash(connectionId),
++    transport: proxyOptions?.vercelRelayUrl ? "relay" :
++      proxyOptions?.connectionProxyEnabled && proxyOptions?.connectionProxyUrl ? "proxy" : "default",
++  };
++  const commit = () => {
++    if (!finished || committed) return;
++    committed = true;
++    Promise.resolve().then(() => save(sanitizeStreamTrace(record))).catch(() => {});
++  };
++  return {
++    headers(response) {
++      record.headersMs ??= elapsed();
++      record.upstreamStatus = response.status;
++      record.providerRequestFingerprint = hash(response.headers.get("x-request-id") || response.headers.get("request-id"));
++    },
++    event(name) {
++      if (finished) return;
++      record.lastEventMs = elapsed();
++      record.firstEventMs ??= record.lastEventMs;
++      record.lastEvent = EVENTS.has(name) ? name : "other";
++    },
++    enqueued() {
++      record.downstreamEnqueued = true;
++      commit();
++    },
++    finish({ status, cause, missingTerminal = false, usage, defer = false }) {
++      if (finished) return;
++      finished = true;
++      Object.assign(record, { status, cause, missingTerminal, totalMs: elapsed() });
++      if (usage && typeof usage === "object") {
++        record.usage = {
++          inputTokens: usage.input_tokens ?? usage.prompt_tokens,
++          outputTokens: usage.output_tokens ?? usage.completion_tokens,
++          totalTokens: usage.total_tokens,
++          cachedTokens: usage.input_tokens_details?.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens,
++          reasoningTokens: usage.output_tokens_details?.reasoning_tokens ?? usage.completion_tokens_details?.reasoning_tokens,
++        };
++      }
++      if (!defer || record.downstreamEnqueued) commit();
++    },
++    commit,
++  };
++}
+diff --git a/src/lib/db/repos/streamTraceRepo.js b/src/lib/db/repos/streamTraceRepo.js
+new file mode 100644
+index 0000000..51a7d0e
+--- /dev/null
++++ b/src/lib/db/repos/streamTraceRepo.js
+@@ -0,0 +1,29 @@
++import { sanitizeStreamTrace } from "open-sse/utils/streamTrace.js";
++import { getAdapter } from "../driver.js";
++
++const SCOPE = "streamTrace";
++const RETAIN_MS = 24 * 60 * 60 * 1000;
++const MAX_RECORDS = 4096;
++const timestamp = ms => String(Math.max(0, ms)).padStart(16, "0");
++
++export function streamTraceEnabled() {
++  return process.env.ENABLE_REQUEST_LOGS?.toLowerCase() === "true";
++}
++
++export async function saveStreamTrace(record, { now = Date.now(), loadAdapter = getAdapter } = {}) {
++  if (!streamTraceEnabled()) return;
++  try {
++    const safe = sanitizeStreamTrace(record);
++    if (!safe) return;
++    const db = await loadAdapter();
++    db.transaction(() => {
++      db.run("INSERT OR REPLACE INTO kv(scope, key, value) VALUES(?, ?, ?)",
++        [SCOPE, `${timestamp(now)}-${safe.attemptId}`, JSON.stringify(safe)]);
++      db.run("DELETE FROM kv WHERE scope = ? AND key < ?", [SCOPE, timestamp(now - RETAIN_MS)]);
++      db.run("DELETE FROM kv WHERE scope = ? AND key <= (SELECT key FROM kv WHERE scope = ? ORDER BY key DESC LIMIT 1 OFFSET ?)",
++        [SCOPE, SCOPE, MAX_RECORDS]);
++    });
++  } catch {
++    // Observability must not affect the stream or accounting.
++  }
++}
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index 8714f58..cffcb6d 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -12,6 +12,8 @@ import {
+ import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
+ import { getSettings } from "@/lib/localDb";
+ import { getCombos } from "@/lib/db/index.js";
++import { saveStreamTrace, streamTraceEnabled } from "@/lib/db/repos/streamTraceRepo.js";
++import { normalizeTraceId, OPERA_TRACE_HEADER } from "open-sse/utils/streamTrace.js";
+ import { getModelInfo, getComboModels } from "../services/model.js";
+ import { handleChatCore } from "open-sse/handlers/chatCore.js";
+ import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
+@@ -176,7 +178,9 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+   const compactModel = getClaudeCompactModel(clientRawRequest, body);
+   // This per-client preference is private to the gateway, including on normal turns.
+   const rawHeaders = Object.entries(clientRawRequest.headers || {});
+-  const publicHeaders = rawHeaders.filter(([name]) => name.toLowerCase() !== ACCOUNT_WAIT_HEADER && name !== CLAUDE_COMPACT_HEADER);
++  const traceId = normalizeTraceId(request.headers.get(OPERA_TRACE_HEADER));
++  const publicHeaders = rawHeaders.filter(([name]) => name.toLowerCase() !== ACCOUNT_WAIT_HEADER &&
++    name.toLowerCase() !== OPERA_TRACE_HEADER && name !== CLAUDE_COMPACT_HEADER);
+   if (publicHeaders.length !== rawHeaders.length) {
+     const headers = Object.fromEntries(publicHeaders);
+     clientRawRequest = { ...clientRawRequest, headers };
+@@ -275,7 +279,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
+   if (bypassResponse) return responseErrorForClient(bypassResponse.response || bypassResponse, options);
+ 
+-  const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, options };
++  const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, options, traceId };
+   const comboModels = await getComboModels(modelStr);
+   if (comboModels) return responseErrorForClient(await handleChatCombo(body, modelStr, comboModels, {
+     ...context, comboResolvedName: (await getModelInfo(modelStr)).model,
+@@ -405,7 +409,7 @@ async function handleChatCombo(body, modelStr, comboModels, context, inheritedCo
+ }
+ 
+ async function handleSingleModelChat(body, modelStr, context, requestedModel = null, inheritedComboSuffix = null) {
+-  const { clientRawRequest, request, apiKey, comboLookup, path, options } = context;
++  const { clientRawRequest, request, apiKey, comboLookup, path, options, traceId } = context;
+   let accountWaitDeadlineAt = Number.isFinite(options.holdUntil) ? options.holdUntil : null;
+   if (Number.isFinite(options.holdForMs)) {
+     const memberDeadline = Date.now() + Math.max(0, options.holdForMs);
+@@ -529,6 +533,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+       credentials: refreshedCredentials,
+       log,
+       clientRawRequest,
++      traceId,
++      saveStreamTrace: streamTraceEnabled() ? saveStreamTrace : undefined,
+       connectionId: credentials.connectionId,
+       userAgent,
+       apiKey,
+diff --git a/tests/unit/responses-stream-trace.test.js b/tests/unit/responses-stream-trace.test.js
+new file mode 100644
+index 0000000..b0e568d
+--- /dev/null
++++ b/tests/unit/responses-stream-trace.test.js
+@@ -0,0 +1,205 @@
++import { DatabaseSync } from "node:sqlite";
++import { afterEach, expect, it, vi } from "vitest";
++import { CodexExecutor } from "../../open-sse/executors/codex.js";
++import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
++import { handleStreamingResponse } from "../../open-sse/handlers/chatCore/streamingHandler.js";
++import { FORMATS } from "../../open-sse/translator/formats.js";
++import { createStreamController } from "../../open-sse/utils/streamHandler.js";
++import { createStreamTrace, normalizeTraceId } from "../../open-sse/utils/streamTrace.js";
++import { saveStreamTrace } from "../../src/lib/db/repos/streamTraceRepo.js";
++
++vi.mock("@/lib/usageDb.js", () => ({
++  appendRequestLog: vi.fn(async () => {}),
++  saveRequestDetail: vi.fn(async () => {}),
++  saveRequestUsage: vi.fn(async () => {}),
++  trackPendingRequest: vi.fn(),
++}));
++vi.mock("../../open-sse/utils/requestLogger.js", async importOriginal => ({
++  ...await importOriginal(),
++  createRequestLogger: async () => ({ logRawRequest() {}, logTargetRequest() {}, logError() {} }),
++}));
++
++const encoder = new TextEncoder();
++const format = FORMATS.OPENAI_RESPONSES;
++const traceId = "f".repeat(32) + ".2";
++const event = (type, data) => encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
++const delta = event("response.output_text.delta", { delta: "private text" });
++const terminal = (kind, usage) => event(`response.${kind}`, { response: { status: kind, id: "private-id", usage } });
++const usage = { input_tokens: 10, output_tokens: 3, total_tokens: 13, input_tokens_details: { cached_tokens: 4 } };
++const usageTrace = { inputTokens: 10, outputTokens: 3, totalTokens: 13, cachedTokens: 4 };
++afterEach(() => {
++  vi.unstubAllEnvs();
++  vi.restoreAllMocks();
++});
++
++it.each([
++  ["AbortError", false, 502, "network"],
++  ["TimeoutError", false, 504, "timeout"],
++  ["AbortError", true, 499, "client_signal"],
++])("classifies pre-headers %s (client signalled=%s)", async (name, clientAborts, status, cause) => {
++  const client = new AbortController();
++  const save = vi.fn();
++  const execute = vi.spyOn(CodexExecutor.prototype, "execute").mockImplementationOnce(async () => {
++    if (clientAborts) client.abort();
++    throw new DOMException("private transport error", name);
++  });
++  const result = await handleChatCore({
++    body: { input: "fixture", stream: true },
++    modelInfo: { provider: "codex", model: "gpt-5.5" },
++    sourceFormatOverride: format, clientSignal: client.signal, traceId, saveStreamTrace: save,
++    credentials: { accessToken: "fixture-access" }, log: {},
++  });
++  expect(execute).toHaveBeenCalledTimes(1);
++  expect(result.status).toBe(status);
++  expect(save).toHaveBeenCalledWith(expect.objectContaining({
++    traceId, status, cause, downstreamEnqueued: false, headersMs: undefined,
++  }));
++  expect(JSON.stringify(save.mock.calls)).not.toContain("private");
++});
++
++async function fixture({ userAgent = "codex-cli", stallTimeoutMs = 1500 } = {}) {
++  const client = new AbortController();
++  let upstream;
++  const cancelUpstream = vi.fn();
++  const providerResponse = new Response(new ReadableStream({
++    start(controller) { upstream = controller; },
++    cancel: cancelUpstream,
++  }), { headers: { "Content-Type": "text/event-stream", "x-request-id": "private-request-id" } });
++  const save = vi.fn();
++  const complete = vi.fn();
++  const log = { line: vi.fn(), errorLine: vi.fn() };
++  const requestStartTime = Date.now();
++  const streamTrace = createStreamTrace({
++    traceId, requestStartTime, connectionId: "private-account-id",
++    proxyOptions: { vercelRelayUrl: "https://private-relay.test" }, save,
++  });
++  streamTrace.headers(providerResponse);
++  const { response } = await handleStreamingResponse({
++    providerResponse, provider: "codex", model: "private-model", userAgent, body: { input: [] }, stream: true,
++    sourceFormat: format, targetFormat: format, requestStartTime, log, streamTrace, stallTimeoutMs,
++    onStreamComplete: complete,
++    streamController: createStreamController({ provider: "codex", clientSignal: client.signal, log }),
++  });
++  const record = async () => {
++    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
++    expect(complete).toHaveBeenCalledTimes(1);
++    const value = JSON.parse(JSON.stringify(save.mock.calls[0][0]));
++    expect(JSON.stringify(value)).not.toContain("private");
++    expect(value).toMatchObject({ traceId, transport: "relay", upstreamStatus: 200 });
++    for (const field of ["accountFingerprint", "providerRequestFingerprint"]) expect(value[field]).toMatch(/^[a-f0-9]{16}$/);
++    return value;
++  };
++  return { upstream, response, client, complete, record, cancelUpstream };
++}
++
++it.each([false, true])("records verified upstream disconnect (midstream=%s)", async midstream => {
++  const f = await fixture();
++  const reader = f.response.body.getReader();
++  if (midstream) {
++    f.upstream.enqueue(delta);
++    await reader.read();
++  }
++  f.upstream.error(new DOMException("private abort", "AbortError"));
++  for (let result = await reader.read(); !result.done; result = await reader.read()) {}
++  const actual = await f.record();
++  expect(actual).toMatchObject({ cause: "upstream_disconnect", status: 504, missingTerminal: true });
++  if (midstream) expect(actual).toMatchObject({ lastEvent: "response.output_text.delta", downstreamEnqueued: true });
++  else expect(actual).not.toHaveProperty("firstEventMs");
++});
++
++it.each(["client_signal", "downstream_cancel", "read_timeout"])("records %s with an upstream read still pending", async cause => {
++  const f = await fixture({ stallTimeoutMs: cause === "read_timeout" ? 40 : 1500 });
++  const reader = f.response.body.getReader();
++  f.upstream.enqueue(delta);
++  await reader.read();
++  if (cause === "downstream_cancel") await reader.cancel("private cancel reason");
++  else {
++    const pending = reader.read();
++    if (cause === "client_signal") f.client.abort("private client reason");
++    for (let result = await pending; !result.done; result = await reader.read()) {}
++  }
++  expect(await f.record()).toMatchObject({
++    cause, status: cause === "read_timeout" ? 504 : 499, downstreamEnqueued: true, missingTerminal: true,
++  });
++  expect(f.cancelUpstream).toHaveBeenCalledTimes(1);
++});
++
++it("sanitizes unknown events and distinguishes clean EOF without a terminal", async () => {
++  const f = await fixture();
++  f.upstream.enqueue(event("response.private-injection", { id: "private-data" }));
++  f.upstream.close();
++  expect(await f.response.text()).toContain("response.failed");
++  expect(await f.record()).toMatchObject({ cause: "upstream_eof", lastEvent: "other", missingTerminal: true });
++  expect(normalizeTraceId("private supplied id")).toMatch(/^[a-f0-9]{32}\.1$/);
++});
++
++it("clears the stall watchdog on client abort while outgoing data is backpressured", async () => {
++  vi.useFakeTimers();
++  try {
++    const f = await fixture({ stallTimeoutMs: 1000 });
++    f.upstream.enqueue(delta);
++    await vi.advanceTimersByTimeAsync(1);
++    f.client.abort("private client reason");
++    expect(vi.getTimerCount()).toBe(0);
++    const wire = await f.response.text();
++    const actual = await f.record();
++    expect(actual).toMatchObject({ cause: "client_signal", status: 499, missingTerminal: true, downstreamEnqueued: true });
++    expect(wire.match(/event: response.failed/g)).toHaveLength(1);
++  } finally {
++    vi.useRealTimers();
++  }
++});
++
++it.each(["codex-cli", "test-client"])("records observed terminal usage without changing accounting (%s)", async userAgent => {
++  for (const kind of ["failed", "incomplete", "completed"]) {
++    const f = await fixture({ userAgent });
++    f.upstream.enqueue(terminal(kind, usage));
++    const reader = f.response.body.getReader();
++    const first = await reader.read();
++    expect(new TextDecoder().decode(first.value)).toContain(`response.${kind}`);
++    if (kind === "completed") await reader.cancel("private post-terminal cancel");
++    else {
++      f.upstream.close();
++      for (let result = await reader.read(); !result.done; result = await reader.read()) {}
++    }
++    expect(await f.record()).toMatchObject({
++      cause: `response_${kind}`, lastEvent: `response.${kind}`, usage: usageTrace,
++      status: kind === "failed" ? 502 : 200, downstreamEnqueued: true, missingTerminal: false,
++    });
++    if (kind === "failed") expect(f.complete.mock.calls[0][1]).toBeNull();
++  }
++});
++
++it("retains only recent bounded scalar records independent of other SQLite scopes", async () => {
++  const sql = new DatabaseSync(":memory:");
++  sql.exec("CREATE TABLE kv(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))");
++  const db = {
++    transaction(callback) {
++      sql.exec("BEGIN");
++      try { callback(); sql.exec("COMMIT"); }
++      catch (error) { sql.exec("ROLLBACK"); throw error; }
++    },
++    run: (query, args) => sql.prepare(query).run(...args),
++  };
++  const input = { traceId, attemptId: "a".repeat(32), request: "private raw body", usage: { inputTokens: 2, text: "private" } };
++  const loadAdapter = vi.fn(async () => db);
++  const now = 2 * 86_400_000;
++  try {
++    vi.stubEnv("ENABLE_REQUEST_LOGS", undefined);
++    await saveStreamTrace(input, { now, loadAdapter });
++    expect(loadAdapter).not.toHaveBeenCalled();
++    vi.stubEnv("ENABLE_REQUEST_LOGS", "true");
++    sql.exec("INSERT INTO kv VALUES ('unrelated','0000000000000000','keep'), ('streamTrace','0000000000000000-old','stale')");
++    const insert = sql.prepare("INSERT INTO kv VALUES ('streamTrace',?,'seed')");
++    for (let i = 1; i <= 4096; i++) insert.run(String(now - i).padStart(16, "0") + "-seed");
++    await saveStreamTrace(input, { now, loadAdapter });
++    const rows = sql.prepare("SELECT key,value FROM kv WHERE scope='streamTrace' ORDER BY key DESC").all();
++    expect(rows).toHaveLength(4096);
++    expect(rows.at(-1).key).toBe(String(now - 4095).padStart(16, "0") + "-seed");
++    expect(JSON.parse(rows[0].value)).toMatchObject({ traceId, usage: { inputTokens: 2 } });
++    expect(rows[0].value).not.toContain("private");
++    expect(sql.prepare("SELECT value FROM kv WHERE scope='unrelated'").get().value).toBe("keep");
++  } finally {
++    sql.close();
++  }
++});
