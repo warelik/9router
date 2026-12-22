@@ -1,0 +1,240 @@
+From 0a6d9cf7a5422cd196137298c0e2a1cb4f406dc5 Mon Sep 17 00:00:00 2001
+From: downstream <downstream@local>
+Date: Tue, 22 Dec 2026 15:42:00 +0000
+Subject: [PATCH] Price inclusive Responses reasoning once and retain separate
+ Gemini thoughts
+
+---
+ open-sse/handlers/chatCore.js                 |  2 +-
+ .../handlers/chatCore/nonStreamingHandler.js  |  2 +-
+ open-sse/handlers/chatCore/requestDetail.js   | 12 +++++++++-
+ .../handlers/chatCore/sseToJsonHandler.js     |  4 ++--
+ .../handlers/chatCore/streamingHandler.js     |  4 ++--
+ open-sse/providers/pricing.js                 |  9 +++----
+ .../translator/response/openai-responses.js   |  2 +-
+ open-sse/utils/usageTracking.js               |  2 +-
+ .../responses-terminal-accounting.test.js     | 24 +++++++++++++++++--
+ 9 files changed, 46 insertions(+), 15 deletions(-)
+
+diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
+index 40f8992..c1b2418 100644
+--- a/open-sse/handlers/chatCore.js
++++ b/open-sse/handlers/chatCore.js
+@@ -731,7 +731,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+     }
+ 
+     // Streaming response
+-    const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
++    const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, targetFormat: providerResponseFormat });
+     return await handleStreamingResponse({
+       ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent,
+       reqLogger, toolNameMap, customToolNames, streamController, streamDetailId, credentials,
+diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
+index 400601e..c859c3e 100644
+--- a/open-sse/handlers/chatCore/nonStreamingHandler.js
++++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
+@@ -367,7 +367,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+ 
+   const usage = extractUsageFromResponse(responseBody);
+   appendLog({ tokens: usage, status: incomplete ? "200 INCOMPLETE" : "200 OK" });
+-  saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
++  saveUsageStats({ targetFormat, provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
+   if (log?.line) log.line(reqTag, "📊", incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
+ 
+   const translationInput = provider === "muse" ? normalizeMuseFunctionCallArguments(responseBody) : responseBody;
+diff --git a/open-sse/handlers/chatCore/requestDetail.js b/open-sse/handlers/chatCore/requestDetail.js
+index 11f0050..ac1a10d 100644
+--- a/open-sse/handlers/chatCore/requestDetail.js
++++ b/open-sse/handlers/chatCore/requestDetail.js
+@@ -1,4 +1,5 @@
+ import { saveRequestUsage, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
++import { FORMATS } from "../../translator/formats.js";
+ import { COLORS } from "../../utils/stream.js";
+ import { canonicalizeUsage } from "../../utils/usageTracking.js";
+ 
+@@ -117,7 +118,7 @@ export function formatDoneLine({ usage, latency }) {
+   return `DONE ${latency?.total ?? 0}ms${ttftStr} · ${inStr} · OUT ${outTok}`;
+ }
+ 
+-export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, label = "USAGE", silent = false }) {
++export function saveUsageStats({ targetFormat, provider, model, tokens, connectionId, apiKey, endpoint, label = "USAGE", silent = false }) {
+   if (!tokens || typeof tokens !== "object") return;
+ 
+   const inTokens = tokens.input_tokens ?? tokens.prompt_tokens ?? 0;
+@@ -138,6 +139,15 @@ export function saveUsageStats({ provider, model, tokens, connectionId, apiKey,
+     completion_tokens: tokens.completion_tokens ?? tokens.output_tokens ?? 0
+   };
+ 
++  // Responses and Chat include reasoning in output; Gemini reports separate thoughts.
++  if (normalized.reasoning_tokens > 0) {
++    if (targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.OPENAI) {
++      normalized.reasoning_in_completion = true;
++    } else if (targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.GEMINI_CLI || targetFormat === FORMATS.ANTIGRAVITY) {
++      normalized.total_tokens += normalized.reasoning_tokens;
++    }
++  }
++
+   saveRequestUsage({
+     provider: provider || "unknown",
+     model: model || "unknown",
+diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
+index 5c31e3a..0be2a1c 100644
+--- a/open-sse/handlers/chatCore/sseToJsonHandler.js
++++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
+@@ -217,7 +217,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+         reasoning_tokens: rawUsage.reasoning_tokens ?? rawUsage.output_tokens_details?.reasoning_tokens,
+       });
+       appendLog({ tokens: usage, status: incomplete ? "200 INCOMPLETE" : "200 OK" });
+-      saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
++      saveUsageStats({ targetFormat: FORMATS.OPENAI_RESPONSES, provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
+       if (log?.line) log.line(reqTag, "📊", incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
+ 
+       const { msgItem, textContent } = pickAssistantMessageForChatCompletion(jsonResponse.output);
+@@ -325,7 +325,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+ 
+     const usage = parsed.usage || {};
+     appendLog({ tokens: usage, status: "200 OK" });
+-    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
++    saveUsageStats({ targetFormat: FORMATS.OPENAI, provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
+     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
+ 
+     const totalLatency = Date.now() - requestStartTime;
+diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
+index 96677ff..e82eefa 100644
+--- a/open-sse/handlers/chatCore/streamingHandler.js
++++ b/open-sse/handlers/chatCore/streamingHandler.js
+@@ -197,7 +197,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+ /**
+  * Build onStreamComplete callback for streaming usage tracking.
+  */
+-export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, onRequestFailure }) {
++export function buildOnStreamComplete({ targetFormat, provider, model, connectionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, onRequestFailure }) {
+   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+ 
+   const onStreamComplete = async (contentObj, usage, ttftAt) => {
+@@ -230,7 +230,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+     });
+ 
+     // Persist stream usage to DB (no console line; the "📊 done" line below is authoritative)
+-    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, label: "STREAM USAGE", silent: true });
++    saveUsageStats({ targetFormat, provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, label: "STREAM USAGE", silent: true });
+     if (log?.line) log.line(reqTag, failure ? "✗" : "📊",
+       failure ? `FAILED ${failure.status} · ${failure.error}` : incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency }));
+   };
+diff --git a/open-sse/providers/pricing.js b/open-sse/providers/pricing.js
+index 80ce56f..d832f9d 100644
+--- a/open-sse/providers/pricing.js
++++ b/open-sse/providers/pricing.js
+@@ -698,11 +698,12 @@ export function calculateCostFromTokens(tokens, pricing) {
+   }
+ 
+   const outputTokens = tokens.completion_tokens || tokens.output_tokens || 0;
+-  cost += outputTokens * (rates.output / 1000000);
+-
+-  const reasoningTokens = tokens.reasoning_tokens || 0;
++  const reported = Math.max(0, tokens.reasoning_tokens || 0);
++  const reasoningTokens = tokens.reasoning_in_completion ? Math.min(reported, outputTokens) : reported;
++  const visibleTokens = tokens.reasoning_in_completion ? outputTokens - reasoningTokens : outputTokens;
++  cost += visibleTokens * (rates.output / 1000000);
+   if (reasoningTokens > 0) {
+-    cost += reasoningTokens * ((rates.reasoning || rates.output) / 1000000);
++    cost += reasoningTokens * ((rates.reasoning ?? rates.output) / 1000000);
+   }
+ 
+   if (cacheCreationTokens > 0) {
+diff --git a/open-sse/translator/response/openai-responses.js b/open-sse/translator/response/openai-responses.js
+index 5dea722..cb3ab22 100644
+--- a/open-sse/translator/response/openai-responses.js
++++ b/open-sse/translator/response/openai-responses.js
+@@ -686,7 +686,7 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
+       // Cache info is in input_tokens_details.cached_tokens
+       const cacheReadTokens = responseUsage.input_tokens_details?.cached_tokens || responseUsage.cache_read_input_tokens || 0;
+       
+-      state.usage = buildUsage({ promptTokens: inputTokens, completionTokens: outputTokens, totalTokens: inputTokens + outputTokens, cachedTokens: cacheReadTokens });
++      state.usage = buildUsage({ promptTokens: inputTokens, completionTokens: outputTokens, totalTokens: inputTokens + outputTokens, cachedTokens: cacheReadTokens, reasoningTokens: responseUsage.output_tokens_details?.reasoning_tokens ?? responseUsage.reasoning_tokens });
+     }
+     
+     if (!state.finishReasonSent) {
+diff --git a/open-sse/utils/usageTracking.js b/open-sse/utils/usageTracking.js
+index 5619493..ff7b42c 100644
+--- a/open-sse/utils/usageTracking.js
++++ b/open-sse/utils/usageTracking.js
+@@ -168,7 +168,7 @@ export function canonicalizeUsage(usage) {
+ 
+   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+   const completion = num(usage.completion_tokens ?? usage.output_tokens);
+-  const reasoning = num(usage.reasoning_tokens);
++  const reasoning = num(usage.reasoning_tokens ?? usage.completion_tokens_details?.reasoning_tokens ?? usage.output_tokens_details?.reasoning_tokens);
+   // Fall back to the nested prompt_tokens_details.cache_creation_tokens shape
+   // (buildUsage()'s OpenAI-forwarding format) when the top-level field is
+   // absent, so callers that pass a buildUsage() object through don't silently
+diff --git a/tests/unit/responses-terminal-accounting.test.js b/tests/unit/responses-terminal-accounting.test.js
+index eaee415..1f88de5 100644
+--- a/tests/unit/responses-terminal-accounting.test.js
++++ b/tests/unit/responses-terminal-accounting.test.js
+@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { buildOnStreamComplete, handleStreamingResponse } from "../../open-sse/handlers/chatCore/streamingHandler.js";
+ import { handleForcedSSEToJson } from "../../open-sse/handlers/chatCore/sseToJsonHandler.js";
+ import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
++import { saveUsageStats } from "../../open-sse/handlers/chatCore/requestDetail.js";
++import { calculateCostFromTokens } from "../../open-sse/providers/pricing.js";
+ import { handleComboChat, requestScopedResponse } from "../../open-sse/services/combo.js";
+ import { createStreamController } from "../../open-sse/utils/streamHandler.js";
+ import { FORMATS } from "../../open-sse/translator/formats.js";
+@@ -25,7 +27,7 @@ async function run(userAgent, frames, { cancel = false } = {}) {
+   const onRequestSuccess = vi.fn();
+   const onRequestFailure = vi.fn();
+   const log = { line: vi.fn(), errorLine: vi.fn() };
+-  const options = { provider: "codex", model: "test", log, requestStartTime: Date.now(), body: { input: [] }, stream: true };
++  const options = { targetFormat: FORMATS.OPENAI_RESPONSES, provider: "codex", model: "test", log, requestStartTime: Date.now(), body: { input: [] }, stream: true };
+   const completion = buildOnStreamComplete({ ...options, onRequestFailure });
+   const notice = vi.fn(completion.onStreamComplete);
+   const providerResponse = new Response(new ReadableStream({
+@@ -64,6 +66,13 @@ async function run(userAgent, frames, { cancel = false } = {}) {
+ 
+ beforeEach(() => vi.clearAllMocks());
+ 
++it.each([[FORMATS.GEMINI, 31, 95], [FORMATS.OPENAI, 28, 80]])("bills %s using the provider's output convention", (targetFormat, total, cost) => {
++  saveUsageStats({ targetFormat, provider: "test", model: "test", silent: true, tokens: { prompt_tokens: 20, cached_tokens: 12, completion_tokens: 8, reasoning_tokens: 3 } });
++  const { tokens } = saveRequestUsage.mock.calls[0][0];
++  expect(tokens.total_tokens).toBe(total);
++  expect(calculateCostFromTokens(tokens, { input: 2, cached: 1, output: 5, reasoning: 9 })).toBeCloseTo(cost / 1e6, 12);
++});
++
+ describe.each([
+   ["same-format translation", "test-client"],
+   ["passthrough", "codex-cli"],
+@@ -78,6 +87,15 @@ describe.each([
+     expect(wire.match(/Second chunk\./g)).toHaveLength(1);
+   });
+ 
++  it("charges only the non-reasoning portion at the output rate", async () => {
++    const usage = { input_tokens: 20, output_tokens: 8, total_tokens: 28, input_tokens_details: { cached_tokens: 12 }, output_tokens_details: { reasoning_tokens: 3 } };
++    await run(userAgent, [text, event("response.completed", { type: "response.completed", response: { id: "r", status: "completed", usage } })]);
++    expect(saveRequestUsage).toHaveBeenCalledOnce();
++    const { tokens } = saveRequestUsage.mock.calls[0][0];
++    expect(tokens).toMatchObject({ prompt_tokens: 20, cached_tokens: 12, completion_tokens: 8, reasoning_tokens: 3, total_tokens: 28 });
++    expect(calculateCostFromTokens(tokens, { input: 2, cached: 1, output: 5, reasoning: 9 })).toBeCloseTo(80 / 1e6, 12);
++  });
++
+   it.each([
+     ["failed event", event("response.failed", { response: { id: "r", status: "failed", error: { message: "private upstream text" } } })],
+     ["error event", event("error", { message: "private upstream text" })],
+@@ -250,7 +268,7 @@ describe("non-streaming Responses terminal accounting", () => {
+       id: "r", object: "response", created_at: 1, status: "incomplete",
+       incomplete_details: { reason: "max_output_tokens" },
+       output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "partial" }] }],
+-      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
++      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25, output_tokens_details: { reasoning_tokens: 2 } },
+     };
+     const options = nonStreamingContext(makeResponse(incomplete));
+     const result = await handle(options);
+@@ -263,6 +281,8 @@ describe("non-streaming Responses terminal accounting", () => {
+     expect(saveRequestUsage).toHaveBeenCalledWith(expect.objectContaining({
+       tokens: expect.objectContaining({ prompt_tokens: 20, completion_tokens: 5 }),
+     }));
++    const { tokens } = saveRequestUsage.mock.calls[0][0];
++    expect(calculateCostFromTokens(tokens, { input: 2, output: 5, reasoning: 9 })).toBeCloseTo(73 / 1e6, 12);
+     await expect(result.response.json()).resolves.toEqual(incomplete);
+   });
+ });
