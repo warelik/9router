@@ -115,7 +115,10 @@ export async function getCodexUsage(accessToken, proxyOptions = null) {
     }, proxyOptions);
 
     if (!response.ok) {
-      return { message: `Codex connected. Usage API temporarily unavailable (${response.status}).` };
+      return {
+        message: `Codex connected. Usage API temporarily unavailable (${response.status}).`,
+        ...(response.status === 401 && { upstreamAuthRejected: true }),
+      };
     }
 
     const data = await response.json();

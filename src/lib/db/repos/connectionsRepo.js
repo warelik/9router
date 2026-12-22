@@ -71,6 +71,13 @@ const OPTIONAL_FIELDS = [
 const MODEL_LOCK_PREFIX = "modelLock_";
 
 function resetHealthStateOnActivation(existing, patch) {
+  if (existing.provider === "codex") {
+    if (patch.refreshToken && patch.refreshToken !== existing.refreshToken) {
+      patch = { ...patch, codexReauthRequired: false, codexAccessRejected: false };
+    } else if (Object.hasOwn(patch, "accessToken") && patch.accessToken !== existing.accessToken) {
+      patch = { ...patch, codexAccessRejected: false };
+    }
+  }
   if (patch?.testStatus !== "active") return patch;
 
   const normalized = {
@@ -329,7 +336,7 @@ export async function createProviderConnection(data) {
 }
 
 // Critical: OAuth refresh token race — atomic merge inside transaction
-export async function updateProviderConnection(id, data) {
+export async function updateProviderConnection(id, data, expectedCredentials = null) {
   const db = await getAdapter();
   let result;
   let resync = false;
@@ -337,6 +344,13 @@ export async function updateProviderConnection(id, data) {
     const row = db.get(`SELECT * FROM providerConnections WHERE id = ?`, [id]);
     if (!row) { result = null; return; }
     const existing = rowToConn(row);
+    if (expectedCredentials && (existing.provider !== "codex" ||
+      existing.refreshToken !== expectedCredentials.refreshToken ||
+      existing.accessToken !== expectedCredentials.accessToken ||
+      existing.lastRefreshAt !== expectedCredentials.lastRefreshAt)) {
+      result = null;
+      return;
+    }
     const normalized = resetHealthStateOnActivation(existing, data);
     const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };
     upsert(db, merged);

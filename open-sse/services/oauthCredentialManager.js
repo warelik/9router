@@ -128,7 +128,9 @@ function getRefreshLockKey(provider, credentials) {
     credentials?.name ||
     credentials?.refreshToken?.slice?.(-16) ||
     "default";
-  return `${provider}:${stableId}`;
+  return provider === "codex"
+    ? JSON.stringify([provider, stableId, credentials?.lastRefreshAt, credentials?.refreshToken, credentials?.accessToken])
+    : `${provider}:${stableId}`;
 }
 
 export async function withCredentialRefreshLock(provider, credentials, refreshFn) {

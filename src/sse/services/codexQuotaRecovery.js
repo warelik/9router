@@ -14,6 +14,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { isModelLockActive, buildClearModelLocksUpdate } from "open-sse/services/accountFallback.js";
 import { getCodexUsage } from "open-sse/services/usage.js";
 import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
+import { isCodexAccessBlocked } from "./codexReauth.js";
 import * as log from "../utils/logger.js";
 
 // A genuinely limited account keeps failing requests, so cap the probes at one
@@ -43,7 +44,7 @@ async function probeConnection(conn) {
     } catch (refreshError) {
       log.debug("AUTH", `codex | refresh before usage probe failed: ${refreshError.message}`);
     }
-    if (!connection.accessToken) return false;
+    if (!connection.accessToken || isCodexAccessBlocked(connection)) return false;
 
     const usage = await getCodexUsage(connection.accessToken, proxyOptions);
     // A non-OK usage response carries a message, not limitReached. Treat any
@@ -79,7 +80,7 @@ export async function recoverCodexRateLimitLocks(providerId, model) {
     }
 
     const locked = connections.filter((conn) =>
-      isModelLockActive(conn, model) && Number(conn.errorCode) === 429
+      !isCodexAccessBlocked(conn, now) && isModelLockActive(conn, model) && Number(conn.errorCode) === 429
     );
     if (locked.length === 0) return false;
 

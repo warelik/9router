@@ -9,6 +9,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
 import { isLeaseConnection } from "open-sse/services/minimaxCodeLease.js";
 import { releaseRateLimitFromUsage } from "@/sse/services/auth.js";
+import { CODEX_REAUTH_MESSAGE, isCodexAccessBlocked } from "@/sse/services/codexReauth.js";
 
 // Detect auth-expired messages returned by usage providers instead of throwing
 const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
@@ -23,7 +24,14 @@ function isAuthExpiredMessage(usage) {
  * @param {boolean} force - Skip needsRefresh check and always attempt refresh
  * @returns Promise<{ connection, refreshed: boolean }>
  */
-export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null) {
+export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null, accessRejected = false) {
+  if (connection.provider === "codex" && connection.id) {
+    const { checkAndRefreshToken } = await import("@/sse/services/tokenRefresh.js");
+    const credentials = await checkAndRefreshToken("codex", { ...connection, _connection: connection }, { force, accessRejected });
+    if (isCodexAccessBlocked(credentials) || !credentials.accessToken) throw new Error(CODEX_REAUTH_MESSAGE);
+    if (force && credentials.codexReauthRequired) throw new Error(CODEX_REAUTH_MESSAGE);
+    return { connection: credentials._connection, refreshed: credentials.accessToken !== connection.accessToken };
+  }
   // Re-read latest tokens: OpenAI rotates the refresh token on every refresh, and
   // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
   const latest = connection.id ? await getProviderConnectionById(connection.id) : null;
@@ -193,11 +201,16 @@ export async function GET(request, { params }) {
 
     // If provider returned an auth-expired message instead of throwing,
     // force-refresh token and retry once (OAuth only)
-    if (isOAuth && isAuthExpiredMessage(usage) && connection.refreshToken) {
+    const codexAccessRejected = connection.provider === "codex" && usage?.upstreamAuthRejected === true;
+    if (isOAuth && (codexAccessRejected || (connection.refreshToken && isAuthExpiredMessage(usage)))) {
       try {
-        const retryResult = await refreshAndUpdateCredentials(connection, true, proxyOptions);
+        const retryResult = connection.provider === "codex"
+          ? await refreshAndUpdateCredentials(connection, true, proxyOptions, codexAccessRejected)
+          : await refreshAndUpdateCredentials(connection, true, proxyOptions);
         connection = retryResult.connection;
-        usage = await getUsageForProvider(connection, proxyOptions, readOptions);
+        if (connection.provider !== "codex" || retryResult.refreshed) {
+          usage = await getUsageForProvider(connection, proxyOptions, readOptions);
+        }
       } catch (retryError) {
         console.warn(`[Usage] ${connection.provider}: force refresh failed: ${retryError.message}`);
       }

@@ -80,7 +80,9 @@ export async function transcribeCodex({ formData, credentials, signal: clientSig
     }, proxyOptions);
     if (!response.ok) {
       await response.body?.cancel();
-      return createErrorResult(response.status >= 400 && response.status <= 599 ? response.status : 502, "Codex transcription failed");
+      const result = createErrorResult(response.status >= 400 && response.status <= 599 ? response.status : 502, "Codex transcription failed");
+      if (response.status === 401) result.upstreamAuthRejected = true;
+      return result;
     }
     const bytes = await readBounded(response.body, 1024 * 1024, signal, 502);
     let data;

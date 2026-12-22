@@ -21,7 +21,8 @@ import {
   getAllAccessTokens as _getAllAccessTokens,
   refreshKiroToken as _refreshKiroToken,
   refreshNousToken as _refreshNousToken,
-  getRefreshLeadMs as _getRefreshLeadMs
+  getRefreshLeadMs as _getRefreshLeadMs,
+  isUnrecoverableRefreshError,
 } from "open-sse/services/tokenRefresh.js";
 import {
   refreshProviderCredentials as _refreshProviderCredentials,
@@ -164,7 +165,7 @@ function _refreshProjectId(provider, connectionId, accessToken) {
  * @param {object} newCredentials
  * @returns {Promise<boolean>}
  */
-export async function updateProviderCredentials(connectionId, newCredentials) {
+export async function updateProviderCredentials(connectionId, newCredentials, expectedCredentials = null) {
   try {
     const updates = {};
 
@@ -199,7 +200,9 @@ export async function updateProviderCredentials(connectionId, newCredentials) {
     }
     if (newCredentials.projectId)            updates.projectId = newCredentials.projectId;
 
-    const result = await updateProviderConnection(connectionId, updates);
+    const result = expectedCredentials
+      ? await updateProviderConnection(connectionId, updates, expectedCredentials)
+      : await updateProviderConnection(connectionId, updates);
     log.info("TOKEN_REFRESH", "Credentials updated in localDb", {
       connectionId,
       success: !!result
@@ -214,6 +217,78 @@ export async function updateProviderCredentials(connectionId, newCredentials) {
   }
 }
 
+const RESOLVED_PROXY_FIELDS = [
+  "connectionProxyEnabled", "connectionProxyUrl", "connectionNoProxy",
+  "connectionProxyPoolId", "vercelRelayUrl", "strictProxy",
+];
+
+function adoptCodexCredentials(credentials, latest) {
+  const refreshToken = latest.codexReauthRequired ? undefined : latest.refreshToken;
+  const resolvedProxy = {};
+  if (credentials._connection && credentials.providerSpecificData) {
+    for (const field of RESOLVED_PROXY_FIELDS) {
+      if (Object.hasOwn(credentials.providerSpecificData, field)) resolvedProxy[field] = credentials.providerSpecificData[field];
+    }
+  }
+  return {
+    ...credentials,
+    refreshToken,
+    accessToken: latest.accessToken,
+    idToken: latest.idToken,
+    providerSpecificData: credentials._connection
+      ? { ...latest.providerSpecificData, ...resolvedProxy }
+      : latest.providerSpecificData ?? credentials.providerSpecificData,
+    expiresAt: latest.expiresAt || latest.tokenExpiresAt,
+    expiresIn: latest.expiresIn,
+    lastRefreshAt: latest.lastRefreshAt,
+    codexReauthRequired: latest.codexReauthRequired === true,
+    codexAccessRejected: latest.codexAccessRejected === true,
+    ...(credentials._connection && { _connection: { ...latest, refreshToken } }),
+  };
+}
+
+async function checkPersistedCodex(credentials, latest, options) {
+  const creds = adoptCodexCredentials(credentials, latest);
+  const reload = async () => {
+    const current = await getProviderConnectionById(latest.id);
+    return current?.provider === "codex" ? adoptCodexCredentials(credentials, current)
+      : adoptCodexCredentials(credentials, { codexReauthRequired: true });
+  };
+  const sameAccess = Boolean(credentials.accessToken) && latest.accessToken === credentials.accessToken;
+  if (latest.codexReauthRequired) {
+    if (options.accessRejected && sameAccess && !latest.codexAccessRejected) {
+      const updated = await updateProviderConnection(latest.id, { codexAccessRejected: true }, latest);
+      return updated ? adoptCodexCredentials(credentials, updated) : reload();
+    }
+    return creds;
+  }
+  if (options.markRejectedOnly || ((options.reactive || options.accessRejected) && !sameAccess)) return creds;
+  if (!creds.refreshToken || (!options.force && !_shouldRefreshCredentials("codex", creds))) return creds;
+
+  const fresh = await _refreshProviderCredentials("codex", creds, log);
+  if (isUnrecoverableRefreshError(fresh)) {
+    const updated = await updateProviderConnection(latest.id, {
+      codexReauthRequired: true,
+      ...(options.accessRejected && sameAccess && { codexAccessRejected: true }),
+    }, latest);
+    return updated ? adoptCodexCredentials(credentials, updated) : reload();
+  }
+  if (fresh?.accessToken) {
+    await updateProviderCredentials(latest.id, {
+      ...fresh,
+      existingProviderSpecificData: latest.providerSpecificData,
+    }, latest);
+  }
+  const current = await getProviderConnectionById(latest.id);
+  if (current?.provider !== "codex") return adoptCodexCredentials(credentials, { codexReauthRequired: true });
+  if (options.accessRejected && sameAccess && current.codexReauthRequired && !current.codexAccessRejected &&
+      current.accessToken === latest.accessToken && current.refreshToken === latest.refreshToken && current.lastRefreshAt === latest.lastRefreshAt) {
+    const updated = await updateProviderConnection(current.id, { codexAccessRejected: true }, current);
+    return updated ? adoptCodexCredentials(credentials, updated) : reload();
+  }
+  return adoptCodexCredentials(credentials, current);
+}
+
 // ─── Local-specific: proactive token refresh ─────────────────────────────────
 
 /**
@@ -222,7 +297,8 @@ export async function updateProviderCredentials(connectionId, newCredentials) {
  *
  * @param {string} provider
  * @param {object} credentials
- * @param {{ force?: boolean }} [options]  force=true skips the on-request lead check
+ * @param {{ force?: boolean, reactive?: boolean, accessRejected?: boolean, markRejectedOnly?: boolean }} [options]
+ *   force=true skips the on-request lead check
  *   (used by background scheduler which applies a larger lead). Request path omits this.
  * @returns {Promise<object>} updated credentials object
  */
@@ -235,7 +311,14 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
   // Adopt latest DB tokens: OpenAI rotates the refresh token on every refresh, and
   // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
   if (creds.connectionId) {
-    const latest = await getProviderConnectionById(creds.connectionId).catch(() => null);
+    const latest = await getProviderConnectionById(creds.connectionId).catch(error => {
+      if (provider === "codex") throw error;
+      return null;
+    });
+    if (provider === "codex") {
+      if (latest?.provider === "codex") return checkPersistedCodex(creds, latest, options);
+      if (latest || creds._connection) return adoptCodexCredentials(creds, { codexReauthRequired: true });
+    }
     const latestRefreshMs = Date.parse(latest?.lastRefreshAt || "");
     const credsRefreshMs = Date.parse(creds.lastRefreshAt || "");
     const dbIsNewer = Number.isFinite(latestRefreshMs)
@@ -252,6 +335,9 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
   }
 
   const force = options?.force === true;
+  if (provider === "codex" && (creds.codexReauthRequired || options.markRejectedOnly)) {
+    return adoptCodexCredentials(creds, creds);
+  }
 
   // ── 1. Regular access-token expiry ────────────────────────────────────────
   if (force || _shouldRefreshCredentials(provider, creds)) {
