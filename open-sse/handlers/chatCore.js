@@ -9,12 +9,13 @@ import { hasUndeliverableAgentMessage, preparePortableCollaboration } from "../t
 import { normalizeClaudePassthrough, anchorClaudeCache, addDefaultThinking } from "../translator/formats/claude.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
+import { GOOGLE_AI_PLAN_PROVIDER } from "../services/googleAiPlanAuth.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
 import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
-import { HTTP_STATUS, PORTABLE_COLLABORATION, TOKEN_SAVER_HEADER, DEFAULT_PROVIDER_THINKING_BUDGET, REWRITTEN_RESPONSE_HEADERS, AISTUDIO_NATIVE_GEMINI_API_VERSION } from "../config/runtimeConfig.js";
+import { HTTP_STATUS, PORTABLE_COLLABORATION, TOKEN_SAVER_HEADER, DEFAULT_PROVIDER_THINKING_BUDGET, REWRITTEN_RESPONSE_HEADERS, AISTUDIO_NATIVE_GEMINI_API_VERSION, NATIVE_GEMINI_ERROR_STATUSES } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { getExecutor } from "../executors/index.js";
@@ -40,6 +41,7 @@ import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translato
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { isMuseCodeSubscription } from "../utils/museCloaking.js";
 import { getNativeGeminiResponseProjection } from "../utils/streamHelpers.js";
+import { unwrapGoogleAiPlanSignaturesForNativeGemini } from "../utils/googleAiPlanSignature.js";
 import { captureReasoning, prepareReasoningInput } from "../services/codexThinkingStore.js";
 import {
   captureSignedTurns, cleanChatMessage, completeImportedToolHistory, isolateThinkingBlocks, prepareSignedTurns, reasoningScope,
@@ -251,6 +253,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     translatedBody = { ...body, model: stripThinkingSuffix(upstreamModel) };
     if (nativeGemini) {
       translatedBody = applyNativeGeminiThinking(upstreamModel, translatedBody, provider, providerThinking);
+      if (provider !== GOOGLE_AI_PLAN_PROVIDER) translatedBody = unwrapGoogleAiPlanSignaturesForNativeGemini(translatedBody);
       // Routing/action controls belong to the router, not GenerateContent JSON.
       delete translatedBody.model;
       delete translatedBody.stream;
@@ -271,7 +274,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model, provider, claudeBinding);
   } else {
     try {
-      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, claudeBinding, serverPartsTenant);
+      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, serverPartsTenant, claudeBinding);
     } catch (error) {
       if (error instanceof AntigravityInlineDataError) return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message);
       throw error;
@@ -454,7 +457,6 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
     connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
     connectionNoProxy: credentials?.providerSpecificData?.connectionNoProxy || "",
-    strictProxy: credentials?.providerSpecificData?.strictProxy === true,
     vercelRelayUrl: credentials?.providerSpecificData?.vercelRelayUrl || "",
     // Strict pools must never silently fall back to a direct connection —
     // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
@@ -610,6 +612,23 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     }
     const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor)
       .finally(() => pending?.finish(true));
+    if (nativeErrorResponse && provider === GOOGLE_AI_PLAN_PROVIDER) {
+      const payload = await nativeErrorResponse.clone().json().catch(() => null);
+      const upstreamError = (Array.isArray(payload) ? payload[0] : payload)?.error;
+      const details = upstreamError && typeof upstreamError === "object" && !Array.isArray(upstreamError) ? upstreamError : {};
+      const canonical = !Array.isArray(payload) && statusCode === nativeErrorResponse.status && details.code === statusCode
+        && typeof details.status === "string" && typeof details.message === "string";
+      if (!canonical) {
+        const headers = nativeErrorResponse.headers;
+        headers.set("Content-Type", "application/json");
+        nativeErrorResponse = Response.json({ error: {
+          ...details,
+          code: statusCode,
+          status: NATIVE_GEMINI_ERROR_STATUSES[statusCode] || "INTERNAL",
+          message: payload ? message : `Upstream error: ${statusCode}`,
+        } }, { status: statusCode, headers });
+      }
+    }
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,

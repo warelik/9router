@@ -7,6 +7,7 @@ import { addBufferToUsage, filterUsageForFormat } from "../../utils/usageTrackin
 import { createErrorResult } from "../../utils/error.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
 import { isValidNativeGeminiResponse } from "../../utils/streamHelpers.js";
+import { responsesFailureStatus } from "../../utils/responsesStreamHelpers.js";
 import { HTTP_STATUS, REWRITTEN_RESPONSE_HEADERS } from "../../config/runtimeConfig.js";
 import { parseSSEToOpenAIResponse } from "./sseToJsonHandler.js";
 import { unwrapClineEnvelope } from "../../shared/clineEnvelope.js";
@@ -15,7 +16,7 @@ import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { normalizeMuseFunctionCallArguments, restoreMuseCustomToolCalls, restoreMuseNamespaceCalls } from "../../utils/museCloaking.js";
-import { ROLE, RESPONSES_ITEM, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
+import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
 import { storeGeminiTurnSignature, storeGeminiThoughtSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
 import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
 import { RESPONSES_NAMESPACES } from "../../translator/schema/blocks.js";
@@ -101,9 +102,15 @@ function openAICompletionToResponses(responseBody, customToolNames, toolNameMap)
  */
 export function translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames = null, toolNameMap = null, turnScope = null, sessionId = null, serverPartsSessionId = null) {
   if (targetFormat === sourceFormat) return responseBody;
-  const grouped = toolNameMap?.has(RESPONSES_NAMESPACES);
-  if (sourceFormat === FORMATS.OPENAI_RESPONSES && (targetFormat === FORMATS.OPENAI || grouped)) {
-    const chat = translateNonStreamingResponse(responseBody, targetFormat, FORMATS.OPENAI, null, toolNameMap);
+  if (typeof toolNameMap === "string") {
+    [turnScope, sessionId, serverPartsSessionId] = [toolNameMap, turnScope, sessionId];
+    toolNameMap = null;
+  }
+  const grouped = toolNameMap instanceof Map && toolNameMap.size > 0;
+  if (sourceFormat === FORMATS.OPENAI_RESPONSES && (targetFormat === FORMATS.OPENAI || grouped
+      || targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.ANTIGRAVITY)) {
+    const chat = translateNonStreamingResponse(responseBody, targetFormat, FORMATS.OPENAI, null, toolNameMap,
+      turnScope, sessionId, serverPartsSessionId);
     return openAICompletionToResponses(chat, customToolNames, toolNameMap);
   }
   if (targetFormat === FORMATS.OPENAI && sourceFormat === FORMATS.CLAUDE) {
@@ -142,6 +149,9 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
           // The call's own signature (or the one just before it) must come back with the call.
           if (turnSignature) {
             storeGeminiThoughtSignature(callId, turnSignature, sessionId, response.modelVersion, call);
+            if (serverPartsSessionId && turnScope) {
+              storeGeminiThoughtSignature(callId, turnSignature, JSON.stringify([serverPartsSessionId, turnScope]), response.modelVersion, call);
+            }
             turnSignature = null;
           }
           if (serverParts.length) {
@@ -321,6 +331,11 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
   responseBody = unwrapClineEnvelope(responseBody, provider);
 
   reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
+  if (targetFormat === FORMATS.OPENAI_RESPONSES && (responseBody?.status === RESPONSES_STATUS.FAILED || responseBody?.error)) {
+    const status = responsesFailureStatus(responseBody.error || responseBody);
+    appendLog({ status: `FAILED ${status}` });
+    return { ...createErrorResult(status, responseBody.error?.message || "Upstream Responses request failed"), requestScoped: true };
+  }
   if (isNativeGeminiResponse) {
     if (!isValidNativeGeminiResponse(responseBody, nativeResponseProjection, false, true)) {
       const message = `Invalid native Gemini response from ${provider}`;
@@ -338,7 +353,8 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
       return nativeGeminiErrorResult(providerResponse, status, message, validError ? responseBody : null);
     }
   }
-  if (onRequestSuccess) {
+  const incomplete = targetFormat === FORMATS.OPENAI_RESPONSES && responseBody?.status === RESPONSES_STATUS.INCOMPLETE;
+  if (onRequestSuccess && !incomplete) {
     Promise.resolve()
       .then(onRequestSuccess)
       .catch(err => {
@@ -350,9 +366,9 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
   responseBody = decloakToolNames(responseBody, toolNameMap);
 
   const usage = extractUsageFromResponse(responseBody);
-  appendLog({ tokens: usage, status: "200 OK" });
+  appendLog({ tokens: usage, status: incomplete ? "200 INCOMPLETE" : "200 OK" });
   saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
-  if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
+  if (log?.line) log.line(reqTag, "📊", incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
   const translationInput = provider === "muse" ? normalizeMuseFunctionCallArguments(responseBody) : responseBody;
   const translatedResponse = needsTranslation(targetFormat, sourceFormat)
@@ -387,7 +403,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
     }
   }
 
-  if (!isNativeGeminiResponse && translatedResponse?.usage) {
+  if (!isNativeGeminiResponse && !(incomplete && isResponsesResponse) && translatedResponse?.usage) {
     translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
   }
 
@@ -418,7 +434,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
       finish_reason: translatedResponse?.choices?.[0]?.finish_reason || "unknown"
     },
     pxpipe,
-    status: "success"
+    status: incomplete ? "incomplete" : "success"
   }, { endpoint: clientRawRequest?.endpoint || null })).catch(err => {
     console.error("[RequestDetail] Failed to save:", err.message);
   });

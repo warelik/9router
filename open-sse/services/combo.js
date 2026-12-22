@@ -21,10 +21,14 @@ import {
 // Peek a 2xx combo response for real content. Returns null for non-SSE responses (leave
 // them untouched). For SSE, returns { outcome: "content"|"empty", finishReason, response }
 // where `response` is a faithful replay of the original stream (head buffer + live reader).
-async function peekComboResponse(result, log, nativeResponseProjection = null) {
+async function peekComboResponse(result, nativeResponseProjection = null) {
   const ct = (result.headers.get("content-type") || "").toLowerCase();
   if (!result.body || !ct.includes("text/event-stream")) return null;
   const peeked = await peekStreamForContent(result.body, { nativeResponseProjection });
+  if (peeked.error) {
+    peeked.reader.cancel().catch(() => {});
+    throw peeked.error;
+  }
   const response = new Response(reconstructStream(peeked.head, peeked.reader, peeked.pendingRead), {
     status: result.status,
     statusText: result.statusText,
@@ -377,11 +381,36 @@ export function isZeroContentResponse(data, nativeResponseProjection = null) {
 // Sleep that wakes early when the client disconnects, so a combo waiting for
 // a free account never lingers after its caller is gone.
 export function sleepAbortable(ms, signal) {
-  if (!(ms > 0)) return Promise.resolve();
+  if (!(ms > 0) || signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener?.("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
   });
+}
+
+const permanentLock = new WeakSet();
+const requestScopedResponses = new WeakSet();
+
+export function nonWaitableAccount(response) {
+  permanentLock.add(response);
+  return response;
+}
+
+export function requestScopedResponse(response) {
+  requestScopedResponses.add(response);
+  return response;
+}
+
+function getComboResetMs(header, retryAfter, now) {
+  const fromHeader = /^\d+$/.test(header ?? "") ? now + Number(header) * 1000 : Date.parse(header);
+  const fromBody = typeof retryAfter === "number" ? retryAfter : Date.parse(retryAfter);
+  const valid = ms => Number.isFinite(ms) && Math.abs(ms) <= 8.64e15;
+  return valid(fromHeader) ? fromHeader : valid(fromBody) ? fromBody : null;
 }
 
 export async function handleComboChat({
@@ -406,9 +435,6 @@ export async function handleComboChat({
   clientSignal = null,
   nativeResponseProjection = null,
 }) {
-  // True when at least one member failed on its accounts (not on the request):
-  // only then can waiting for an account to free up change the outcome.
-  let sawWaitableAccountFailure = false;
   let rotatedModels = models;
   let activeStickyModel = null;
   const stickySessionId = sessionId && (tenant === undefined ? sessionId : tenant ? JSON.stringify([tenant, sessionId]) : null);
@@ -511,23 +537,39 @@ export async function handleComboChat({
   
   let lastError = null;
   let lastEmptyError = null;
-  let earliestRetryAfter = null;
   let lastStatus = null;
   let skippedEmptyStream = false;
   let requestScopedResult = null;
+  const retryAt = new Map();
 
   const clearSticky = activeStickyModel && stickySessionId ? (model) => {
     if (model === activeStickyModel) clearStickyComboSession(comboName, stickySessionId);
   } : null;
   const attempts = planComboAttempts(rotatedModels, handleSingleModel, clearSticky, comboLookup, rank, deferUnsupported);
-  for (let i = 0; i < attempts.length; i++) {
-    const { model: modelStr, run, defer, onFailure, lastResort } = attempts[i];
-    // Hand off only after visiting children, so their last resorts keep depth-first order.
+  for (let i = 0, pass = attempts; !clientSignal?.aborted;) {
+    if (i === pass.length) {
+      if (!retryAt.size || !holdDeadlineAt) break;
+      const now = Date.now();
+      if (now >= holdDeadlineAt) break;
+      const due = Math.min(...[...retryAt.values()].map(retry => retry.at));
+      if (due >= holdDeadlineAt && [...retryAt.values()].every(retry => retry.resetMs >= holdDeadlineAt)) break;
+      const waitMs = Math.max(0, Math.min(due, holdDeadlineAt) - now);
+      log.info("COMBO", `All models busy — waiting ${waitMs}ms before another pass (${Math.round((holdDeadlineAt - now) / 1000)}s left)`);
+      await sleepAbortable(waitMs, clientSignal);
+      const readyAt = Date.now();
+      if (readyAt >= holdDeadlineAt || clientSignal?.aborted) break;
+      pass = attempts.filter(model => retryAt.get(model)?.at <= readyAt);
+      i = 0;
+      continue;
+    }
+    const attempt = pass[i++];
+    const { model: modelStr, run, defer, onFailure, lastResort } = attempt;
     if (deferUnsupported && lastResort) {
-      deferUnsupported(attempts.slice(i));
+      deferUnsupported(pass.slice(i - 1));
       break;
     }
-    log.info("COMBO", `Trying model ${i + 1}/${attempts.length}: ${modelStr}`);
+    retryAt.delete(attempt);
+    log.info("COMBO", `Trying model ${i}/${pass.length}: ${modelStr}`);
 
     try {
       // Within the overall wait deadline each member gets a bounded share, so
@@ -545,23 +587,19 @@ export async function handleComboChat({
       if (result.ok) {
         let peeked = null;
         try {
-          peeked = await peekComboResponse(result, log, nativeResponseProjection);
-        } catch (peekErr) {
-          // peekStreamForContent is written not to throw; if reconstruction/Response
-          // construction ever does, result.body is already locked by getReader() and can no
-          // longer be streamed. Returning `result` would hand the client a locked, unreadable
-          // body. Degrade to a clean, valid (empty) SSE stream instead.
-          log.warn("COMBO", `empty-peek error on ${modelStr}, returning empty SSE: ${peekErr?.message || peekErr}`);
-          return new Response("data: [DONE]\n\n", {
-            status: 200,
-            headers: { "Content-Type": "text/event-stream" },
-          });
+          peeked = await peekComboResponse(result, nativeResponseProjection);
+        } catch {
+          onFailure?.(modelStr);
+          lastError = "Upstream stream failed before producing content";
+          lastStatus = 502;
+          log.warn("COMBO", `empty-peek error on ${modelStr}, trying next`, { status: 502 });
+          continue;
         }
 
         if (!peeked) {
           // Non-streaming (or non-SSE) response — not this peek's job. The zero-content
           // JSON check still applies on a non-final seat.
-          const isLastModel = i === attempts.length - 1;
+          const isLastModel = i === pass.length;
           if (!isLastModel) {
             const contentType = result.headers?.get?.("content-type") || "";
             if (contentType.includes("application/json")) {
@@ -584,7 +622,7 @@ export async function handleComboChat({
         }
 
         if (peeked.outcome === "content") {
-          log.info("COMBO", `Model ${modelStr} succeeded${peeked.timedOut ? " (peek deadline; committed)" : ""}`);
+          log.info("COMBO", `Model ${modelStr} selected${peeked.timedOut ? " (peek deadline; committed)" : ""}`);
           return peeked.response;
         }
 
@@ -592,7 +630,7 @@ export async function handleComboChat({
         // empty class (content filter) or the last candidate — in which case return the
         // (empty) response as-is, preserving prior behaviour rather than manufacturing a 5xx.
         const reasonLabel = peeked.finishReason || "no-content";
-        const isLast = i === attempts.length - 1;
+        const isLast = i === pass.length;
         if (isNoRetryFinish(peeked.finishReason) || isLast) {
           log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — ${isNoRetryFinish(peeked.finishReason) ? "no-retry class" : "last candidate"}, returning as-is`);
           return peeked.response;
@@ -621,11 +659,6 @@ export async function handleComboChat({
         // Ignore JSON parse errors
       }
 
-      // Track earliest retryAfter across all combo models
-      if (retryAfter && (!earliestRetryAfter || new Date(retryAfter) < new Date(earliestRetryAfter))) {
-        earliestRetryAfter = retryAfter;
-      }
-
       // Normalize error text to string (Worker-safe)
       if (typeof errorText !== "string") {
         try { errorText = JSON.stringify(errorText); } catch { errorText = String(errorText); }
@@ -636,10 +669,11 @@ export async function handleComboChat({
       const claudeError = provider === "claude"
         ? classifyClaudeError(result.status, errorText, result.headers)
         : null;
-      const { shouldFallback, cooldownMs, requestScoped } = claudeError
+      const { shouldFallback, requestScoped } = requestScopedResponses.has(result)
+        ? { shouldFallback: false, requestScoped: true }
+        : claudeError
         ? {
             shouldFallback: !claudeError.requestScoped,
-            cooldownMs: claudeError.cooldownMs || 0,
             requestScoped: claudeError.requestScoped === true,
           }
         : checkFallbackError(result.status, errorText, 0, provider);
@@ -664,40 +698,24 @@ export async function handleComboChat({
         continue;
       }
 
-      // Transient 502/503/504 move to the next combo model at once. The short account
-      // cooldown only marks the account unavailable (see checkFallbackError and
-      // markAccountUnavailable); it never delays the current request.
-
-      // Fallback to next model. Only transient exhaustion can become healthy
-      // inside the wait window; permanent credential/config failures must not spin.
-      sawWaitableAccountFailure = sawWaitableAccountFailure || ACCOUNT_WAITABLE_STATUSES.has(result.status);
+      if (!permanentLock.has(result) && ACCOUNT_WAITABLE_STATUSES.has(result.status)) {
+        const now = Date.now();
+        const resetMs = getComboResetMs(result.headers.get("Retry-After"), retryAfter, now);
+        if (holdDeadlineAt || resetMs > now) {
+          retryAt.set(attempt, { at: Math.max(now + 250, resetMs ?? now + 1000), resetMs });
+        }
+      }
       lastError = errorText || String(result.status);
       if (!lastStatus) lastStatus = result.status;
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
       // Catch unexpected exceptions to ensure fallback continues
       onFailure?.(modelStr);
-      sawAccountFailure = true;
       lastError = error.message || String(error);
       if (!lastStatus) lastStatus = 500;
       log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
     }
 
-    // Every member failed on account exhaustion (not on the request itself):
-    // wait for the earliest account to free up and pass the member list again
-    // instead of returning 429/503, until the wait deadline expires.
-    if (i === rotatedModels.length - 1 && holdDeadlineAt && sawWaitableAccountFailure && !clientSignal?.aborted) {
-      const now = Date.now();
-      if (now < holdDeadlineAt) {
-        let waitMs = earliestRetryAfter ? new Date(earliestRetryAfter).getTime() - now : 1000;
-        waitMs = Math.min(Math.max(waitMs, 250), 2000, holdDeadlineAt - now);
-        log.info("COMBO", `All models busy — waiting ${Math.round(waitMs)}ms before another pass (${Math.round((holdDeadlineAt - now) / 1000)}s left)`);
-        await sleepAbortable(waitMs, clientSignal);
-        earliestRetryAfter = null;
-        sawWaitableAccountFailure = false;
-        i = -1; // restart the member pass
-      }
-    }
   }
 
   // At least one member rejected the request itself. Hand back that member's own
@@ -721,7 +739,9 @@ export async function handleComboChat({
   if (holdDeadlineAt && (status === 429 || status === 503)) status = 502;
   const msg = lastError || lastEmptyError || "All combo models unavailable";
 
-  if (earliestRetryAfter) {
+  const now = Date.now();
+  const earliestRetryAfter = Math.min(...[...retryAt.values()].map(retry => retry.resetMs).filter(reset => reset > now));
+  if (Number.isFinite(earliestRetryAfter)) {
     const retryHuman = formatRetryAfter(earliestRetryAfter);
     log.warn("COMBO", `All models failed | ${msg} (${retryHuman})`);
     return unavailableResponse(status, msg, earliestRetryAfter, retryHuman);

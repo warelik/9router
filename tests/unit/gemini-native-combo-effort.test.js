@@ -39,10 +39,12 @@ const { network, executorInstances, fx } = vi.hoisted(() => ({
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: network }));
 vi.mock("../../open-sse/executors/index.js", async () => {
   const { AntigravityExecutor } = await import("../../open-sse/executors/antigravity.js");
+  const { GoogleAiPlanExecutor } = await import("../../open-sse/executors/google-ai-plan.js");
   return {
     getExecutor(provider) {
-      if (provider !== "antigravity") throw new Error(`Unexpected fixture provider: ${provider}`);
-      if (!executorInstances.has(provider)) executorInstances.set(provider, new AntigravityExecutor());
+      const Executor = { antigravity: AntigravityExecutor, "google-ai-plan": GoogleAiPlanExecutor }[provider];
+      if (!Executor) throw new Error(`Unexpected fixture provider: ${provider}`);
+      if (!executorInstances.has(provider)) executorInstances.set(provider, new Executor());
       return executorInstances.get(provider);
     },
   };
@@ -116,6 +118,30 @@ function moduleSource(relative) {
     .replace(/^import[\s\S]*?;\s*$/gm, "")
     .replace(/^export /gm, "");
 }
+
+it.each([false, true])("returns a numeric native Google AI Plan error (HTML upstream: %s)", async html => {
+  const headers = { "Retry-After": "7", "Content-Encoding": "gzip", "Content-Length": "500" };
+  const details = [{ "@type": "type.googleapis.com/google.rpc.BadRequest", fieldViolations: [{ field: "tools.parameters.maxItems" }] }];
+  const message = 'Invalid value "invalid" for maxItems';
+  network.mockResolvedValueOnce(html
+    ? new Response("<html>gateway error</html>", { status: 400, headers: { ...headers, "Content-Type": "text/html" } })
+    : Response.json({ error: { code: "invalid_request", message, details } }, { status: 400, headers }));
+  const result = await handleChatCore({
+    body: nativeBody({ tools: [{ functionDeclarations: [{ name: "read", parameters: { type: "ARRAY", maxItems: "invalid" } }] }] }),
+    modelInfo: { provider: "google-ai-plan", model: "gemini-3.5-flash" },
+    credentials: { accessToken: "test-token" }, connectionId: "test", sourceFormatOverride: FORMATS.GEMINI, log: quiet,
+    clientRawRequest: { endpoint: "/v1beta/models/gemini-3.5-flash:streamGenerateContent", headers: {}, queryParams: new URLSearchParams({ alt: "sse" }) },
+  });
+  expect(result).toMatchObject({ status: 400, success: false, nativeResponse: true });
+  expect(result.response.headers.get("Retry-After")).toBe("7");
+  expect(result.response.headers.get("Content-Encoding")).toBeNull();
+  expect(result.response.headers.get("Content-Length")).toBeNull();
+  expect(result.response.headers.get("Content-Type")).toContain("application/json");
+  await expect(result.response.json()).resolves.toEqual({ error: {
+    code: 400, status: "INVALID_ARGUMENT", message: html ? "Upstream error: 400" : message,
+    ...(html ? {} : { details }),
+  } });
+});
 
 // Route harness modeled on antigravity-native-gemini.test.js, but with REAL
 // model resolution over the mocked combos DB, REAL handleComboChat, and REAL

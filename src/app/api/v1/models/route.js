@@ -12,6 +12,7 @@ import { readProviderCatalogs } from "@/lib/db/repos/connectionsRepo.js";
 import { activeCatalogProviders, catalogModelsByProvider, selectCatalogAccount, supportsLiveCatalog } from "@/shared/utils/selectableModels";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { getKeyAccessContext, filterModelsListForKey } from "@/sse/services/keyAccess.js";
+import { discoverConnectionModels } from "@/lib/modelCatalog/discovery.js";
 import { resolveKiroModels } from "open-sse/services/kiroModels.js";
 import { resolveKimchiModels } from "open-sse/services/kimchiModels.js";
 import { resolveQoderModels, routableQoderModels } from "open-sse/services/qoderModels.js";
@@ -152,6 +153,9 @@ const codeBuddyLiveResolver = (providerId) => async (conn) => {
 };
 
 const LIVE_MODEL_RESOLVERS = {
+  aistudio: discoverConnectionModels,
+  "gemini-web2api": discoverConnectionModels,
+  antigravity2api: discoverConnectionModels,
   "codebuddy-cn": codeBuddyLiveResolver("codebuddy-cn"),
   "codebuddy-intl": codeBuddyLiveResolver("codebuddy-intl"),
   minimax: (conn) => resolveMiniMaxModels(conn),

@@ -270,5 +270,7 @@ export const NATIVE_GEMINI_FINISH_REASON_FIELDS = ["finishReason", "finish_reaso
 export const NATIVE_GEMINI_CANDIDATE_MASK_PREFIXES = ["*", "candidates", "candidates/*"];
 export const NATIVE_GEMINI_FORMATS = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.VERTEX, FORMATS.ANTIGRAVITY];
 export const REWRITTEN_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding"];
+export const UNEXPECTED_STREAM_BODY_PREFIX_BYTES = 8 * 1024;
+export const UNEXPECTED_STREAM_BODY_PREFIX_TIMEOUT_MS = 5_000;
 export const AISTUDIO_NATIVE_GEMINI_API_VERSION = "v1beta";
 export const GEMINI_DEFAULT_FILE_MIME_TYPE = "application/octet-stream";

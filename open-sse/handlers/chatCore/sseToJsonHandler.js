@@ -4,13 +4,15 @@ import { normalizeMuseFunctionCallArguments, restoreMuseCustomToolCalls, restore
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { ResponsesJsonIdleTimeoutError } from "../../utils/responsesJsonIdleTimeout.js";
+import { responsesFailureStatus } from "../../utils/responsesStreamHelpers.js";
 import { FORMATS } from "../../translator/formats.js";
 import { openAICompletionToClaudeMessage } from "../../translator/concerns/claudeMessage.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
-import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
+import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS } from "../../translator/schema/index.js";
 import { responsesToolCalls } from "../../translator/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
+import { canonicalizeUsage } from "../../utils/usageTracking.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
 
 // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
@@ -189,36 +191,44 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
   if (isCodexResponsesApi) {
     try {
       let jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
+      if (jsonResponse.status !== RESPONSES_STATUS.COMPLETED && jsonResponse.status !== RESPONSES_STATUS.INCOMPLETE) {
+        const status = responsesFailureStatus(jsonResponse.error);
+        appendLog({ status: `FAILED ${status}` });
+        const message = jsonResponse.error?.message || (jsonResponse.status === RESPONSES_STATUS.FAILED
+          ? "Upstream Responses stream failed" : "Responses stream ended without a successful terminal");
+        return { ...createErrorResult(status, message), requestScoped: true };
+      }
       if (provider === "muse") jsonResponse = normalizeMuseFunctionCallArguments(jsonResponse);
       if (codexCompact) {
         const checkpoints = jsonResponse.output.filter(item => item?.type === RESPONSES_ITEM.COMPACTION);
-        if (jsonResponse.status !== "completed" || checkpoints.length !== 1
+        if (jsonResponse.status !== RESPONSES_STATUS.COMPLETED || checkpoints.length !== 1
           || typeof checkpoints[0].encrypted_content !== "string" || !checkpoints[0].encrypted_content) {
           return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Codex compaction did not return a checkpoint");
         }
         jsonResponse.object = "response.compaction";
       }
-      if (onRequestSuccess) await onRequestSuccess();
+      const incomplete = jsonResponse.status === RESPONSES_STATUS.INCOMPLETE;
+      if (onRequestSuccess && !incomplete) await onRequestSuccess();
 
-      const usage = jsonResponse.usage || {};
-      appendLog({ tokens: usage, status: "200 OK" });
+      const rawUsage = jsonResponse.usage;
+      const usage = canonicalizeUsage({
+        ...rawUsage,
+        cached_tokens: rawUsage.cached_tokens ?? rawUsage.input_tokens_details?.cached_tokens,
+        reasoning_tokens: rawUsage.reasoning_tokens ?? rawUsage.output_tokens_details?.reasoning_tokens,
+      });
+      appendLog({ tokens: usage, status: incomplete ? "200 INCOMPLETE" : "200 OK" });
       saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
-      if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
+      if (log?.line) log.line(reqTag, "📊", incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
-      // Same cache-inclusive total for the recorded detail, so the DB and the
-      // client-facing usage can never disagree.
-      const inTokensForLog = (usage.input_tokens || 0)
-        + (usage.cache_read_input_tokens || usage.cached_tokens || 0)
-        + (usage.cache_creation_input_tokens || 0);
       const { msgItem, textContent } = pickAssistantMessageForChatCompletion(jsonResponse.output);
       const totalLatency = Date.now() - requestStartTime;
 
       saveRequestDetail(buildRequestDetail({
         ...ctx,
         latency: { ttft: totalLatency, total: totalLatency },
-        tokens: { prompt_tokens: inTokensForLog, completion_tokens: usage.output_tokens || 0 },
+        tokens: usage,
         response: { content: textContent, thinking: null, finish_reason: jsonResponse.status || "unknown" },
-        status: "success"
+        status: incomplete ? "incomplete" : "success"
       }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
 
       // Client is Responses API → return as-is
@@ -226,16 +236,10 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
         return { success: true, response: new Response(JSON.stringify(restoreToolNames(restoreMuseCustomToolCalls(provider === "muse" ? restoreMuseNamespaceCalls(jsonResponse, toolNameMap) : jsonResponse, customToolNames), toolNameMap)), { headers: { ...upstreamResponseHeaders(providerResponse.headers), "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
       }
 
-      // Build client-format response.
-      // input_tokens EXCLUDES cached tokens on cache-capable upstreams, so summing
-      // only input+output under-reports prompt_tokens — measured: 2012 reported
-      // where the real prompt was ~5344 with 5332 served from cache. Fold the cache
-      // counters in, and keep them visible in prompt_tokens_details so a client can
-      // tell a cache hit from a small prompt.
-      const cacheRead = usage.cache_read_input_tokens || usage.cached_tokens || 0;
+      const cacheRead = usage.cached_tokens || 0;
       const cacheCreate = usage.cache_creation_input_tokens || 0;
-      const inTokens = (usage.input_tokens || 0) + cacheRead + cacheCreate;
-      const outTokens = usage.output_tokens || 0;
+      const inTokens = usage.prompt_tokens;
+      const outTokens = usage.completion_tokens;
       const cacheDetails = (cacheRead > 0 || cacheCreate > 0)
         ? { prompt_tokens_details: {
               ...(cacheRead > 0 ? { cached_tokens: cacheRead } : {}),
@@ -267,7 +271,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
       } else {
         const message = { role: "assistant", content: textContent || (hasToolCalls ? null : "") };
         if (hasToolCalls) message.tool_calls = toolCalls;
-        const responseDone = jsonResponse.status === "completed" || jsonResponse.status === "done";
+        const responseDone = jsonResponse.status === RESPONSES_STATUS.COMPLETED;
         const finishReason = hasToolCalls ? "tool_calls" : (responseDone ? "stop" : (jsonResponse.status || "stop"));
         finalResp = {
           id: jsonResponse.id || `chatcmpl-${Date.now()}`,
@@ -275,7 +279,10 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
           created: jsonResponse.created_at || Math.floor(Date.now() / 1000),
           model: jsonResponse.model || model,
           choices: [{ index: 0, message, finish_reason: finishReason }],
-          usage: { prompt_tokens: inTokens, completion_tokens: outTokens, total_tokens: inTokens + outTokens, ...cacheDetails }
+          usage: {
+            prompt_tokens: inTokens, completion_tokens: outTokens, total_tokens: inTokens + outTokens, ...cacheDetails,
+            ...(usage.reasoning_tokens ? { completion_tokens_details: { reasoning_tokens: usage.reasoning_tokens } } : {}),
+          }
         };
       }
 

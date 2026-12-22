@@ -1,5 +1,3 @@
-import { RESPONSES_TOOL } from "../translator/schema/index.js";
-
 /**
  * Helpers for the OpenCode free-tier client fingerprint.
  *
@@ -24,7 +22,7 @@ import { RESPONSES_TOOL } from "../translator/schema/index.js";
  */
 import os from "node:os";
 import path from "node:path";
-import { CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM, ROLE } from "../translator/schema/index.js";
+import { CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_NAMESPACES, RESPONSES_TOOL, ROLE } from "../translator/schema/index.js";
 
 /** Names required by the upstream free-tier gate. */
 export const OPENCODE_FINGERPRINT_TOOLS = ["edit", "glob", "grep", "read", "shell"];
@@ -566,6 +564,9 @@ export function resolveToolName(name, map) {
     }
     return { name: current, descriptor: value && typeof value === "object" ? value : null };
   }
+  if (map.has(RESPONSES_NAMESPACES)) {
+    return { name: current, descriptor: map.get(RESPONSES_NAMESPACES).get(current) ?? null };
+  }
   if (current.includes(".")) {
     let matched = null;
     for (const value of map.values()) {
@@ -712,6 +713,9 @@ export function restoreToolNames(payload, map) {
   if ((item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) && typeof item.name === "string") {
     const restored = restoreResponsesItem(item);
     if (restored !== item) put("item", restored);
+  }
+  if (Array.isArray(payload.output)) {
+    put("output", payload.output.map(value => isResponseCall(value) ? restoreResponsesItem(value) : value));
   }
 
   // Responses lifecycle events can echo the provider-side declarations and choice.

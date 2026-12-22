@@ -355,7 +355,7 @@ export class AntigravityExecutor extends BaseExecutor {
   }
 
   async execute(args) {
-    const nativeRequest = args.credentials?.nativeGeminiPassthrough ? args.credentials.nativeGeminiRequest : null;
+    const nativeRequest = args.credentials?.nativeGeminiPassthrough ? args.credentials.nativeGeminiRequest || {} : null;
     if (nativeRequest) {
       const error = validateAntigravityFieldMask(nativeRequest);
       if (error) return { response: Response.json(error, { status: HTTP_STATUS.BAD_REQUEST }), headers: {}, url: null, transformedBody: null };

@@ -20,7 +20,7 @@ import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { classifyClaudeError } from "open-sse/utils/claudeCloaking.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
-import { handleComboChat, handleFusionChat, detectRequiredCapabilities, sleepAbortable } from "open-sse/services/combo.js";
+import { handleComboChat, handleFusionChat, detectRequiredCapabilities, nonWaitableAccount, requestScopedResponse, sleepAbortable } from "open-sse/services/combo.js";
 import {
   augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy,
   createCapabilityRanker, CAPABILITY_TIER,
@@ -39,6 +39,8 @@ import { resolveSmartChoice } from "../services/systemoneRouter.js";
 import { detectClientTool } from "open-sse/utils/clientDetector.js";
 import { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } from "@/shared/constants/cliTools.js";
 import { getNativeGeminiResponseProjection } from "open-sse/utils/streamHelpers.js";
+
+const ACCOUNT_WAIT_HEADER = "x-9router-account-wait-ms";
 
 function getClaudeCompactModel({ headers, endpoint }, body) {
   const model = headers?.[CLAUDE_COMPACT_HEADER];
@@ -172,9 +174,10 @@ export async function handleChat(request, clientRawRequest = null, options = {})
 
   const compactModel = getClaudeCompactModel(clientRawRequest, body);
   // This per-client preference is private to the gateway, including on normal turns.
-  if (clientRawRequest.headers?.[CLAUDE_COMPACT_HEADER] !== undefined) {
-    const headers = { ...clientRawRequest.headers };
-    delete headers[CLAUDE_COMPACT_HEADER];
+  const rawHeaders = Object.entries(clientRawRequest.headers || {});
+  const publicHeaders = rawHeaders.filter(([name]) => name.toLowerCase() !== ACCOUNT_WAIT_HEADER && name !== CLAUDE_COMPACT_HEADER);
+  if (publicHeaders.length !== rawHeaders.length) {
+    const headers = Object.fromEntries(publicHeaders);
     clientRawRequest = { ...clientRawRequest, headers };
   }
   const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
@@ -242,7 +245,9 @@ export async function handleChat(request, clientRawRequest = null, options = {})
   // explicit holdUntil (including null from internal calls) is never overwritten,
   // so recursive and combo calls do not extend the shared deadline. 0 disables waiting.
   if (options.holdUntil === undefined && ACCOUNT_WAIT_DEADLINE_MS > 0) {
-    options.holdUntil = Date.now() + ACCOUNT_WAIT_DEADLINE_MS;
+    const hint = request.headers.get(ACCOUNT_WAIT_HEADER);
+    const limit = hint && /^\d+$/.test(hint) ? Math.min(ACCOUNT_WAIT_DEADLINE_MS, Number(hint)) : ACCOUNT_WAIT_DEADLINE_MS;
+    options.holdUntil = limit ? Date.now() + limit : null;
   }
 
   if (!originalModel) {
@@ -271,7 +276,9 @@ export async function handleChat(request, clientRawRequest = null, options = {})
 
   const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, options };
   const comboModels = await getComboModels(modelStr);
-  if (comboModels) return handleChatCombo(body, modelStr, comboModels, { ...context, comboResolvedName: (await getModelInfo(modelStr)).model });
+  if (comboModels) return responseErrorForClient(await handleChatCombo(body, modelStr, comboModels, {
+    ...context, comboResolvedName: (await getModelInfo(modelStr)).model,
+  }), options, "All combo models unavailable");
 
   // Single model request — may still switch to a capacity-adapter model if the
   // target lacks a capability the request needs (e.g. no vision, request has an image).
@@ -280,7 +287,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
   if (soloAugmented.length > 1) {
     const adapterAdded = soloAugmented.filter((m) => m !== modelStr);
     log.info("CHAT", `Capacity adapter for [${[...requiredCapabilities].join(",")}] on "${modelStr}" → trying ${soloAugmented.join(", ")}`);
-    return handleComboChat({
+    return responseErrorForClient(await handleComboChat({
       body,
       models: soloAugmented,
       nativeResponseProjection: isNativeGeminiRequest(options) ? getNativeGeminiResponseProjection(clientRawRequest) : null,
@@ -293,21 +300,23 @@ export async function handleChat(request, clientRawRequest = null, options = {})
       comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings),
       holdDeadlineAt: options.holdUntil,
       clientSignal: request?.signal
-    });
+    }), options, "All combo models unavailable");
   }
 
   return handleSingleModelChat(body, modelStr, context, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
 }
 
 // Top-level and nested combos share one request snapshot, but never share an active path.
-async function handleChatCombo(body, modelStr, comboModels, context) {
+async function handleChatCombo(body, modelStr, comboModels, context, inheritedComboSuffix = null) {
   const { clientRawRequest, settings, keyAccess, sessionId, deferUnsupported, options } = context;
+  const { comboName, comboSuffix: localSuffix } = resolveComboInvocation(modelStr, { model: context.comboResolvedName });
+  const comboSuffix = inheritedComboSuffix || localSuffix;
   if (!Array.isArray(comboModels)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid combo members");
-  const path = new Set(context.path).add(modelStr);
+  if (context.path?.has(comboName)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Circular combo reference");
+  const path = new Set(context.path).add(comboName);
   const members = comboModels.filter((m) => typeof m === "string" && m && !path.has(m));
   if (!members.length) return errorResponse(HTTP_STATUS.BAD_REQUEST, "No reachable combo members");
 
-  const { comboName, comboSuffix } = resolveComboInvocation(modelStr, { model: context.comboResolvedName });
   const comboCfg = settings.comboStrategies?.[comboName] || settings.comboStrategies?.[modelStr] || {};
   const comboStrategy = comboCfg.fallbackStrategy || settings.comboStrategy || "fallback";
   const required = detectRequiredCapabilities(body);
@@ -316,7 +325,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
     comboLookup = Object.fromEntries((await getCombos()).map((c) => [c.name, c.models]));
   }
   const capabilityRank = required.size ? createCapabilityRanker(required, comboLookup, path) : null;
-  const child = { ...context, path, comboLookup, deferUnsupported: null };
+  const child = { ...context, path, comboLookup, comboResolvedName: null, deferUnsupported: null };
   if (comboStrategy === "fusion") {
     const panel = [];
     const remaining = [];
@@ -353,7 +362,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
         later.push({
           model: modelStr,
           lastResort: true,
-          run: (b) => handleChatCombo(b, modelStr, remaining, { ...context, comboLookup, deferUnsupported: null }),
+          run: (b) => handleChatCombo(b, modelStr, remaining, { ...context, comboLookup, deferUnsupported: null }, comboSuffix),
         });
       }
       if (later.length) deferUnsupported(later);
@@ -402,13 +411,16 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     accountWaitDeadlineAt = accountWaitDeadlineAt == null ? memberDeadline : Math.min(accountWaitDeadlineAt, memberDeadline);
   }
   if (path?.has(modelStr)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Circular combo reference");
+  const nestedOptions = { ...options, holdUntil: accountWaitDeadlineAt };
   if (comboLookup && Object.hasOwn(comboLookup, modelStr) && !modelStr.includes("/")) {
-    return handleChatCombo(body, modelStr, comboLookup[modelStr], context);
+    return handleChatCombo(body, modelStr, comboLookup[modelStr], { ...context, options: nestedOptions, comboResolvedName: modelStr }, inheritedComboSuffix);
   }
   const modelInfo = await getModelInfo(modelStr);
   if (!modelInfo.provider) {
     const comboModels = await getComboModels(modelStr);
-    if (comboModels) return handleChatCombo(body, modelStr, comboModels, { ...context, comboResolvedName: modelInfo.model });
+    if (comboModels) return handleChatCombo(body, modelStr, comboModels, {
+      ...context, options: nestedOptions, comboResolvedName: modelInfo.model,
+    }, inheritedComboSuffix);
     log.warn("CHAT", "Invalid model format", { model: modelStr });
     return errorResponseForClient(HTTP_STATUS.BAD_REQUEST, "Invalid model format", options);
   }
@@ -445,7 +457,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         && unlockInsideDeadline && (lockedByWaitableError || hasRetryableExcludedAccount);
       if (canWait) {
         const targetMs = Number.isFinite(retryAfterMs) ? retryAfterMs : now + 1000;
-        const waitMs = Math.min(Math.max(targetMs - now, 250), 2000, accountWaitDeadlineAt - now);
+        const waitMs = Math.min(Math.max(targetMs - now, 250), accountWaitDeadlineAt - now);
         if (waitMs > 0) {
           waitedForAccount = true;
           log.info("CHAT", `[${provider}/${model}] waiting ${Math.round(waitMs)}ms for a free account (${Math.round((accountWaitDeadlineAt - now) / 1000)}s left)`);
@@ -464,7 +476,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         const status = waitExpired ? HTTP_STATUS.BAD_GATEWAY : HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
         const response = unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
-        return responseErrorForClient(response, options);
+        const projected = await responseErrorForClient(response, options);
+        return lockedByWaitableError ? projected : nonWaitableAccount(projected);
       }
       if (excludeConnectionIds.size === 0) {
         log.warn("AUTH", `No active credentials for provider: ${provider}`);
@@ -559,6 +572,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     });
 
     if (result.success) return result.response;
+    if (result.requestScoped) return requestScopedResponse(chatCoreErrorResponse(result, options));
     if (result.status === 499 || request?.signal?.aborted) return chatCoreErrorResponse(result, options);
 
     // A request-scoped Claude failure (model-level 429, entitlement refusal,

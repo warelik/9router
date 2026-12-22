@@ -15,7 +15,7 @@ function chunkMeta(state) {
 }
 
 // Build a tool_call chunk from a gemini functionCall part (shared by sig/non-sig branches)
-function emitFunctionCall(functionCall, state) {
+function emitFunctionCall(functionCall, state, signature) {
   const rawName = functionCall.name;
   // Restore original tool name from mapping (AG cloaking)
   const fcName = state.toolNameMap ? resolveToolName(rawName, state.toolNameMap).name : rawName;
@@ -25,6 +25,9 @@ function emitFunctionCall(functionCall, state) {
   const callId = functionCall.id || `${fcName}-${Date.now()}-${toolCallIndex}`;
   if (signature) {
     storeGeminiThoughtSignature(callId, signature, state.sessionId, state.model, call);
+    if (state.serverPartsSessionId && state.turnScope) {
+      storeGeminiThoughtSignature(callId, signature, JSON.stringify([state.serverPartsSessionId, state.turnScope]), state.model, call);
+    }
   }
   // Server-side parts accumulated so far in this turn belong to this call: they
   // must be replayed verbatim ahead of its functionCall on later requests.
@@ -196,4 +199,3 @@ register(FORMATS.GEMINI, FORMATS.OPENAI, null, geminiToOpenAIResponse);
 register(FORMATS.GEMINI_CLI, FORMATS.OPENAI, null, geminiToOpenAIResponse);
 register(FORMATS.ANTIGRAVITY, FORMATS.OPENAI, null, geminiToOpenAIResponse);
 register(FORMATS.VERTEX, FORMATS.OPENAI, null, geminiToOpenAIResponse);
-

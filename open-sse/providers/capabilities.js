@@ -309,7 +309,6 @@ export const PROVIDER_CAPABILITIES = {
   "muse": {
     "muse-ember-1.1": MUSE_EMBER_CAPS,
     "muse-ember-1.0": MUSE_EMBER_CAPS,
-    "muse-wonder-1.0": { ...MUSE_EMBER_CAPS, maxOutput: 131072 },
   },
   "opencode-zen": {
     ...OPENCODE_FAST_CAPS,

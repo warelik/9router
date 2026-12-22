@@ -43,6 +43,7 @@ export const REGISTRY_MODEL_ENDPOINTS = [
 
 export const LIVE_CATALOG_PROVIDERS = [
   ...REGISTRY_MODEL_ENDPOINTS,
+  "aistudio", "gemini-web2api", "antigravity2api",
   "cursor", "cline", "clinepass", "zed", "claude", "commandcode", "codebuddy-cn", "codebuddy-intl",
   "antigravity", "codex", "gemini-cli", "github", "grok-cli", "kiro", "kimchi", "qoder", "qoder-cn",
   "agnes", "alicode", "alicode-intl", "alims-intl", "anthropic", "atria", "bai", "byteplus",
