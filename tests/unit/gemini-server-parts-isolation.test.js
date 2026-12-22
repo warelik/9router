@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { captureConversationId, captureSessionId } from "../../open-sse/utils/sessionManager.js";
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
+import { packSignature } from "../../open-sse/utils/googleAiPlanSignature.js";
+import { FORMATS } from "../../open-sse/translator/formats.js";
 
 const rows = new Map();
 const { network, thinking } = vi.hoisted(() => ({ network: vi.fn(), thinking: new Map() }));
@@ -148,6 +150,60 @@ describe("server-side tool parts are bound to session and scope", () => {
       expect(parts.map(part => part.functionCall)).toEqual([signedCall.functionCall]);
       expect(parts[0].thoughtSignature).not.toBe(signedCall.thoughtSignature);
     }
+  });
+
+  it("checks the issuer of a packed Plan tool call before expanding it for native Gemini", async () => {
+    thinking.clear();
+    const prompt = { role: "user", parts: [{ text: "Read file" }] };
+    const call = { id: "call_abc", name: "read_file", args: { Path: "probe.txt" } };
+    const own = "b3du";
+    const thought = "dGhvdWdodA==";
+    const packed = packSignature([thought], own);
+    const signed = { role: "model", parts: [{ functionCall: call, thoughtSignature: packed }] };
+    const reply = { role: "user", parts: [{ functionResponse: { id: call.id, name: call.name, response: { result: "value" } } }] };
+    const planReply = events => new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+    network.mockReset()
+      .mockResolvedValueOnce(planReply([
+        { event_type: "step.start", index: 0, step: { type: "thought", signature: thought } },
+        { event_type: "step.stop", index: 0 },
+        { event_type: "step.start", index: 1, step: { type: "function_call", id: call.id, name: call.name, arguments: call.args, signature: own } },
+        { event_type: "step.stop", index: 1 },
+        { event_type: "interaction.completed", interaction: { status: "requires_action" } },
+      ]))
+      .mockResolvedValueOnce(Response.json({ candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }] }))
+      .mockImplementation(async () => planReply([
+        { event_type: "step.start", index: 0, step: { type: "model_output", content: [{ type: "text", text: "ok" }] } },
+        { event_type: "step.stop", index: 0 },
+        { event_type: "interaction.completed", interaction: { status: "completed" } },
+      ]));
+
+    async function send(provider, connectionId, contents) {
+      const model = "gemini-helium";
+      const body = { model, contents, stream: false };
+      const result = await handleChatCore({
+        body, modelInfo: { provider, model }, connectionId, sourceFormatOverride: FORMATS.GEMINI,
+        credentials: { connectionId, accessToken: "fixture", apiKey: "fixture", nativeGeminiPassthrough: true },
+        apiKey: "fixture-tenant",
+        clientRawRequest: { endpoint: "/v1beta/models/gemini-helium:generateContent", body, headers: { "x-session-id": "session-x" } },
+      });
+      expect(result.success).toBe(true);
+      return { answer: await result.response.json(), sent: JSON.parse(network.mock.lastCall[1].body) };
+    }
+
+    const first = await send("google-ai-plan", "plan-a", [prompt]);
+    expect(first.answer.candidates[0].content.parts[0].thoughtSignature).toBe(packed);
+
+    const history = [prompt, signed, reply];
+    const studio = await send("aistudio", "studio", history);
+    expect(studio.sent.contents[1].parts).toEqual([{ functionCall: call }]);
+    expect(studio.sent.contents[2]).toEqual(reply);
+    const second = await send("google-ai-plan", "plan-b", history);
+    expect(second.sent.input.some(step => step.signature === thought || step.signature === own)).toBe(false);
+    const back = await send("google-ai-plan", "plan-a", history);
+    expect(back.sent.input.filter(step => step.signature).map(step => step.signature)).toEqual([thought, own]);
+    expect(signed.parts[0].thoughtSignature).toBe(packed);
   });
 });
 

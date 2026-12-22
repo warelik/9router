@@ -254,7 +254,6 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     translatedBody = { ...body, model: stripThinkingSuffix(upstreamModel) };
     if (nativeGemini) {
       translatedBody = applyNativeGeminiThinking(upstreamModel, translatedBody, provider, providerThinking);
-      if (provider !== GOOGLE_AI_PLAN_PROVIDER) translatedBody = unwrapGoogleAiPlanSignaturesForNativeGemini(translatedBody);
       // Routing/action controls belong to the router, not GenerateContent JSON.
       delete translatedBody.model;
       delete translatedBody.stream;
@@ -436,6 +435,10 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     prepareClaudeTurns(translatedBody, claudeBinding);
   } else if (!isImageGenModel) {
     prepareSignedTurns(translatedBody, reasoning);
+    // The issuer is indexed by the whole Plan envelope, not by its inner signatures.
+    if (nativeGemini && provider !== GOOGLE_AI_PLAN_PROVIDER) {
+      translatedBody = unwrapGoogleAiPlanSignaturesForNativeGemini(translatedBody);
+    }
     completeImportedToolHistory(translatedBody, reasoning);
   }
   if (targetFormat === FORMATS.CLAUDE) addDefaultThinking(translatedBody, provider, reasoning.policy);
