@@ -9,6 +9,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { normalizeTraceId, OPERA_TRACE_HEADER } from "../../open-sse/utils/streamTrace.js";
 import {
   NATIVE_GEMINI_FIELD_MASK_QUERY_NAMES,
   NATIVE_GEMINI_FIELD_MASK_HEADER_NAME,
@@ -205,6 +206,7 @@ function loadRouteHarness({ flashImpl } = {}) {
     PROVIDER_MODELS: { gemini: [], "gemini-tts-models": [] },
     HTTP_STATUS: { BAD_REQUEST: 400, UNAUTHORIZED: 401, NOT_FOUND: 404, SERVER_ERROR: 500, SERVICE_UNAVAILABLE: 503 },
     ACCOUNT_WAIT_DEADLINE_MS: 0,
+    normalizeTraceId, OPERA_TRACE_HEADER, streamTraceEnabled: () => false,
     NATIVE_GEMINI_FIELD_MASK_QUERY_NAMES,
     NATIVE_GEMINI_FIELD_MASK_HEADER_NAME,
     getNativeGeminiResponseProjection: streamHelpers.getNativeGeminiResponseProjection,

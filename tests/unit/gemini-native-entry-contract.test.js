@@ -4,6 +4,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { normalizeTraceId, OPERA_TRACE_HEADER } from "../../open-sse/utils/streamTrace.js";
 import { resolveSessionIdentity } from "../../open-sse/utils/sessionManager.js";
 import { detectClientTool } from "../../open-sse/utils/clientDetector.js";
 import { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } from "../../src/shared/constants/cliTools.js";
@@ -65,6 +66,7 @@ function load() {
     // separate regressions outside this file. The import line is stripped below, so
     // the sandbox must supply the binding itself.
     ACCOUNT_WAIT_DEADLINE_MS: 0,
+    normalizeTraceId, OPERA_TRACE_HEADER, streamTraceEnabled: () => false,
     FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
     DEFAULT_HEADROOM_URL: "http://unused.test",
     getComboModels: async () => null,
@@ -339,7 +341,10 @@ it("loads the real client-key accessor for every supported credential location",
             await options.onRequestSuccess();
             return { success: true, response: Response.json({ candidates: [{ content: { parts: [{ text: "continued tool task" }] }, finishReason: "STOP" }] }) };
           });
-        const response = await call(provider, "generateContent", original, { query: "?fields=candidates" });
+        const response = await call(provider, "generateContent", original, {
+          query: "?fields=candidates",
+          headers: { Authorization: "Bearer router-key", "X-Opera-Trace": "a".repeat(32) + ".1" },
+        });
         expect(response.status).toBe(200);
         expect((await response.json()).candidates[0].content.parts[0].text).toBe("continued tool task");
         expect(services.handleChatCore).toHaveBeenCalledTimes(2);
@@ -350,6 +355,8 @@ it("loads the real client-key accessor for every supported credential location",
           expect(options.body).toEqual({ ...original, model: `${provider}/gemini-3.5-flash-lite(high)`, stream: false });
           expect(options.clientRawRequest.body).toEqual(original);
           expect(options.clientRawRequest.queryParams).toEqual([["fields", "candidates"]]);
+          expect(options.traceId).toBe("a".repeat(32) + ".1");
+          expect(options.clientRawRequest.headers["x-opera-trace"]).toBeUndefined();
         }
         expect(services.getProviderCredentials.mock.calls[1][1].has(first)).toBe(true);
         expect(services.markAccountUnavailable).toHaveBeenCalledTimes(1);

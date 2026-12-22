@@ -7,6 +7,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { normalizeTraceId, OPERA_TRACE_HEADER } from "../../open-sse/utils/streamTrace.js";
 
 const { network, executorInstances } = vi.hoisted(() => ({
   network: vi.fn(),
@@ -224,6 +225,7 @@ function loadRouteHarness() {
     // separate regressions outside this file. The import line is stripped below, so
     // the sandbox must supply the binding itself.
     ACCOUNT_WAIT_DEADLINE_MS: 0,
+    normalizeTraceId, OPERA_TRACE_HEADER, streamTraceEnabled: () => false,
     FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
     DEFAULT_HEADROOM_URL: "http://unused.test",
     getTargetFormat,
