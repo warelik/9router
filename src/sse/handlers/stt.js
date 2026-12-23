@@ -123,7 +123,7 @@ export async function handleStt(request) {
       const args = { provider, model, formData, credentials, sttConfig: AI_PROVIDERS[provider]?.sttConfig, transport: modelTransport, signal: request.signal, proxyOptions };
       if (isXai) args.proxyOptions = await resolveConnectionProxyConfig(credentials._connection?.providerSpecificData || credentials.providerSpecificData);
       result = await handleSttCore(args);
-      if (isCodex && result.status === HTTP_STATUS.UNAUTHORIZED && result.upstreamAuthRejected && !request.signal.aborted) {
+      if (isCodex && (result.status === HTTP_STATUS.UNAUTHORIZED || result.status === HTTP_STATUS.FORBIDDEN) && result.upstreamAuthRejected && !request.signal.aborted) {
         const previous = credentials.accessToken;
         credentials = await checkAndRefreshToken(provider, credentials, { force: true, accessRejected: true });
         if (isCodexAccessBlocked(credentials)) {
@@ -148,8 +148,8 @@ export async function handleStt(request) {
     }
 
     if (request.signal.aborted) return errorResponse(504, "Transcription cancelled");
-    // Bad audio / unsupported parameters are client errors, not broken accounts.
-    if (provider === "codex" && [400, 413, 504].includes(result.status)) {
+    // Bad audio / unsupported parameters / local decoder failures are not broken accounts.
+    if (provider === "codex" && (result.localError || [400, 413, 504].includes(result.status))) {
       return result.response || errorResponse(result.status, result.error);
     }
     if (provider === "codex" && result.status === HTTP_STATUS.UNAUTHORIZED && !result.upstreamAuthRejected) {

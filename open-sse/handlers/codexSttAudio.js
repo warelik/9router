@@ -54,9 +54,13 @@ export async function decodePcmAudio(file, signal, sampleRate) {
         if (size > maxPcmBytes) { tooLong = true; child.kill("SIGKILL"); }
         else chunks.push(chunk);
       });
-      child.on("error", (error) => reject(failure(error.code === "ENOENT" ? 503 : 504, error.code === "ENOENT" ? "ffmpeg is required for transcription" : "Audio conversion timed out")));
-      child.on("close", (code) => {
+      child.on("error", (error) => reject(Object.assign(
+        failure(error.code === "ENOENT" ? 503 : 504, error.code === "ENOENT" ? "ffmpeg is required for transcription" : "Audio conversion timed out"),
+        error.code === "ENOENT" ? { localError: true } : {},
+      )));
+      child.on("close", (code, sig) => {
         if (tooLong) reject(failure(400, `Audio duration exceeds ${MAX_AUDIO_SECONDS} seconds`));
+        else if (signal?.aborted || (code === null && sig === "SIGKILL")) reject(failure(504, "Audio conversion timed out"));
         else if (code !== 0 || size === 0) reject(failure(400, "Invalid or unsupported audio"));
         else resolve(Buffer.concat(chunks, size));
       });

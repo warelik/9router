@@ -8,7 +8,7 @@ import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
-import { CODEX_LOCK_STATUS_PREFIX, CODEX_ROUTE_LOCK_PREFIX, getCodexRouteLocks, hasNonQuotaLock, isCodexAccessBlocked, isCodexRouteError } from "./codexReauth.js";
+import { CODEX_LOCK_STATUS_PREFIX, CODEX_ROUTE_LOCK_PREFIX, getCodexRouteLocks, hasNonQuotaLock, hasQuotaLimitLock, isCodexAccessBlocked, isCodexRouteError } from "./codexReauth.js";
 import * as log from "../utils/logger.js";
 
 // Providers whose usage endpoint can prove an upstream rate limit was reset early.
@@ -85,7 +85,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
 
   // Every account is locked: wait for the probe, then select again.
   if (providerId === "codex" && credentials.skipQuotaRecovery) return credentials;
-  if (!await recoverRateLimitLocks(providerId, model)) return credentials;
+  const probeOptions = providerId === "codex" && (Number.isFinite(options?.probeDeadlineAt) || options?.signal)
+    ? { deadlineAt: options.probeDeadlineAt, signal: options.signal }
+    : undefined;
+  const recovered = probeOptions
+    ? await recoverRateLimitLocks(providerId, model, probeOptions)
+    : await recoverRateLimitLocks(providerId, model);
+  if (!recovered) return credentials;
   return selectProviderCredentials(provider, excludeConnectionIds, model, options);
 }
 
@@ -207,7 +213,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
         for (const c of routingConnections) {
           if (!modelEnabled(c)) continue;
           const lockUntil = getModelLockUntil(c, model);
-          if (lockUntil > selectionNow && Number(c.errorCode) === 429 && !hasNonQuotaLock(c, selectionNow)) recoverable = true;
+          if (lockUntil > selectionNow && hasQuotaLimitLock(c, model, selectionNow) && !hasNonQuotaLock(c, selectionNow)) recoverable = true;
           const routeLocks = getCodexRouteLocks(c, selectionNow);
           const locks = [...new Set([modelLock, MODEL_LOCK_ALL])]
             .map(key => ({ until: Date.parse(c[key]), status: routeLocks.includes(key) ? 429 : c[CODEX_LOCK_STATUS_PREFIX + key] ?? c.errorCode }))

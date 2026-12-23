@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
-const mocks = vi.hoisted(() => ({ update: vi.fn(), latest: vi.fn(), fetch: vi.fn(), refresh: vi.fn(), httpsRequest: vi.fn() }));
+const mocks = vi.hoisted(() => ({ update: vi.fn(), latest: vi.fn(), fetch: vi.fn(), refresh: vi.fn(), shouldRefresh: vi.fn(() => true), httpsRequest: vi.fn(), markUnavailable: vi.fn(async () => ({ shouldFallback: false })) }));
 vi.mock("node:https", () => ({ default: { request: mocks.httpsRequest } }));
 // The OAuth fixture already contains mono 24 kHz PCM16. Only emulate the external decoder.
 vi.mock("node:child_process", async (original) => ({
@@ -27,12 +27,12 @@ const credentials = {
 };
 vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({ requireApiKey: true }), getProviderConnectionById: mocks.latest, updateProviderConnection: mocks.update }));
 vi.mock("@/lib/localDb.js", () => ({ getSettings: async () => ({ requireApiKey: true }), getProviderConnectionById: mocks.latest, updateProviderConnection: mocks.update }));
-vi.mock("@/sse/services/auth.js", () => ({ extractApiKey: () => "offline-key", isValidApiKey: async () => true, getProviderCredentials: async () => credentials, clearAccountError: async () => {}, markAccountUnavailable: async () => ({ shouldFallback: false }) }));
+vi.mock("@/sse/services/auth.js", () => ({ extractApiKey: () => "offline-key", isValidApiKey: async () => true, getProviderCredentials: async () => credentials, clearAccountError: async () => {}, markAccountUnavailable: mocks.markUnavailable }));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: (url, options) => options.directFetch(url, options) }));
 vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async () => ({ provider: "codex", model: "transcribe" }) }));
 vi.mock("@/sse/services/keyAccess.js", () => ({ getKeyAccessContext: async () => ({}), enforceKeyAccessResolved: async () => null }));
 vi.mock("@/lib/network/connectionProxy.js", () => ({ resolveConnectionProxyConfig: async () => ({}) }));
-vi.mock("open-sse/services/oauthCredentialManager.js", () => ({ shouldRefreshCredentials: () => true, refreshProviderCredentials: mocks.refresh }));
+vi.mock("open-sse/services/oauthCredentialManager.js", () => ({ shouldRefreshCredentials: (...args) => mocks.shouldRefresh(...args), refreshProviderCredentials: mocks.refresh }));
 const { POST } = await import("../../src/app/api/v1/audio/transcriptions/route.js");
 function request() {
   const pcm = Buffer.alloc(44 + 4800);
@@ -45,6 +45,7 @@ function request() {
 }
 beforeEach(() => {
   vi.clearAllMocks(); mocks.latest.mockResolvedValue(null); mocks.update.mockResolvedValue({ id: credentials.connectionId });
+  mocks.shouldRefresh.mockReturnValue(true);
   mocks.refresh.mockResolvedValue({ accessToken: "offline-refreshed-token", refreshToken: "offline-rotated-refresh", expiresIn: 3600, providerSpecificData: { chatgptAccountId: "account" }, lastRefreshAt: new Date().toISOString() });
   mocks.fetch.mockImplementation(async () => Response.json({ text: "persisted" }));
   mocks.httpsRequest.mockImplementation((_url, options, callback) => {
@@ -75,7 +76,7 @@ it("rejects invalid refreshed tokens before contacting transcription upstream", 
   expect(mocks.refresh).toHaveBeenCalledTimes(1);
   expect(mocks.httpsRequest).not.toHaveBeenCalled();
 });
-it("reports missing ffmpeg without sending upstream audio", async () => {
+it("reports missing ffmpeg without sending upstream audio or marking the account unavailable", async () => {
   spawn.mockImplementationOnce(() => {
     const child = new EventEmitter();
     child.stdout = new EventEmitter();
@@ -86,4 +87,44 @@ it("reports missing ffmpeg without sending upstream audio", async () => {
   expect(response.status).toBe(503);
   expect(await response.text()).toContain("ffmpeg");
   expect(mocks.httpsRequest).not.toHaveBeenCalled();
+  expect(mocks.markUnavailable).not.toHaveBeenCalled();
+});
+it("classifies ffmpeg SIGKILL timeout as 504 instead of 400", async () => {
+  spawn.mockImplementationOnce(() => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+    return child;
+  });
+  const response = await POST(request());
+  expect(response.status).toBe(504);
+  expect(await response.text()).toContain("timed out");
+  expect(mocks.httpsRequest).not.toHaveBeenCalled();
+  expect(mocks.markUnavailable).not.toHaveBeenCalled();
+});
+it("runs reactive persisted refresh on upstream 403 just like 401", async () => {
+  credentials.expiresAt = "2099-01-01T00:00:00.000Z";
+  mocks.shouldRefresh.mockReturnValueOnce(false);
+  let attempt = 0;
+  mocks.httpsRequest.mockImplementation((_url, options, callback) => {
+    attempt++;
+    const req = new EventEmitter();
+    req.end = (body) => {
+      const statusCode = attempt === 1 ? 403 : 200;
+      const response = Readable.from([Buffer.from(JSON.stringify(statusCode === 200 ? { text: "after-403-refresh" } : { error: "forbidden" }))]);
+      response.headers = { "content-type": "application/json" }; response.statusCode = statusCode; response.statusMessage = statusCode === 200 ? "OK" : "Forbidden";
+      callback(response); req.options = options; req.body = body;
+    };
+    return req;
+  });
+  try {
+    const response = await POST(request());
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ text: "after-403-refresh" });
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+    expect(mocks.httpsRequest).toHaveBeenCalledTimes(2);
+    expect(mocks.markUnavailable).not.toHaveBeenCalled();
+  } finally {
+    credentials.expiresAt = "2000-01-01T00:00:00.000Z";
+  }
 });

@@ -451,7 +451,11 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
       requestedModel: requestedModel || model,
-      ...(provider === "codex" && { reportReauth: true }),
+      ...(provider === "codex" && {
+        reportReauth: true,
+        ...(Number.isFinite(accountWaitDeadlineAt) && { probeDeadlineAt: accountWaitDeadlineAt }),
+        ...(request?.signal && { signal: request.signal }),
+      }),
     });
     if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
     if (provider === "codex" && credentials?.codexReauthRequired && !credentials.connectionId) {
