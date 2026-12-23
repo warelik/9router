@@ -185,6 +185,7 @@ export function createSSEStream(options = {}) {
   let realResponsesTerminal = false;
   let responsesTrace = null;
   let observedResponsesUsage;
+  let rawUsage = null;
   let responsesFailure = null;
   let responsesIncomplete = false;
   let passthroughEventOpen = false;
@@ -223,6 +224,7 @@ export function createSSEStream(options = {}) {
     const extracted = extractUsage(parsed);
     if (extracted) {
       usage = mergeUsage(usage, extracted);
+      rawUsage = mergeUsage(rawUsage, extracted);
       if (state) state.usage = mergeUsage(state.usage, extracted);
     }
     const response = parsed.response || parsed;
@@ -341,7 +343,11 @@ export function createSSEStream(options = {}) {
     onTerminal?.();
 
     const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
-    let finalUsage = isPassthrough ? usage : state?.usage;
+    // Prefer upstream-extracted usage over state.usage, which translators may
+    // rewrite into the client wire shape (inclusive Gemini completion or Claude
+    // without reasoning_tokens). Fall back to state.usage for translators like
+    // Kiro that emit usage only inside the response translator.
+    let finalUsage = isPassthrough ? usage : (hasValidUsage(rawUsage) ? rawUsage : state?.usage);
     const observesNativeGemini = nativeGeminiPassthrough || observeNativeGeminiTransform || transformNativeGeminiJson;
     const nativeFailure = observesNativeGemini
       ? nativeGeminiError || interruption || (
@@ -788,7 +794,10 @@ export function createSSEStream(options = {}) {
 
         // Extract usage
         const extracted = extractUsage(parsed);
-        if (extracted) state.usage = mergeUsage(state.usage, extracted); // Keep original usage for logging
+        if (extracted) {
+          rawUsage = mergeUsage(rawUsage, extracted);
+          state.usage = mergeUsage(state.usage, extracted); // Keep original usage for logging
+        }
 
         // Responses same-format passthrough: re-emit with original event framing
         if (keepsOpenAIResponsesFormat && openAIResponsesEventName) {
@@ -1061,7 +1070,10 @@ export function createSSEStream(options = {}) {
             // Same accumulation the transform loop does, so finalizeStream() can
             // log a tail chunk's tokens instead of falling back to null.
             const extracted = extractUsage(parsed);
-            if (extracted) state.usage = mergeUsage(state.usage, extracted);
+            if (extracted) {
+              rawUsage = mergeUsage(rawUsage, extracted);
+              state.usage = mergeUsage(state.usage, extracted);
+            }
 
             const eventName = observesResponses ? getOpenAIResponsesEventName(currentOpenAIResponsesEvent, parsed) : null;
             if (observesResponses) trackResponsesEvent(eventName, parsed);

@@ -106,9 +106,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     [turnScope, sessionId, serverPartsSessionId] = [toolNameMap, turnScope, sessionId];
     toolNameMap = null;
   }
-  const grouped = toolNameMap instanceof Map && toolNameMap.size > 0;
-  if (sourceFormat === FORMATS.OPENAI_RESPONSES && (targetFormat === FORMATS.OPENAI || grouped
-      || targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.ANTIGRAVITY)) {
+  if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
     const chat = translateNonStreamingResponse(responseBody, targetFormat, FORMATS.OPENAI, null, toolNameMap,
       turnScope, sessionId, serverPartsSessionId);
     return openAICompletionToResponses(chat, customToolNames, toolNameMap);
