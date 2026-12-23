@@ -889,6 +889,23 @@ export function parseQuotaData(provider, data) {
         }
         break;
 
+      case "google-ai-plan":
+        // Preserve account allowance first, followed by per-model usage shares.
+        if (data.quotas) {
+          Object.entries(data.quotas).forEach(([name, quota]) => {
+            normalizedQuotas.push({
+              name: quota.name || name,
+              used: quota.used || 0,
+              total: quota.total || 0,
+              remaining: quota.remaining,
+              remainingPercentage: quota.remainingPercentage,
+              resetAt: quota.resetAt || null,
+              unlimited: quota.unlimited,
+            });
+          });
+        }
+        return normalizedQuotas;
+
       default:
         // Generic fallback for unknown providers
         if (data.quotas) {
@@ -898,6 +915,7 @@ export function parseQuotaData(provider, data) {
               used: quota.used || 0,
               total: quota.total || 0,
               percentage: quota.percentage,
+              ...(quota.remainingPercentage !== undefined ? { remainingPercentage: quota.remainingPercentage } : {}),
               unit: quota.unit || null,
               colorPercentage: quota.colorPercentage,
               percentageIsUsed: quota.percentageIsUsed === true,

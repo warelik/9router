@@ -26,8 +26,9 @@ export default {
     headers: {
       "User-Agent": GOOGLE_AI_PLAN_USER_AGENT,
     },
-    // Per-model allowance read; stays on v1alpha while chat goes through v1beta
+    // Account-level allowance read (with legacy per-model fallback); stays on v1alpha while chat goes through v1beta
     usage: {
+      quotaUrl: "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota",
       quotaBaseUrl: "https://generativelanguage.googleapis.com/v1alpha/models",
     },
     // Admitted requests are charged even when they fail: two retries for transient errors;
