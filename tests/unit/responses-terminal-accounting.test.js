@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildOnStreamComplete, handleStreamingResponse } from "../../open-sse/handlers/chatCore/streamingHandler.js";
 import { handleForcedSSEToJson } from "../../open-sse/handlers/chatCore/sseToJsonHandler.js";
-import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
+import { handleNonStreamingResponse, translateNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
 import { saveUsageStats } from "../../open-sse/handlers/chatCore/requestDetail.js";
 import { calculateCostFromTokens } from "../../open-sse/providers/pricing.js";
 import { handleComboChat, requestScopedResponse } from "../../open-sse/services/combo.js";
 import { createStreamController } from "../../open-sse/utils/streamHandler.js";
+import { createSSETransformStreamWithLogger } from "../../open-sse/utils/stream.js";
+import { openaiToAntigravityResponse } from "../../open-sse/translator/response/openai-to-antigravity.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { appendRequestLog, saveRequestDetail, saveRequestUsage } from "@/lib/usageDb.js";
 
@@ -165,9 +167,9 @@ describe.each([
   });
 });
 
-function nonStreamingContext(providerResponse, sourceFormat = FORMATS.OPENAI_RESPONSES) {
+function nonStreamingContext(providerResponse, sourceFormat = FORMATS.OPENAI_RESPONSES, targetFormat = FORMATS.OPENAI_RESPONSES) {
   return {
-    provider: "codex", model: "test", providerResponse, sourceFormat, targetFormat: FORMATS.OPENAI_RESPONSES,
+    provider: targetFormat === FORMATS.OPENAI ? "openai" : "codex", model: "test", providerResponse, sourceFormat, targetFormat,
     stream: false, body: { input: [] }, requestStartTime: Date.now(),
     onRequestSuccess: vi.fn(), trackDone: vi.fn(), appendLog: vi.fn(),
     log: { line: vi.fn() },
@@ -295,5 +297,115 @@ describe("non-streaming Responses terminal accounting", () => {
     const { tokens } = saveRequestUsage.mock.calls[0][0];
     expect(calculateCostFromTokens(tokens, { input: 2, output: 5, reasoning: 9 })).toBeCloseTo(73 / 1e6, 12);
     await expect(result.response.json()).resolves.toEqual(incomplete);
+  });
+});
+
+describe("cross-format reasoning cost and non-stream converters", () => {
+  async function runTranslated(targetFormat, sourceFormat, sseText) {
+    const onStreamComplete = buildOnStreamComplete({
+      targetFormat, provider: "test", model: "test", log: { line: vi.fn(), errorLine: vi.fn() },
+      requestStartTime: Date.now(), body: {}, stream: true,
+    }).onStreamComplete;
+    const input = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode(sseText));
+        controller.close();
+      },
+    });
+    const reader = input.pipeThrough(
+      createSSETransformStreamWithLogger(targetFormat, sourceFormat, "test", null, null, "test", null, {}, onStreamComplete),
+    ).getReader();
+    while (!(await reader.read()).done) { /* drain */ }
+    await new Promise(resolve => setImmediate(resolve));
+  }
+
+  it.each([FORMATS.OPENAI, FORMATS.OPENAI_RESPONSES])("does not double-count Gemini thoughts when translating to %s", async (sourceFormat) => {
+    const chunk = {
+      candidates: [{ index: 0, content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+      usageMetadata: { promptTokenCount: 20, cachedContentTokenCount: 12, candidatesTokenCount: 8, thoughtsTokenCount: 3, totalTokenCount: 31 },
+    };
+    await runTranslated(FORMATS.GEMINI, sourceFormat, `data: ${JSON.stringify(chunk)}\n\n`);
+    expect(saveRequestUsage).toHaveBeenCalledOnce();
+    const { tokens } = saveRequestUsage.mock.calls[0][0];
+    expect(tokens).toMatchObject({ prompt_tokens: 20, cached_tokens: 12, completion_tokens: 8, reasoning_tokens: 3, total_tokens: 31 });
+    expect(calculateCostFromTokens(tokens, { input: 2, cached: 1, output: 5, reasoning: 9 })).toBeCloseTo(95 / 1e6, 12);
+  });
+
+  it("retains reasoning tokens when translating Responses SSE to Claude", async () => {
+    const frames = [
+      event("response.output_text.delta", { type: "response.output_text.delta", delta: "ok" }),
+      event("response.completed", {
+        type: "response.completed",
+        response: {
+          id: "r", status: "completed",
+          usage: { input_tokens: 20, output_tokens: 8, total_tokens: 28, output_tokens_details: { reasoning_tokens: 3 } },
+        },
+      }),
+    ].join("");
+    await runTranslated(FORMATS.OPENAI_RESPONSES, FORMATS.CLAUDE, frames);
+    expect(saveRequestUsage).toHaveBeenCalledOnce();
+    const { tokens } = saveRequestUsage.mock.calls[0][0];
+    expect(tokens).toMatchObject({ prompt_tokens: 20, completion_tokens: 8, reasoning_tokens: 3, reasoning_in_completion: true });
+    expect(calculateCostFromTokens(tokens, { input: 2, output: 5, reasoning: 9 })).toBeCloseTo(92 / 1e6, 12);
+  });
+
+  it("wraps true non-stream Responses replies from Claude and Ollama as object:response", () => {
+    const claudeResp = translateNonStreamingResponse(
+      { id: "msg_1", model: "claude-test", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 5, output_tokens: 2 } },
+      FORMATS.CLAUDE, FORMATS.OPENAI_RESPONSES,
+    );
+    expect(claudeResp).toMatchObject({ object: "response", status: "completed", output: [{ type: "message", role: "assistant" }] });
+
+    const ollamaResp = translateNonStreamingResponse(
+      { model: "llama", message: { role: "assistant", content: "ok" }, done: true, done_reason: "stop", prompt_eval_count: 5, eval_count: 2 },
+      FORMATS.OLLAMA, FORMATS.OPENAI_RESPONSES,
+    );
+    expect(ollamaResp).toMatchObject({ object: "response", status: "completed", output: [{ type: "message", role: "assistant" }] });
+  });
+
+  it("preserves truncation status and usage details in forced Chat SSE to Responses JSON", async () => {
+    const sse = [
+      `data: ${JSON.stringify({ id: "c1", model: "gpt", choices: [{ index: 0, delta: { role: "assistant", content: "part" } }] })}\n\n`,
+      `data: ${JSON.stringify({ id: "c1", model: "gpt", choices: [{ index: 0, delta: {}, finish_reason: "length" }], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28, prompt_tokens_details: { cached_tokens: 4 }, completion_tokens_details: { reasoning_tokens: 3 } } })}\n\n`,
+      "data: [DONE]\n\n",
+    ].join("");
+    const result = await handleForcedSSEToJson(nonStreamingContext(sseResponse(sse), FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI));
+    await expect(result.response.json()).resolves.toMatchObject({
+      object: "response",
+      status: "incomplete",
+      incomplete_details: { reason: "max_output_tokens" },
+      usage: {
+        input_tokens: 20, output_tokens: 8, total_tokens: 28,
+        input_tokens_details: { cached_tokens: 4 },
+        output_tokens_details: { reasoning_tokens: 3 },
+      },
+    });
+  });
+
+  it("maps Responses incomplete reasons to OpenAI finish_reason and Gemini thoughtsTokenCount", async () => {
+    const incomplete = {
+      id: "r1", object: "response", created_at: 1, model: "gpt", status: "incomplete",
+      incomplete_details: { reason: "max_output_tokens" },
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "partial" }] }],
+      usage: { input_tokens: 20, output_tokens: 8, total_tokens: 28, output_tokens_details: { reasoning_tokens: 3 } },
+    };
+    const sse = event("response.incomplete", { response: incomplete });
+    const chat = await handleForcedSSEToJson(nonStreamingContext(sseResponse(sse), FORMATS.OPENAI));
+    await expect(chat.response.json()).resolves.toMatchObject({
+      choices: [{ finish_reason: "length" }],
+    });
+
+    const gemini = await handleForcedSSEToJson(nonStreamingContext(sseResponse(sse), FORMATS.GEMINI));
+    await expect(gemini.response.json()).resolves.toMatchObject({
+      response: { usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5, thoughtsTokenCount: 3, totalTokenCount: 28 } },
+    });
+
+    const ag = openaiToAntigravityResponse(
+      { choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28, completion_tokens_details: { reasoning_tokens: 3 } } },
+      { _modelVersion: "m", _responseId: "id" },
+    );
+    expect(ag.response.usageMetadata).toEqual({
+      promptTokenCount: 20, candidatesTokenCount: 5, thoughtsTokenCount: 3, totalTokenCount: 28,
+    });
   });
 });

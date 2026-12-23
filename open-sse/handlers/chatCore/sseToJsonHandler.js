@@ -9,7 +9,7 @@ import { FORMATS } from "../../translator/formats.js";
 import { openAICompletionToClaudeMessage } from "../../translator/concerns/claudeMessage.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
-import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS } from "../../translator/schema/index.js";
+import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS, OPENAI_FINISH } from "../../translator/schema/index.js";
 import { responsesToolCalls } from "../../translator/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { canonicalizeUsage } from "../../utils/usageTracking.js";
@@ -71,19 +71,25 @@ function chatCompletionToResponses(responseBody, customToolNames, toolNameMap) {
   output.push(...responsesToolCalls(message.tool_calls, customToolNames, toolNameMap));
 
   const usage = responseBody.usage || {};
+  const incompleteReason = choice.finish_reason === OPENAI_FINISH.LENGTH ? "max_output_tokens"
+    : choice.finish_reason === OPENAI_FINISH.CONTENT_FILTER ? "content_filter" : null;
+  const status = incompleteReason ? RESPONSES_STATUS.INCOMPLETE : RESPONSES_STATUS.COMPLETED;
   return {
     id: `resp_${responseBody.id || ""}`.replace(/^resp_chatcmpl-/, "resp_"),
     object: "response",
     created_at: responseBody.created || Math.floor(Date.now() / 1000),
     model: responseBody.model || "unknown",
-    status: "completed",
+    status,
     background: false,
     error: null,
+    ...(incompleteReason ? { incomplete_details: { reason: incompleteReason } } : {}),
     output,
     usage: {
       input_tokens: usage.prompt_tokens || usage.input_tokens || 0,
       output_tokens: usage.completion_tokens || usage.output_tokens || 0,
       total_tokens: usage.total_tokens || (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
+      ...(usage.prompt_tokens_details ? { input_tokens_details: usage.prompt_tokens_details } : {}),
+      ...(usage.completion_tokens_details ? { output_tokens_details: usage.completion_tokens_details } : {}),
     },
   };
 }
@@ -260,10 +266,17 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
       const hasToolCalls = toolCalls.length > 0;
 
       if (sourceFormat === FORMATS.ANTIGRAVITY || sourceFormat === FORMATS.GEMINI || sourceFormat === FORMATS.GEMINI_CLI) {
+        const reasoningTokens = usage.reasoning_tokens || 0;
+        const candidatesTokens = reasoningTokens > 0 ? Math.max(0, outTokens - reasoningTokens) : outTokens;
         finalResp = {
           response: {
             candidates: [{ content: { role: "model", parts: [{ text: textContent || "" }] }, finishReason: "STOP", index: 0 }],
-            usageMetadata: { promptTokenCount: inTokens, candidatesTokenCount: outTokens, totalTokenCount: inTokens + outTokens },
+            usageMetadata: {
+              promptTokenCount: inTokens,
+              candidatesTokenCount: candidatesTokens,
+              totalTokenCount: inTokens + outTokens,
+              ...(reasoningTokens > 0 ? { thoughtsTokenCount: reasoningTokens } : {}),
+            },
             modelVersion: model,
             responseId: jsonResponse.id || `resp_${Date.now()}`
           }
@@ -272,7 +285,20 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
         const message = { role: "assistant", content: textContent || (hasToolCalls ? null : "") };
         if (hasToolCalls) message.tool_calls = toolCalls;
         const responseDone = jsonResponse.status === RESPONSES_STATUS.COMPLETED;
-        const finishReason = hasToolCalls ? "tool_calls" : (responseDone ? "stop" : (jsonResponse.status || "stop"));
+        const incompleteReason = jsonResponse.status === RESPONSES_STATUS.INCOMPLETE
+          ? jsonResponse.incomplete_details?.reason
+          : null;
+        const finishReason = hasToolCalls
+          ? "tool_calls"
+          : responseDone
+            ? "stop"
+            : jsonResponse.status === RESPONSES_STATUS.INCOMPLETE
+              ? (incompleteReason === "max_output_tokens"
+                ? OPENAI_FINISH.LENGTH
+                : incompleteReason === "content_filter"
+                  ? OPENAI_FINISH.CONTENT_FILTER
+                  : OPENAI_FINISH.STOP)
+              : (jsonResponse.status || "stop");
         finalResp = {
           id: jsonResponse.id || `chatcmpl-${Date.now()}`,
           object: "chat.completion",
