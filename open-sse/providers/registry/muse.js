@@ -34,6 +34,12 @@ export default {
     validateUrl: "https://api.meta.ai/v1/models",
     modelsUrl: "https://api.meta.ai/v1/models",
     auth: { combined: true, header: "Authorization", scheme: "bearer", hooks: ["museHeaders"] },
+    usage: {
+      keyUrl: "https://api.meta.ai/muse-code/key",
+    },
+  },
+  features: {
+    usage: true,
   },
   // Multi-endpoint: Meta accepts Chat Completions and Responses wire formats on
   // the same key (https://dev.meta.ai/docs/protocols). Muse reasoning (incl.

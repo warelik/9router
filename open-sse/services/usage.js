@@ -32,6 +32,7 @@ import { getGlmUsage } from "./usage/glm.js";
 import { getCommandCodeUsage } from "./usage/commandcode.js";
 import { getSyntheticUsage } from "./usage/synthetic.js";
 import { getGoogleAiPlanUsage } from "./usage/google-ai-plan.js";
+import { getMuseUsage } from "./usage/muse.js";
 import { getDeepRelayUsage } from "./usage/deeprelay.js";
 import { getOpenDesignUsage } from "./usage/opendesign.js";
 import {
@@ -51,6 +52,7 @@ const USAGE_HANDLERS = {
   github: (c) => getGitHubUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   "gemini-cli": (c) => getGeminiUsage(c.accessToken, c.providerDataWithProjectId, c.proxyOptions),
   "google-ai-plan": (c) => getGoogleAiPlanUsage(c.accessToken, c.proxyOptions),
+  muse: (c) => getMuseUsage(c, c.proxyOptions, { force: c.force }),
   antigravity: (c) => getAntigravityUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   claude: (c) => getClaudeUsage(c.accessToken, c.proxyOptions, { force: c.force }),
   codex: (c) => getCodexUsage(c.accessToken, c.proxyOptions),
@@ -113,6 +115,8 @@ export async function getUsageForProvider(connection, proxyOptions = null, optio
   const handler = USAGE_HANDLERS[provider];
   if (!handler) return { message: `Usage API not implemented for ${provider}` };
   return await handler({
+    id: connection.id,
+    connectionId: connection.id,
     provider,
     authType: connection.authType,
     accessToken,

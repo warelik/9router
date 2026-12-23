@@ -570,11 +570,11 @@ export default function ProviderLimits() {
 
     setRefreshingAll(true);
 
-    // Throttle Claude: poll its quota every Nth auto-tick (manual force bypasses)
+    // Throttle Claude and Muse: poll their quota every Nth auto-tick (manual force bypasses)
     const tick = (tickCountRef.current += 1);
     const claudeEvery = Math.round(CLAUDE_REFRESH_INTERVAL_MS / REFRESH_INTERVAL_MS);
     const shouldFetch = (conn) =>
-      force || conn.provider !== "claude" || tick % claudeEvery === 0;
+      force || (conn.provider !== "claude" && conn.provider !== "muse") || tick % claudeEvery === 0;
 
     try {
       const visibleConnections = await fetchConnections(page);

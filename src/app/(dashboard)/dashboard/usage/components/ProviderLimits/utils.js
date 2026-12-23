@@ -889,6 +889,24 @@ export function parseQuotaData(provider, data) {
         }
         break;
 
+      case "muse":
+        // Preserve Session (5h) before Weekly (7d).
+        if (data.quotas) {
+          Object.entries(data.quotas).forEach(([name, quota]) => {
+            normalizedQuotas.push({
+              name: quota.name || name,
+              used: quota.used || 0,
+              total: quota.total || 0,
+              remaining: quota.remaining,
+              remainingPercentage: quota.remainingPercentage,
+              resetAt: quota.resetAt || null,
+              emptyMessage: quota.emptyMessage || null,
+              unlimited: quota.unlimited,
+            });
+          });
+        }
+        return normalizedQuotas;
+
       case "google-ai-plan":
         // Preserve account allowance first, followed by per-model usage shares.
         if (data.quotas) {
