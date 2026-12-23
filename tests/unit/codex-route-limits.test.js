@@ -149,3 +149,48 @@ it("does not release mixed live 401 and 429 locks or shorten a 429 with a differ
   expect(await auth.releaseRateLimitFromUsage(conn.id, usage, Date.now())).toBe(true);
   expect(await db.getProviderConnectionById(conn.id)).toMatchObject({ [lock]: null, errorCode: null });
 });
+
+it("recovers a preserved 429 usage-limit lock even after a concurrent late 503 overwrote errorCode", async () => {
+  const { proxyAwareFetch } = await import("../../open-sse/utils/proxyFetch.js");
+  const { recoverCodexRateLimitLocks } = await import("../../src/sse/services/codexQuotaRecovery.js");
+  const conn = await seed();
+  const now = Date.now();
+  await auth.markAccountUnavailable(conn.id, 429, "usage_limit_reached", "codex", model, now + 60_000);
+  await auth.markAccountUnavailable(conn.id, 503, "unavailable", "codex", model, now + 5000);
+  expect((await db.getProviderConnectionById(conn.id)).errorCode).toBe(503);
+
+  proxyAwareFetch.mockReset();
+  proxyAwareFetch.mockResolvedValueOnce(Response.json({
+    plan_type: "pro",
+    rate_limit: { limit_reached: false },
+  }));
+  await expect(recoverCodexRateLimitLocks("codex", model)).resolves.toBe(true);
+  expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+  expect(await db.getProviderConnectionById(conn.id)).toMatchObject({ testStatus: "active", [lock]: null });
+});
+
+it("bounds synchronous Codex quota probes by deadlineAt and client signal", async () => {
+  const { proxyAwareFetch } = await import("../../open-sse/utils/proxyFetch.js");
+  const { recoverCodexRateLimitLocks } = await import("../../src/sse/services/codexQuotaRecovery.js");
+  const conn = await seed();
+  await auth.markAccountUnavailable(conn.id, 429, "usage_limit_reached", "codex", model, Date.now() + 60_000);
+
+  let observedSignal = null;
+  proxyAwareFetch.mockImplementationOnce((_url, options) => new Promise((_resolve, reject) => {
+    observedSignal = options?.signal || null;
+    observedSignal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  }));
+
+  const started = Date.now();
+  const recovered = await recoverCodexRateLimitLocks("codex", model, { deadlineAt: started + 80 });
+  expect(recovered).toBe(false);
+  expect(observedSignal?.aborted).toBe(true);
+  expect(Date.now() - started).toBeLessThan(1500);
+
+  // Already-aborted signal skips probing before hitting fetch
+  proxyAwareFetch.mockClear();
+  const ctrl = new AbortController();
+  ctrl.abort("cancelled");
+  await expect(recoverCodexRateLimitLocks("codex", model, { signal: ctrl.signal })).resolves.toBe(false);
+  expect(proxyAwareFetch).not.toHaveBeenCalled();
+});

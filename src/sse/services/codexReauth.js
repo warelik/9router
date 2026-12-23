@@ -1,4 +1,4 @@
-import { MODEL_LOCK_PREFIX } from "open-sse/services/accountFallback.js";
+import { MODEL_LOCK_ALL, MODEL_LOCK_PREFIX, getModelLockKey } from "open-sse/services/accountFallback.js";
 
 export const CODEX_REAUTH_MESSAGE = "Codex connection requires sign-in again.";
 export const CODEX_ROUTE_LOCK_PREFIX = "codexRouteUntil:";
@@ -21,6 +21,16 @@ export function hasNonQuotaLock(conn, now = Date.now()) {
   return hasCodexRouteLock(conn, now) || Object.keys(conn).some(key =>
     key.startsWith(MODEL_LOCK_PREFIX) && Date.parse(conn[key]) > now &&
     Number(conn[CODEX_LOCK_STATUS_PREFIX + key] ?? conn.errorCode) !== 429);
+}
+
+// A concurrent late 503 updates top-level errorCode while the preserved longer
+// per-model lock retains codexLockStatus:* = 429. Check the lock status itself.
+export function hasQuotaLimitLock(conn, model, now = Date.now()) {
+  const routeLocks = getCodexRouteLocks(conn, now);
+  return [...new Set([getModelLockKey(model), MODEL_LOCK_ALL])].some(key =>
+    Date.parse(conn[key]) > now &&
+    !routeLocks.includes(key) &&
+    Number(conn[CODEX_LOCK_STATUS_PREFIX + key] ?? conn.errorCode) === 429);
 }
 
 export function isCodexAccessBlocked(credentials, now = Date.now()) {

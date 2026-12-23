@@ -60,7 +60,7 @@ export async function transcribeCodex({ formData, credentials, signal: clientSig
     if (!(file instanceof Blob) || !file.size) throw failure(400, "A non-empty audio file is required");
     if (file.size > MAX_AUDIO_BYTES) throw failure(413, "Audio exceeds 25 MiB");
     if (proxyOptions?.source === "error") throw failure(503, "Account proxy is unavailable");
-    if (active >= 2) throw failure(503, "Transcription capacity reached");
+    if (active >= 2) throw Object.assign(failure(503, "Transcription capacity reached"), { localError: true });
     active++; slot = true;
     signal.throwIfAborted();
     const audio = await convertAudio(file, signal);
@@ -81,7 +81,7 @@ export async function transcribeCodex({ formData, credentials, signal: clientSig
     if (!response.ok) {
       await response.body?.cancel();
       const result = createErrorResult(response.status >= 400 && response.status <= 599 ? response.status : 502, "Codex transcription failed");
-      if (response.status === 401) result.upstreamAuthRejected = true;
+      if (response.status === 401 || response.status === 403) result.upstreamAuthRejected = true;
       return result;
     }
     const bytes = await readBounded(response.body, 1024 * 1024, signal, 502);
@@ -92,7 +92,9 @@ export async function transcribeCodex({ formData, credentials, signal: clientSig
       ? new Response(data.text, { headers: { ...cors, "Content-Type": "text/plain; charset=utf-8" } })
       : Response.json({ text: data.text }, { headers: cors }) };
   } catch (error) {
-    return createErrorResult(error.status || (signal.aborted ? 504 : 502), error.status ? error.message : "Codex transcription failed");
+    const result = createErrorResult(error.status || (signal.aborted ? 504 : 502), error.status ? error.message : "Codex transcription failed");
+    if (error.localError) result.localError = true;
+    return result;
   } finally {
     if (slot) active--;
   }
