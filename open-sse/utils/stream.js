@@ -14,6 +14,7 @@ import { restoreToolNames } from "./opencodeFingerprint.js";
 import { convertMuseCustomStreamEvent, normalizeMuseFunctionCallArguments, restoreMuseNamespaceCalls } from "./museCloaking.js";
 import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure, responsesFailureStatus } from "./responsesStreamHelpers.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
+import { recordMuseSubscriptionUsage } from "../services/usage/muse.js";
 
 import { SSE_DONE, SSE_DONE_PAYLOAD, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -512,6 +513,9 @@ export function createSSEStream(options = {}) {
               const toolCallIdFixed = ensureStreamToolCallIds(parsed, seenToolCallIds);
 
               if (musePassthrough) {
+                if (parsed?.type === "response.subscription_usage" && parsed?.subscription && typeof parsed.subscription === "object") {
+                  recordMuseSubscriptionUsage(connectionId, parsed.subscription);
+                }
                 restoreMuseNamespaceCalls(parsed, toolNameMap);
                 const normalized = normalizeMuseFunctionCallArguments(parsed);
                 if (normalized !== parsed) {
@@ -609,6 +613,15 @@ export function createSSEStream(options = {}) {
               }
 
               if (!hasValuableContent(parsed, FORMATS.OPENAI)) {
+                if (musePassthrough && parsed?.type === "response.subscription_usage" && parsed?.subscription && typeof parsed.subscription === "object") {
+                  // Forward subscription_usage untouched for Muse CLI clients.
+                  const eventLine = pendingPassthroughEventLine !== null ? pendingPassthroughEventLine + "\n" : "";
+                  pendingPassthroughEventLine = null;
+                  const framed = `${eventLine}data: ${JSON.stringify(parsed)}\n\n`;
+                  reqLogger?.appendConvertedChunk?.(framed);
+                  controller.enqueue(sharedEncoder.encode(framed));
+                  continue;
+                }
                 pendingPassthroughEventLine = null;
                 continue;
               }
@@ -688,7 +701,12 @@ export function createSSEStream(options = {}) {
 
         let parsed = parseSSELine(trimmed, targetFormat);
         if (!parsed) continue;
-        if (provider === "muse") parsed = normalizeMuseFunctionCallArguments(parsed);
+        if (provider === "muse") {
+          if (parsed?.type === "response.subscription_usage" && parsed?.subscription && typeof parsed.subscription === "object") {
+            recordMuseSubscriptionUsage(connectionId, parsed.subscription);
+          }
+          parsed = normalizeMuseFunctionCallArguments(parsed);
+        }
 
         // Responses API same-format passthrough: preserve event framing + track terminal state
         const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;
