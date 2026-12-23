@@ -104,7 +104,7 @@ function getCodexSparkRateLimit(data) {
   }) || null;
 }
 
-export async function getCodexUsage(accessToken, proxyOptions = null) {
+export async function getCodexUsage(accessToken, proxyOptions = null, options = {}) {
   try {
     const response = await proxyAwareFetch(CODEX_CONFIG.usageUrl, {
       method: "GET",
@@ -112,6 +112,7 @@ export async function getCodexUsage(accessToken, proxyOptions = null) {
         "Authorization": `Bearer ${accessToken}`,
         "Accept": "application/json",
       },
+      ...(options?.signal ? { signal: options.signal } : {}),
     }, proxyOptions);
 
     if (!response.ok) {
