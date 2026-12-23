@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { geminiToInteractionsBody, GoogleAiPlanExecutor, InteractionsToGemini } from "../../open-sse/executors/google-ai-plan.js";
-import { unwrapGoogleAiPlanSignaturesForNativeGemini } from "../../open-sse/utils/googleAiPlanSignature.js";
+import { packSignature, unwrapGoogleAiPlanSignaturesForNativeGemini } from "../../open-sse/utils/googleAiPlanSignature.js";
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
@@ -272,5 +272,79 @@ describe("Google AI Plan native Gemini bridge", () => {
       expect(actual.has(name)).toBe(false);
     }
     expect(actual.get("x-request-id")).toBe("fixture");
+  });
+
+  it("keeps pulling past silent events after the head buffer deadline elapses", async () => {
+    vi.useFakeTimers();
+    const encoder = new TextEncoder();
+    let push;
+    const source = new ReadableStream({
+      start(controller) {
+        push = event => controller.enqueue(encoder.encode(frame(event)));
+      },
+    });
+    proxyAwareFetch.mockResolvedValueOnce(upstream(source));
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(15_000);
+    const response = await pending;
+    vi.useRealTimers();
+    expect(response.status).toBe(200);
+
+    const reading = response.text();
+    for (const event of [
+      { event_type: "interaction.created" },
+      { event_type: "interaction.status_update" },
+      start(0, { type: "thought" }),
+      delta(0, { type: "thought_signature", signature: "dGhvdWdodA==" }),
+      stop(0),
+      start(1, { type: "function_call", id: "call_1", name: "read_file", arguments: {} }),
+      delta(1, { type: "arguments_delta", arguments: '{"Path":"a.txt"}' }),
+      stop(1),
+      complete("requires_action", { total_input_tokens: 10, total_output_tokens: 5, total_tokens: 15 }),
+    ]) push(event);
+
+    const raw = await reading;
+    const chunks = raw.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    expect(chunks).toHaveLength(2);
+    expect(partsOf(chunks[0])).toEqual([{
+      functionCall: { id: "call_1", name: "read_file", args: { Path: "a.txt" } },
+      thoughtSignature: packSignature(["dGhvdWdodA=="]),
+    }]);
+    expect(chunks[1].candidates[0].finishReason).toBe("STOP");
+    expect(chunks[1].usageMetadata).toMatchObject({ promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 });
+  });
+
+  it("keeps pulling past silent events after an initial chunk landed in the head buffer", async () => {
+    const encoder = new TextEncoder();
+    let push;
+    const source = new ReadableStream({
+      start(controller) {
+        push = event => controller.enqueue(encoder.encode(frame(event)));
+        push(start(0, { type: "thought", summary: [{ text: "thinking" }] }));
+      },
+    });
+    proxyAwareFetch.mockResolvedValueOnce(upstream(source));
+    const response = await run();
+    expect(response.status).toBe(200);
+
+    const reading = response.text();
+    for (const event of [
+      stop(0),
+      start(1, { type: "function_call", id: "call_2", name: "read_file", arguments: {} }),
+      delta(1, { type: "arguments_delta", arguments: '{"Path":"b.txt"}' }),
+      { event_type: "interaction.status_update" },
+      stop(1),
+      complete("requires_action", { total_input_tokens: 12, total_output_tokens: 6, total_tokens: 18 }),
+    ]) push(event);
+
+    const raw = await reading;
+    const chunks = raw.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    expect(chunks).toHaveLength(3);
+    expect(partsOf(chunks[0])).toEqual([{ thought: true, text: "thinking" }]);
+    expect(partsOf(chunks[1])).toEqual([{
+      functionCall: { id: "call_2", name: "read_file", args: { Path: "b.txt" } },
+    }]);
+    expect(chunks[2].candidates[0].finishReason).toBe("STOP");
+    expect(chunks[2].usageMetadata).toMatchObject({ promptTokenCount: 12, candidatesTokenCount: 6, totalTokenCount: 18 });
   });
 });
