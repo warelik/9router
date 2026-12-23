@@ -531,26 +531,31 @@ async function toGeminiSseResponse(response, model) {
     },
     async pull(controller) {
       try {
-        if (folder.completed) {
-          controller.close();
-          await events.return?.();
-          return;
+        while (true) {
+          if (folder.completed) {
+            controller.close();
+            await events.return?.();
+            return;
+          }
+          const next = pendingNext || events.next();
+          pendingNext = null;
+          const { value, done } = await next;
+          if (done) {
+            controller.error(new Error("Google AI plan stream ended before the interaction completed"));
+            return;
+          }
+          const chunks = folder.push(value);
+          if (folder.error) {
+            controller.enqueue(encode({ error: { ...folder.error, code: errorStatus(folder.error) } }));
+            controller.close();
+            await events.return?.();
+            return;
+          }
+          if (chunks.length > 0) {
+            for (const chunk of chunks) controller.enqueue(encode(chunk));
+            return;
+          }
         }
-        const next = pendingNext || events.next();
-        pendingNext = null;
-        const { value, done } = await next;
-        if (done) {
-          controller.error(new Error("Google AI plan stream ended before the interaction completed"));
-          return;
-        }
-        const chunks = folder.push(value);
-        if (folder.error) {
-          controller.enqueue(encode({ error: { ...folder.error, code: errorStatus(folder.error) } }));
-          controller.close();
-          await events.return?.();
-          return;
-        }
-        for (const chunk of chunks) controller.enqueue(encode(chunk));
       } catch (err) {
         controller.error(err);
         await events.return?.();
