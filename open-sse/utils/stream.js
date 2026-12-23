@@ -204,6 +204,7 @@ export function createSSEStream(options = {}) {
   let nativeGeminiSuccessReported = false;
   let nativeGeminiData = [];
   let nativeGeminiJson = "";
+  let translatedStreamFailure = null;
 
   const nativeGeminiHasIncompleteCandidate = () =>
     observeNativeFinishReason && !nativeGeminiFailureSeen && (
@@ -349,7 +350,7 @@ export function createSSEStream(options = {}) {
           : null)
       : null;
     if (observesResponses && !openAIResponsesTerminalSeen) trackResponsesEvent(RESPONSES_EVENT.FAILED, null, true);
-    const failure = nativeFailure || (observesResponses
+    const failure = nativeFailure || translatedStreamFailure || (observesResponses
       ? (interruption && !realResponsesTerminal ? {
         status: interruption.status, error: "responses_missing_terminal",
         clientCancelled: interruption.clientCancelled, requestScoped: true,
@@ -803,6 +804,28 @@ export function createSSEStream(options = {}) {
 
         currentOpenAIResponsesEvent = null;
 
+        // Propagate mid-stream Gemini error objects on translated streams instead
+        // of letting geminiToOpenAIResponse drop them and close with a clean EOF/[DONE].
+        if (!observeNativeGeminiTransform && !nativeGeminiPassthrough && NATIVE_GEMINI_FORMATS.includes(targetFormat)) {
+          const geminiErr = parsed.error || parsed.response?.error;
+          if (geminiErr) {
+            const rawCode = Number(geminiErr.code);
+            const status = Number.isInteger(rawCode) && rawCode >= HTTP_STATUS.BAD_REQUEST && rawCode <= 599
+              ? rawCode : HTTP_STATUS.BAD_GATEWAY;
+            const message = typeof geminiErr.message === "string" ? geminiErr.message : "Upstream Gemini stream failed";
+            translatedStreamFailure = { status, error: message };
+            const failureBytes = buildStreamErrorBytes(status, message, sourceFormat);
+            reqLogger?.appendConvertedChunk?.(decoder.decode(failureBytes));
+            controller.enqueue(failureBytes);
+            streamDoneSent = true;
+            sseEmittedCount++;
+            onTerminal?.();
+            finalizeStream();
+            continue;
+          }
+        }
+        if (translatedStreamFailure) continue;
+
         // Translate: targetFormat -> openai -> sourceFormat
         const translated = translateResponse(targetFormat, sourceFormat, parsed, state);
 
@@ -1042,30 +1065,48 @@ export function createSSEStream(options = {}) {
 
             const eventName = observesResponses ? getOpenAIResponsesEventName(currentOpenAIResponsesEvent, parsed) : null;
             if (observesResponses) trackResponsesEvent(eventName, parsed);
-            const translated = eventName
-              ? [{ event: eventName, data: restoreToolNames(parsed, state.toolNameMap) }]
-              : translateResponse(targetFormat, sourceFormat, parsed, state);
-
-            if (translated?._openaiIntermediate) {
-              for (const item of translated._openaiIntermediate) {
-                const openaiOutput = formatSSE(item, FORMATS.OPENAI);
-                reqLogger?.appendOpenAIChunk?.(openaiOutput);
-              }
-            }
-
-            if (translated?.length > 0) {
-              for (const item of translated) {
-                if (item === null || item === undefined) continue;
-                const output = formatSSE(item, sourceFormat);
-                reqLogger?.appendConvertedChunk?.(output);
-                controller.enqueue(sharedEncoder.encode(output));
+            const geminiErr = !observeNativeGeminiTransform && !nativeGeminiPassthrough && NATIVE_GEMINI_FORMATS.includes(targetFormat)
+              ? (parsed.error || parsed.response?.error)
+              : null;
+            if (geminiErr) {
+              if (!translatedStreamFailure) {
+                const rawCode = Number(geminiErr.code);
+                const status = Number.isInteger(rawCode) && rawCode >= HTTP_STATUS.BAD_REQUEST && rawCode <= 599
+                  ? rawCode : HTTP_STATUS.BAD_GATEWAY;
+                const message = typeof geminiErr.message === "string" ? geminiErr.message : "Upstream Gemini stream failed";
+                translatedStreamFailure = { status, error: message };
+                const failureBytes = buildStreamErrorBytes(status, message, sourceFormat);
+                reqLogger?.appendConvertedChunk?.(decoder.decode(failureBytes));
+                controller.enqueue(failureBytes);
+                streamDoneSent = true;
                 sseEmittedCount++;
+              }
+            } else if (!translatedStreamFailure) {
+              const translated = eventName
+                ? [{ event: eventName, data: restoreToolNames(parsed, state.toolNameMap) }]
+                : translateResponse(targetFormat, sourceFormat, parsed, state);
+
+              if (translated?._openaiIntermediate) {
+                for (const item of translated._openaiIntermediate) {
+                  const openaiOutput = formatSSE(item, FORMATS.OPENAI);
+                  reqLogger?.appendOpenAIChunk?.(openaiOutput);
+                }
+              }
+
+              if (translated?.length > 0) {
+                for (const item of translated) {
+                  if (item === null || item === undefined) continue;
+                  const output = formatSSE(item, sourceFormat);
+                  reqLogger?.appendConvertedChunk?.(output);
+                  controller.enqueue(sharedEncoder.encode(output));
+                  sseEmittedCount++;
+                }
               }
             }
           }
         }
 
-        const flushed = translateResponse(targetFormat, sourceFormat, null, state);
+        const flushed = translatedStreamFailure ? null : translateResponse(targetFormat, sourceFormat, null, state);
 
         if (flushed?._openaiIntermediate) {
           for (const item of flushed._openaiIntermediate) {
@@ -1099,7 +1140,7 @@ export function createSSEStream(options = {}) {
         // A translated stream for an OpenAI Chat client must end with the OpenAI sentinel: the
         // upstream's own [DONE] is consumed above and Gemini/Claude streams have none. Nothing
         // else in this mode emits it, so one is written here.
-        if (sourceFormat === FORMATS.OPENAI && sseEmittedCount > 0) {
+        if (sourceFormat === FORMATS.OPENAI && sseEmittedCount > 0 && !streamDoneSent) {
           const doneOutput = SSE_DONE;
           reqLogger?.appendConvertedChunk?.(doneOutput);
           controller.enqueue(sharedEncoder.encode(doneOutput));
