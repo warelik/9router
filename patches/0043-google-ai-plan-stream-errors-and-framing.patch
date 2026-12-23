@@ -262,7 +262,7 @@ index 0f8dadee..a4202109 100644
          // upstream's own [DONE] is consumed above and Gemini/Claude streams have none. Nothing
          // else in this mode emits it, so one is written here.
 -        if (sourceFormat === FORMATS.OPENAI && sseEmittedCount > 0) {
-+        if (sourceFormat === FORMATS.OPENAI && sseEmittedCount > 0 && !streamDoneSent) {
++        if (sourceFormat === FORMATS.OPENAI && sseEmittedCount > 0 && !translatedStreamFailure) {
            const doneOutput = SSE_DONE;
            reqLogger?.appendConvertedChunk?.(doneOutput);
            controller.enqueue(sharedEncoder.encode(doneOutput));
