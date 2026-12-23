@@ -1,0 +1,159 @@
+From 6c66a47c18958be272f66a0969b62aefb4f56e1b Mon Sep 17 00:00:00 2001
+From: downstream <downstream@local>
+Date: Wed, 23 Dec 2026 17:56:15 +0000
+Subject: [PATCH] Keep pulling Google AI Plan SSE across silent events
+
+---
+ open-sse/executors/google-ai-plan.js     | 43 ++++++++------
+ tests/unit/google-ai-plan-native.test.js | 76 +++++++++++++++++++++++-
+ 2 files changed, 99 insertions(+), 20 deletions(-)
+
+diff --git a/open-sse/executors/google-ai-plan.js b/open-sse/executors/google-ai-plan.js
+index d7502fc..5710065 100644
+--- a/open-sse/executors/google-ai-plan.js
++++ b/open-sse/executors/google-ai-plan.js
+@@ -531,26 +531,31 @@ async function toGeminiSseResponse(response, model) {
+     },
+     async pull(controller) {
+       try {
+-        if (folder.completed) {
+-          controller.close();
+-          await events.return?.();
+-          return;
++        while (true) {
++          if (folder.completed) {
++            controller.close();
++            await events.return?.();
++            return;
++          }
++          const next = pendingNext || events.next();
++          pendingNext = null;
++          const { value, done } = await next;
++          if (done) {
++            controller.error(new Error("Google AI plan stream ended before the interaction completed"));
++            return;
++          }
++          const chunks = folder.push(value);
++          if (folder.error) {
++            controller.enqueue(encode({ error: { ...folder.error, code: errorStatus(folder.error) } }));
++            controller.close();
++            await events.return?.();
++            return;
++          }
++          if (chunks.length > 0) {
++            for (const chunk of chunks) controller.enqueue(encode(chunk));
++            return;
++          }
+         }
+-        const next = pendingNext || events.next();
+-        pendingNext = null;
+-        const { value, done } = await next;
+-        if (done) {
+-          controller.error(new Error("Google AI plan stream ended before the interaction completed"));
+-          return;
+-        }
+-        const chunks = folder.push(value);
+-        if (folder.error) {
+-          controller.enqueue(encode({ error: { ...folder.error, code: errorStatus(folder.error) } }));
+-          controller.close();
+-          await events.return?.();
+-          return;
+-        }
+-        for (const chunk of chunks) controller.enqueue(encode(chunk));
+       } catch (err) {
+         controller.error(err);
+         await events.return?.();
+diff --git a/tests/unit/google-ai-plan-native.test.js b/tests/unit/google-ai-plan-native.test.js
+index 4d65089..1aa4cf6 100644
+--- a/tests/unit/google-ai-plan-native.test.js
++++ b/tests/unit/google-ai-plan-native.test.js
+@@ -1,6 +1,6 @@
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { geminiToInteractionsBody, GoogleAiPlanExecutor, InteractionsToGemini } from "../../open-sse/executors/google-ai-plan.js";
+-import { unwrapGoogleAiPlanSignaturesForNativeGemini } from "../../open-sse/utils/googleAiPlanSignature.js";
++import { packSignature, unwrapGoogleAiPlanSignaturesForNativeGemini } from "../../open-sse/utils/googleAiPlanSignature.js";
+ import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
+ 
+ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
+@@ -273,4 +273,78 @@ describe("Google AI Plan native Gemini bridge", () => {
+     }
+     expect(actual.get("x-request-id")).toBe("fixture");
+   });
++
++  it("keeps pulling past silent events after the head buffer deadline elapses", async () => {
++    vi.useFakeTimers();
++    const encoder = new TextEncoder();
++    let push;
++    const source = new ReadableStream({
++      start(controller) {
++        push = event => controller.enqueue(encoder.encode(frame(event)));
++      },
++    });
++    proxyAwareFetch.mockResolvedValueOnce(upstream(source));
++    const pending = run();
++    await vi.advanceTimersByTimeAsync(15_000);
++    const response = await pending;
++    vi.useRealTimers();
++    expect(response.status).toBe(200);
++
++    const reading = response.text();
++    for (const event of [
++      { event_type: "interaction.created" },
++      { event_type: "interaction.status_update" },
++      start(0, { type: "thought" }),
++      delta(0, { type: "thought_signature", signature: "dGhvdWdodA==" }),
++      stop(0),
++      start(1, { type: "function_call", id: "call_1", name: "read_file", arguments: {} }),
++      delta(1, { type: "arguments_delta", arguments: '{"Path":"a.txt"}' }),
++      stop(1),
++      complete("requires_action", { total_input_tokens: 10, total_output_tokens: 5, total_tokens: 15 }),
++    ]) push(event);
++
++    const raw = await reading;
++    const chunks = raw.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
++    expect(chunks).toHaveLength(2);
++    expect(partsOf(chunks[0])).toEqual([{
++      functionCall: { id: "call_1", name: "read_file", args: { Path: "a.txt" } },
++      thoughtSignature: packSignature(["dGhvdWdodA=="]),
++    }]);
++    expect(chunks[1].candidates[0].finishReason).toBe("STOP");
++    expect(chunks[1].usageMetadata).toMatchObject({ promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 });
++  });
++
++  it("keeps pulling past silent events after an initial chunk landed in the head buffer", async () => {
++    const encoder = new TextEncoder();
++    let push;
++    const source = new ReadableStream({
++      start(controller) {
++        push = event => controller.enqueue(encoder.encode(frame(event)));
++        push(start(0, { type: "thought", summary: [{ text: "thinking" }] }));
++      },
++    });
++    proxyAwareFetch.mockResolvedValueOnce(upstream(source));
++    const response = await run();
++    expect(response.status).toBe(200);
++
++    const reading = response.text();
++    for (const event of [
++      stop(0),
++      start(1, { type: "function_call", id: "call_2", name: "read_file", arguments: {} }),
++      delta(1, { type: "arguments_delta", arguments: '{"Path":"b.txt"}' }),
++      { event_type: "interaction.status_update" },
++      stop(1),
++      complete("requires_action", { total_input_tokens: 12, total_output_tokens: 6, total_tokens: 18 }),
++    ]) push(event);
++
++    const raw = await reading;
++    const chunks = raw.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
++    expect(chunks).toHaveLength(3);
++    expect(partsOf(chunks[0])).toEqual([{ thought: true, text: "thinking" }]);
++    expect(partsOf(chunks[1])).toEqual([{
++      functionCall: { id: "call_2", name: "read_file", args: { Path: "b.txt" } },
++    }]);
++    expect(chunks[2].candidates[0].finishReason).toBe("STOP");
++    expect(chunks[2].usageMetadata).toMatchObject({ promptTokenCount: 12, candidatesTokenCount: 6, totalTokenCount: 18 });
++  });
+ });
+-- 
+2.55.0
+
