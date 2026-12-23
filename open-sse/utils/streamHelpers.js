@@ -247,6 +247,15 @@ export function buildStreamErrorBytes(statusCode, message, clientFormat) {
     return sharedEncoder.encode(formatSSE({ error: { code: statusCode, message: error.message } }, clientFormat));
   }
 
+  if (clientFormat === FORMATS.OPENAI_RESPONSES) {
+    return sharedEncoder.encode(
+      formatSSE({
+        event: "response.failed",
+        data: { type: "response.failed", response: { status: "failed", error: { code: statusCode, message: error.message } } },
+      }, clientFormat) + SSE_DONE,
+    );
+  }
+
   const sse = clientFormat === FORMATS.CLAUDE
     ? formatSSE({ type: "error", error }, FORMATS.CLAUDE)
     : formatSSE({ error }, clientFormat) + SSE_DONE;

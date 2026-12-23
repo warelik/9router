@@ -545,16 +545,15 @@ async function toGeminiSseResponse(response, model) {
             return;
           }
           const chunks = folder.push(value);
+          // Flush any chunks emitted before a later step triggered folder.error.
+          for (const chunk of chunks) controller.enqueue(encode(chunk));
           if (folder.error) {
             controller.enqueue(encode({ error: { ...folder.error, code: errorStatus(folder.error) } }));
             controller.close();
             await events.return?.();
             return;
           }
-          if (chunks.length > 0) {
-            for (const chunk of chunks) controller.enqueue(encode(chunk));
-            return;
-          }
+          if (chunks.length > 0) return;
         }
       } catch (err) {
         controller.error(err);
@@ -566,6 +565,94 @@ async function toGeminiSseResponse(response, model) {
     },
   });
   return new Response(stream, { status: 200, headers: SSE_HEADERS });
+}
+
+function wantsNativeJsonArray(opts) {
+  if (opts?.stream === false || opts?.credentials?.nativeGeminiPassthrough !== true) return false;
+  const query = opts.credentials?.nativeGeminiRequest?.query;
+  if (!query) return false;
+  const params = query instanceof URLSearchParams ? query : new URLSearchParams(query);
+  const alt = params.get("alt");
+  return typeof alt === "string" && alt.toLowerCase() === "json";
+}
+
+// Stream a valid JSON array ([{...},{...}]) for native Gemini alt=json requests
+async function toGeminiJsonArrayResponse(response, model) {
+  const folder = new InteractionsToGemini(model);
+  const events = readSseEvents(response.body);
+  const head = [];
+  let pendingNext = null;
+  const deadline = Date.now() + HEAD_BUFFER_MAX_MS;
+  while (head.length === 0 && !folder.completed) {
+    pendingNext = pendingNext || events.next();
+    const remaining = deadline - Date.now();
+    let timer;
+    const timedOut = Symbol("timeout");
+    const result = remaining > 0
+      ? await Promise.race([pendingNext, new Promise((resolve) => { timer = setTimeout(() => resolve(timedOut), remaining); })])
+      : timedOut;
+    clearTimeout(timer);
+    if (result === timedOut) break;
+    pendingNext = null;
+    if (result.done) return errorResponse({ code: 502, message: "Google AI plan stream ended before the interaction completed" });
+    head.push(...folder.push(result.value));
+    if (folder.error) {
+      await events.return?.();
+      return errorResponse(folder.error);
+    }
+  }
+
+  const encoder = new TextEncoder();
+  let started = false;
+  let emitted = 0;
+  const encodeItem = (chunk) => {
+    const prefix = started ? (emitted > 0 ? "," : "") : (started = true, "[");
+    emitted++;
+    return encoder.encode(`${prefix}${JSON.stringify(chunk)}`);
+  };
+  const stream = new ReadableStream({
+    start(controller) {
+      if (head.length > 0) {
+        for (const chunk of head) controller.enqueue(encodeItem(chunk));
+      }
+    },
+    async pull(controller) {
+      try {
+        while (true) {
+          if (folder.completed) {
+            controller.enqueue(encoder.encode(started ? "]" : "[]"));
+            controller.close();
+            await events.return?.();
+            return;
+          }
+          const next = pendingNext || events.next();
+          pendingNext = null;
+          const { value, done } = await next;
+          if (done) {
+            controller.error(new Error("Google AI plan stream ended before the interaction completed"));
+            return;
+          }
+          const chunks = folder.push(value);
+          for (const chunk of chunks) controller.enqueue(encodeItem(chunk));
+          if (folder.error) {
+            controller.enqueue(encodeItem({ error: { ...folder.error, code: errorStatus(folder.error) } }));
+            controller.enqueue(encoder.encode("]"));
+            controller.close();
+            await events.return?.();
+            return;
+          }
+          if (chunks.length > 0) return;
+        }
+      } catch (err) {
+        controller.error(err);
+        await events.return?.();
+      }
+    },
+    async cancel() {
+      await events.return?.();
+    },
+  });
+  return new Response(stream, { status: 200, headers: { "Content-Type": "application/json" } });
 }
 
 function retryDelayMs(error, headers) {
@@ -642,7 +729,9 @@ export class GoogleAiPlanExecutor extends BaseExecutor {
     }
     result.response = opts.stream === false
       ? await toGeminiJsonResponse(result.response, opts.model)
-      : await toGeminiSseResponse(result.response, opts.model);
+      : wantsNativeJsonArray(opts)
+        ? await toGeminiJsonArrayResponse(result.response, opts.model)
+        : await toGeminiSseResponse(result.response, opts.model);
     return result;
   }
 

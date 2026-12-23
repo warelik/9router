@@ -2,8 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { geminiToInteractionsBody, GoogleAiPlanExecutor, InteractionsToGemini } from "../../open-sse/executors/google-ai-plan.js";
 import { packSignature, unwrapGoogleAiPlanSignaturesForNativeGemini } from "../../open-sse/utils/googleAiPlanSignature.js";
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
+import { createSSETransformStreamWithLogger } from "../../open-sse/utils/stream.js";
+import { FORMATS } from "../../open-sse/translator/formats.js";
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
+vi.mock("@/lib/usageDb.js", () => ({ appendRequestLog: vi.fn(async () => {}) }));
 
 const start = (index, step) => ({ event_type: "step.start", index, step });
 const stop = index => ({ event_type: "step.stop", index });
@@ -346,5 +349,96 @@ describe("Google AI Plan native Gemini bridge", () => {
     }]);
     expect(chunks[2].candidates[0].finishReason).toBe("STOP");
     expect(chunks[2].usageMetadata).toMatchObject({ promptTokenCount: 12, candidatesTokenCount: 6, totalTokenCount: 18 });
+  });
+
+  it("flushes valid chunks produced before a later invalid call sets folder.error in the same push", async () => {
+    const encoder = new TextEncoder();
+    let push;
+    const source = new ReadableStream({
+      start(controller) {
+        push = event => controller.enqueue(encoder.encode(frame(event)));
+        push(start(0, { type: "model_output", content: [{ text: "hello" }] }));
+      },
+    });
+    proxyAwareFetch.mockResolvedValueOnce(upstream(source));
+    const response = await run();
+    expect(response.status).toBe(200);
+
+    const reading = response.text();
+    for (const event of [
+      start(1, { type: "function_call", id: "call_ok", name: "ok_tool", arguments: {} }),
+      start(2, { type: "function_call", id: "call_bad", name: "", arguments: {} }),
+      complete("requires_action", { total_input_tokens: 1, total_output_tokens: 1, total_tokens: 2 }),
+    ]) push(event);
+
+    const raw = await reading;
+    const chunks = raw.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    expect(chunks).toHaveLength(3);
+    expect(partsOf(chunks[0])).toEqual([{ text: "hello" }]);
+    expect(partsOf(chunks[1])).toEqual([{ functionCall: { id: "call_ok", name: "ok_tool", args: {} } }]);
+    expect(chunks[2].error).toMatchObject({ code: 502, message: "Invalid Google AI plan function call" });
+  });
+
+  it("returns a JSON array response for native streamGenerateContent with alt=json", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(upstream([
+      start(0, { type: "model_output", content: [{ text: "chunk-1" }] }),
+      delta(0, { type: "text", text: "chunk-2" }),
+      complete("completed", { total_input_tokens: 4, total_output_tokens: 2, total_tokens: 6 }),
+    ].map(frame).join("")));
+
+    const response = await run({
+      credentials: {
+        nativeGeminiPassthrough: true,
+        nativeGeminiRequest: { query: [["alt", "json"]] },
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/json");
+    const items = await response.json();
+    expect(Array.isArray(items)).toBe(true);
+    expect(items.length).toBe(3);
+    expect(partsOf(items[0])).toEqual([{ text: "chunk-1" }]);
+    expect(partsOf(items[1])).toEqual([{ text: "chunk-2" }]);
+    expect(items[2].candidates[0].finishReason).toBe("STOP");
+  });
+
+  it.each([
+    [FORMATS.OPENAI, '"error"', "data: [DONE]"],
+    [FORMATS.CLAUDE, "event: error", "error"],
+    [FORMATS.OPENAI_RESPONSES, "event: response.failed", "data: [DONE]"],
+  ])("propagates mid-stream Gemini errors to translated %s clients instead of closing cleanly", async (sourceFormat, marker, tail) => {
+    const onStreamComplete = vi.fn();
+    const sse = [
+      frame({ candidates: [{ index: 0, content: { role: "model", parts: [{ text: "partial" }] } }] }),
+      frame({ error: { code: 503, message: "backend busy" } }),
+    ].join("");
+
+    const input = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(sse));
+        controller.close();
+      },
+    });
+    const reader = input.pipeThrough(
+      createSSETransformStreamWithLogger(FORMATS.GEMINI, sourceFormat, "google-ai-plan", null, null, "gemini-test", null, {}, onStreamComplete),
+    ).getReader();
+    let out = "";
+    const decoder = new TextDecoder();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      out += decoder.decode(value, { stream: true });
+    }
+    out += decoder.decode();
+
+    expect(out).toContain("partial");
+    expect(out).toContain(marker);
+    expect(out).toContain("backend busy");
+    expect(out).toContain(tail);
+    expect(onStreamComplete).toHaveBeenCalledWith(
+      expect.objectContaining({ error: { status: 503, error: "backend busy" } }),
+      expect.anything(),
+      expect.anything(),
+    );
   });
 });
