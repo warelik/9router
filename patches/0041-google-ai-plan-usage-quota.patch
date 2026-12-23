@@ -1,0 +1,443 @@
+From 2025365098c1854406c75c7286acd67a6c2dede4 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Wed, 23 Dec 2026 18:49:39 +0000
+Subject: [PATCH 41/45] Read account-level Google AI Ultra quota with per-model
+ shares
+
+---
+ open-sse/providers/registry/google-ai-plan.js |   3 +-
+ open-sse/services/usage/google-ai-plan.js     | 134 ++++++++++++--
+ .../usage/components/ProviderLimits/utils.js  |  18 ++
+ tests/unit/google-ai-plan-usage.test.js       | 163 ++++++++++++++++++
+ 4 files changed, 299 insertions(+), 19 deletions(-)
+ create mode 100644 tests/unit/google-ai-plan-usage.test.js
+
+diff --git a/open-sse/providers/registry/google-ai-plan.js b/open-sse/providers/registry/google-ai-plan.js
+index 641f1c53..37662054 100644
+--- a/open-sse/providers/registry/google-ai-plan.js
++++ b/open-sse/providers/registry/google-ai-plan.js
+@@ -26,8 +26,9 @@ export default {
+     headers: {
+       "User-Agent": GOOGLE_AI_PLAN_USER_AGENT,
+     },
+-    // Per-model allowance read; stays on v1alpha while chat goes through v1beta
++    // Account-level allowance read (with legacy per-model fallback); stays on v1alpha while chat goes through v1beta
+     usage: {
++      quotaUrl: "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota",
+       quotaBaseUrl: "https://generativelanguage.googleapis.com/v1alpha/models",
+     },
+     // Admitted requests are charged even when they fail: two retries for transient errors;
+diff --git a/open-sse/services/usage/google-ai-plan.js b/open-sse/services/usage/google-ai-plan.js
+index 877120d9..98e5ae37 100644
+--- a/open-sse/services/usage/google-ai-plan.js
++++ b/open-sse/services/usage/google-ai-plan.js
+@@ -1,12 +1,15 @@
+ /**
+  * Google AI Ultra plan usage — one monthly allowance shared by every plan model.
+  *
+- *   GET https://generativelanguage.googleapis.com/v1alpha/models/{model}:getUsagePerUserQuota
++ *   GET https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota
+  *   Auth: Bearer <accessToken> (per-user quota scope)
+  *
+- * Response: { quotaItems: [{ type, resetTime, remainingPercentage }] }.
+- * Proto3 JSON omits a spent allowance, so a missing percentage means 0% left.
+- * Models outside the plan answer 400 "not supported for per-user quota" — skipped.
++ * Response: { remainingPercentage, resetTime, modelUsages: [{ modelId, usedPercentage }] }.
++ * Proto3 JSON omits 0 values, so a missing remainingPercentage with resetTime/modelUsages
++ * means 0% left, and a missing modelUsages[].usedPercentage means 0% share of consumed usage.
++ * Falls back to legacy per-model GET .../v1alpha/models/{model}:getUsagePerUserQuota
++ * ({ quotaItems: [{ type, resetTime, remainingPercentage }] }) when the account endpoint
++ * returns 404 or an empty body.
+  */
+ 
+ import { getModelsByProviderId } from "../../config/providerModels.js";
+@@ -15,29 +18,87 @@ import { fetchWithTimeout, parseResetTime, toFiniteNumber, U } from "./shared.js
+ 
+ const PROVIDER = "google-ai-plan";
+ const PLAN = "Google AI Ultra";
++const DEFAULT_QUOTA_URL = "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota";
+ const QUOTA_METHOD = ":getUsagePerUserQuota";
+ const REQUEST_TIMEOUT_MS = 10000;
+ // Percent-based rows, matching the Gemini/Antigravity normalized base
+ const TOTAL = 100;
+ 
++function round1(value) {
++  return Math.round(value * 10) / 10;
++}
++
+ function clampPercent(value) {
+   return Math.max(0, Math.min(100, toFiniteNumber(value, 0)));
+ }
+ 
++function hasAccountQuotaPayload(body) {
++  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
++  return body.remainingPercentage !== undefined
++    || typeof body.resetTime === "string"
++    || Array.isArray(body.modelUsages);
++}
++
++/** Build allowance + per-model contribution rows from the account-level response. */
++function accountQuotaRows(body, models) {
++  const remaining = round1(clampPercent(body.remainingPercentage));
++  const totalUsed = round1(TOTAL - remaining);
++  const resetAt = parseResetTime(body.resetTime);
++  const modelNames = new Map(models.map((m) => [m.id, m.name]));
++
++  const rows = [
++    [
++      "allowance",
++      {
++        name: "Plan Allowance",
++        used: totalUsed,
++        total: TOTAL,
++        remaining,
++        remainingPercentage: remaining,
++        resetAt,
++        unlimited: false,
++      },
++    ],
++  ];
++
++  const usages = Array.isArray(body.modelUsages) ? body.modelUsages : [];
++  for (const entry of usages) {
++    if (!entry || typeof entry !== "object" || typeof entry.modelId !== "string" || !entry.modelId) continue;
++    const share = clampPercent(entry.usedPercentage);
++    if (share <= 0) continue;
++    const modelUsed = round1((totalUsed * share) / 100);
++    const modelRemaining = round1(Math.max(0, TOTAL - modelUsed));
++    rows.push([
++      entry.modelId,
++      {
++        name: modelNames.get(entry.modelId) || entry.modelId,
++        used: modelUsed,
++        total: TOTAL,
++        remaining: modelRemaining,
++        remainingPercentage: modelRemaining,
++        resetAt,
++        unlimited: false,
++      },
++    ]);
++  }
++
++  return rows;
++}
++
+ /** One quota row per quotaItems entry; non-token buckets keep their type in the key. */
+ function quotaRows(model, body) {
+   const items = Array.isArray(body?.quotaItems) ? body.quotaItems : [];
+   return items
+     .filter((item) => item && typeof item === "object")
+     .map((item) => {
+-      const remaining = clampPercent(item.remainingPercentage);
++      const remaining = round1(clampPercent(item.remainingPercentage));
+       const type = typeof item.type === "string" ? item.type.toLowerCase() : "";
+       const named = type && type !== "tokens";
+       return [
+         named ? `${model.id}:${type}` : model.id,
+         {
+           name: named ? `${model.name} (${type})` : model.name,
+-          used: TOTAL - remaining,
++          used: round1(TOTAL - remaining),
+           total: TOTAL,
+           remaining,
+           remainingPercentage: remaining,
+@@ -48,15 +109,59 @@ function quotaRows(model, body) {
+     });
+ }
+ 
++function authErrorResult(status) {
++  if (status === 401) {
++    return { plan: PLAN, message: "Google AI Ultra authentication failed. Reconnect the account." };
++  }
++  if (status === 403) {
++    return { plan: PLAN, message: "This Google account doesn't have an eligible Google AI Ultra plan." };
++  }
++  return null;
++}
++
+ export async function getGoogleAiPlanUsage(accessToken, proxyOptions = null) {
+   if (!accessToken) {
+     return { plan: PLAN, message: "Google AI Ultra access token not available." };
+   }
+ 
+-  const quotaBaseUrl = U(PROVIDER).quotaBaseUrl;
++  const usageConfig = U(PROVIDER);
++  const quotaUrl = usageConfig.quotaUrl || DEFAULT_QUOTA_URL;
++  const quotaBaseUrl = usageConfig.quotaBaseUrl;
+   const models = getModelsByProviderId(PROVIDER);
++  const headers = {
++    Accept: "application/json",
++    Authorization: `Bearer ${accessToken}`,
++    "User-Agent": GOOGLE_AI_PLAN_USER_AGENT,
++  };
++
++  let accountStatus = 0;
++  try {
++    const response = await fetchWithTimeout(
++      quotaUrl,
++      { method: "GET", headers },
++      REQUEST_TIMEOUT_MS,
++      proxyOptions,
++    );
++    if (response.ok) {
++      const body = await response.json().catch(() => null);
++      if (hasAccountQuotaPayload(body)) {
++        return { plan: PLAN, quotas: Object.fromEntries(accountQuotaRows(body, models)) };
++      }
++    } else {
++      accountStatus = response.status;
++      const authErr = authErrorResult(accountStatus);
++      if (authErr) return authErr;
++    }
++  } catch {
++    // Fall through to legacy per-model probe on transport error
++  }
++
++  // Only fall back to legacy per-model endpoint on empty 200, 404, or transport failure
++  if (accountStatus !== 0 && accountStatus !== 404) {
++    return { plan: PLAN, message: `Google AI Ultra quota error (${accountStatus}).` };
++  }
+   if (!quotaBaseUrl || models.length === 0) {
+-    return { plan: PLAN, message: "Google AI Ultra quota endpoint is not configured." };
++    return { plan: PLAN, message: "Google AI Ultra returned no quota data." };
+   }
+ 
+   const results = await Promise.all(
+@@ -64,14 +169,7 @@ export async function getGoogleAiPlanUsage(accessToken, proxyOptions = null) {
+       try {
+         const response = await fetchWithTimeout(
+           `${quotaBaseUrl}/${encodeURIComponent(model.id)}${QUOTA_METHOD}`,
+-          {
+-            method: "GET",
+-            headers: {
+-              Accept: "application/json",
+-              Authorization: `Bearer ${accessToken}`,
+-              "User-Agent": GOOGLE_AI_PLAN_USER_AGENT,
+-            },
+-          },
++          { method: "GET", headers },
+           REQUEST_TIMEOUT_MS,
+           proxyOptions,
+         );
+@@ -90,11 +188,11 @@ export async function getGoogleAiPlanUsage(accessToken, proxyOptions = null) {
+   }
+ 
+   if (results.some((result) => result.status === 401)) {
+-    return { plan: PLAN, message: "Google AI Ultra authentication failed. Reconnect the account." };
++    return authErrorResult(401);
+   }
+   const failed = results.find((result) => result.status !== 0);
+   if (failed?.status === 403) {
+-    return { plan: PLAN, message: "This Google account doesn't have an eligible Google AI Ultra plan." };
++    return authErrorResult(403);
+   }
+   return {
+     plan: PLAN,
+diff --git a/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js b/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js
+index 38595342..67e57dd1 100644
+--- a/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js
++++ b/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js
+@@ -889,6 +889,23 @@ export function parseQuotaData(provider, data) {
+         }
+         break;
+ 
++      case "google-ai-plan":
++        // Preserve account allowance first, followed by per-model usage shares.
++        if (data.quotas) {
++          Object.entries(data.quotas).forEach(([name, quota]) => {
++            normalizedQuotas.push({
++              name: quota.name || name,
++              used: quota.used || 0,
++              total: quota.total || 0,
++              remaining: quota.remaining,
++              remainingPercentage: quota.remainingPercentage,
++              resetAt: quota.resetAt || null,
++              unlimited: quota.unlimited,
++            });
++          });
++        }
++        return normalizedQuotas;
++
+       default:
+         // Generic fallback for unknown providers
+         if (data.quotas) {
+@@ -898,6 +915,7 @@ export function parseQuotaData(provider, data) {
+               used: quota.used || 0,
+               total: quota.total || 0,
+               percentage: quota.percentage,
++              ...(quota.remainingPercentage !== undefined ? { remainingPercentage: quota.remainingPercentage } : {}),
+               unit: quota.unit || null,
+               colorPercentage: quota.colorPercentage,
+               percentageIsUsed: quota.percentageIsUsed === true,
+diff --git a/tests/unit/google-ai-plan-usage.test.js b/tests/unit/google-ai-plan-usage.test.js
+new file mode 100644
+index 00000000..7b4d69db
+--- /dev/null
++++ b/tests/unit/google-ai-plan-usage.test.js
+@@ -0,0 +1,163 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({
++  proxyAwareFetch: vi.fn(),
++}));
++
++vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
++  proxyAwareFetch: mocks.proxyAwareFetch,
++}));
++
++const { getGoogleAiPlanUsage } = await import("../../open-sse/services/usage/google-ai-plan.js");
++const { parseQuotaData, getQuotaAvailability } = await import(
++  "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js"
++);
++
++function jsonResponse(body, status = 200) {
++  return new Response(JSON.stringify(body), {
++    status,
++    headers: { "Content-Type": "application/json" },
++  });
++}
++
++describe("getGoogleAiPlanUsage", () => {
++  beforeEach(() => vi.clearAllMocks());
++
++  it("reads account-level remainingPercentage and per-model usage contribution", async () => {
++    mocks.proxyAwareFetch.mockResolvedValueOnce(jsonResponse({
++      remainingPercentage: 70.6,
++      resetTime: "2027-01-01T08:00:00Z",
++      modelUsages: [
++        { modelId: "gemini-3.5-flash-lite" },
++        { modelId: "gemini-4-carbon", usedPercentage: 81.1 },
++        { modelId: "gemini-4-neon", usedPercentage: 11.1 },
++        { modelId: "gemini-helium", usedPercentage: 7.8 },
++      ],
++    }));
++
++    const result = await getGoogleAiPlanUsage("ya29.test");
++
++    expect(mocks.proxyAwareFetch).toHaveBeenCalledTimes(1);
++    expect(mocks.proxyAwareFetch).toHaveBeenCalledWith(
++      "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota",
++      expect.objectContaining({
++        method: "GET",
++        headers: expect.objectContaining({
++          Accept: "application/json",
++          Authorization: "Bearer ya29.test",
++          "User-Agent": "opencode/2.5.1",
++        }),
++      }),
++      null,
++    );
++    expect(result.plan).toBe("Google AI Ultra");
++    expect(result.quotas.allowance).toEqual({
++      name: "Plan Allowance",
++      used: 29.4,
++      total: 100,
++      remaining: 70.6,
++      remainingPercentage: 70.6,
++      resetAt: "2027-01-01T08:00:00.000Z",
++      unlimited: false,
++    });
++    expect(result.quotas["gemini-3.5-flash-lite"]).toBeUndefined();
++    expect(result.quotas["gemini-4-carbon"]).toMatchObject({
++      name: "Gemini 4 Carbon",
++      used: 23.8,
++      total: 100,
++      remaining: 76.2,
++    });
++    expect(result.quotas["gemini-4-neon"]).toMatchObject({
++      name: "Gemini 4 Neon",
++      used: 3.3,
++      total: 100,
++      remaining: 96.7,
++    });
++    expect(result.quotas["gemini-helium"]).toMatchObject({
++      name: "gemini-helium",
++      used: 2.3,
++      total: 100,
++      remaining: 97.7,
++    });
++
++    const parsed = parseQuotaData("google-ai-plan", result);
++    expect(parsed[0].name).toBe("Plan Allowance");
++    expect(getQuotaAvailability(parsed)).toBe("available");
++  });
++
++  it("does not mark a 100%-remaining account depleted when modelUsages share is 100%", async () => {
++    mocks.proxyAwareFetch.mockResolvedValueOnce(jsonResponse({
++      remainingPercentage: 100,
++      resetTime: "2027-01-01T08:00:00Z",
++      modelUsages: [{ modelId: "gemini-3.5-flash-lite", usedPercentage: 100 }],
++    }));
++
++    const result = await getGoogleAiPlanUsage("ya29.test");
++    expect(result.quotas.allowance).toMatchObject({ used: 0, remaining: 100 });
++    expect(result.quotas["gemini-3.5-flash-lite"]).toMatchObject({ used: 0, remaining: 100 });
++    expect(getQuotaAvailability(parseQuotaData("google-ai-plan", result))).toBe("available");
++  });
++
++  it("treats proto3-omitted remainingPercentage with resetTime as 0% left", async () => {
++    mocks.proxyAwareFetch.mockResolvedValueOnce(jsonResponse({
++      resetTime: "2027-01-01T08:00:00Z",
++    }));
++
++    const result = await getGoogleAiPlanUsage("ya29.test");
++    expect(result.quotas.allowance).toMatchObject({
++      used: 100,
++      total: 100,
++      remaining: 0,
++      remainingPercentage: 0,
++      resetAt: "2027-01-01T08:00:00.000Z",
++    });
++    expect(getQuotaAvailability(parseQuotaData("google-ai-plan", result))).toBe("depleted");
++  });
++
++  it("falls back to legacy per-model quotaItems when account endpoint returns empty object", async () => {
++    mocks.proxyAwareFetch
++      .mockResolvedValueOnce(jsonResponse({}))
++      .mockImplementation(async (url) => {
++        if (url.includes("/gemini-4-carbon:getUsagePerUserQuota")) {
++          return jsonResponse({
++            quotaItems: [{ type: "tokens", resetTime: "2027-01-01T08:00:00Z", remainingPercentage: 55.5 }],
++          });
++        }
++        return jsonResponse({});
++      });
++
++    const result = await getGoogleAiPlanUsage("ya29.test");
++    expect(result.quotas["gemini-4-carbon"]).toMatchObject({
++      name: "Gemini 4 Carbon",
++      used: 44.5,
++      remaining: 55.5,
++      remainingPercentage: 55.5,
++    });
++  });
++
++  it("falls back to legacy per-model endpoint on 404", async () => {
++    mocks.proxyAwareFetch
++      .mockResolvedValueOnce(jsonResponse({ error: { code: 404 } }, 404))
++      .mockResolvedValue(jsonResponse({}));
++
++    const result = await getGoogleAiPlanUsage("ya29.test");
++    expect(result).toEqual({
++      plan: "Google AI Ultra",
++      message: "Google AI Ultra returned no quota data.",
++    });
++  });
++
++  it("reports 401 and 403 cleanly", async () => {
++    mocks.proxyAwareFetch.mockResolvedValueOnce(jsonResponse({}, 401));
++    expect(await getGoogleAiPlanUsage("expired")).toEqual({
++      plan: "Google AI Ultra",
++      message: "Google AI Ultra authentication failed. Reconnect the account.",
++    });
++
++    mocks.proxyAwareFetch.mockResolvedValueOnce(jsonResponse({}, 403));
++    expect(await getGoogleAiPlanUsage("ineligible")).toEqual({
++      plan: "Google AI Ultra",
++      message: "This Google account doesn't have an eligible Google AI Ultra plan.",
++    });
++  });
++});
+-- 
+2.55.0
+

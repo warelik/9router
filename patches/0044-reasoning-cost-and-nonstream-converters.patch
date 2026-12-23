@@ -1,0 +1,338 @@
+From 645eb2016aa74236d702361d565999e88ac83b58 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Wed, 23 Dec 2026 18:51:43 +0000
+Subject: [PATCH 44/45] Keep reasoning accounting accurate and align non-stream
+ Responses converters
+
+---
+ .../handlers/chatCore/nonStreamingHandler.js  |   4 +-
+ .../handlers/chatCore/sseToJsonHandler.js     |  34 ++++-
+ .../response/openai-to-antigravity.js         |   8 +-
+ open-sse/utils/stream.js                      |  18 ++-
+ .../responses-terminal-accounting.test.js     | 118 +++++++++++++++++-
+ 5 files changed, 166 insertions(+), 16 deletions(-)
+
+diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
+index 0c65ca61..ddd91f7b 100644
+--- a/open-sse/handlers/chatCore/nonStreamingHandler.js
++++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
+@@ -106,9 +106,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
+     [turnScope, sessionId, serverPartsSessionId] = [toolNameMap, turnScope, sessionId];
+     toolNameMap = null;
+   }
+-  const grouped = toolNameMap instanceof Map && toolNameMap.size > 0;
+-  if (sourceFormat === FORMATS.OPENAI_RESPONSES && (targetFormat === FORMATS.OPENAI || grouped
+-      || targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.ANTIGRAVITY)) {
++  if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
+     const chat = translateNonStreamingResponse(responseBody, targetFormat, FORMATS.OPENAI, null, toolNameMap,
+       turnScope, sessionId, serverPartsSessionId);
+     return openAICompletionToResponses(chat, customToolNames, toolNameMap);
+diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
+index 0be2a1cd..0e52459c 100644
+--- a/open-sse/handlers/chatCore/sseToJsonHandler.js
++++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
+@@ -9,7 +9,7 @@ import { FORMATS } from "../../translator/formats.js";
+ import { openAICompletionToClaudeMessage } from "../../translator/concerns/claudeMessage.js";
+ import { PROVIDERS } from "../../config/providers.js";
+ import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
+-import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS } from "../../translator/schema/index.js";
++import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS, OPENAI_FINISH } from "../../translator/schema/index.js";
+ import { responsesToolCalls } from "../../translator/index.js";
+ import { extractReasoningText } from "../../translator/concerns/reasoning.js";
+ import { canonicalizeUsage } from "../../utils/usageTracking.js";
+@@ -71,19 +71,25 @@ function chatCompletionToResponses(responseBody, customToolNames, toolNameMap) {
+   output.push(...responsesToolCalls(message.tool_calls, customToolNames, toolNameMap));
+ 
+   const usage = responseBody.usage || {};
++  const incompleteReason = choice.finish_reason === OPENAI_FINISH.LENGTH ? "max_output_tokens"
++    : choice.finish_reason === OPENAI_FINISH.CONTENT_FILTER ? "content_filter" : null;
++  const status = incompleteReason ? RESPONSES_STATUS.INCOMPLETE : RESPONSES_STATUS.COMPLETED;
+   return {
+     id: `resp_${responseBody.id || ""}`.replace(/^resp_chatcmpl-/, "resp_"),
+     object: "response",
+     created_at: responseBody.created || Math.floor(Date.now() / 1000),
+     model: responseBody.model || "unknown",
+-    status: "completed",
++    status,
+     background: false,
+     error: null,
++    ...(incompleteReason ? { incomplete_details: { reason: incompleteReason } } : {}),
+     output,
+     usage: {
+       input_tokens: usage.prompt_tokens || usage.input_tokens || 0,
+       output_tokens: usage.completion_tokens || usage.output_tokens || 0,
+       total_tokens: usage.total_tokens || (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
++      ...(usage.prompt_tokens_details ? { input_tokens_details: usage.prompt_tokens_details } : {}),
++      ...(usage.completion_tokens_details ? { output_tokens_details: usage.completion_tokens_details } : {}),
+     },
+   };
+ }
+@@ -260,10 +266,17 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+       const hasToolCalls = toolCalls.length > 0;
+ 
+       if (sourceFormat === FORMATS.ANTIGRAVITY || sourceFormat === FORMATS.GEMINI || sourceFormat === FORMATS.GEMINI_CLI) {
++        const reasoningTokens = usage.reasoning_tokens || 0;
++        const candidatesTokens = reasoningTokens > 0 ? Math.max(0, outTokens - reasoningTokens) : outTokens;
+         finalResp = {
+           response: {
+             candidates: [{ content: { role: "model", parts: [{ text: textContent || "" }] }, finishReason: "STOP", index: 0 }],
+-            usageMetadata: { promptTokenCount: inTokens, candidatesTokenCount: outTokens, totalTokenCount: inTokens + outTokens },
++            usageMetadata: {
++              promptTokenCount: inTokens,
++              candidatesTokenCount: candidatesTokens,
++              totalTokenCount: inTokens + outTokens,
++              ...(reasoningTokens > 0 ? { thoughtsTokenCount: reasoningTokens } : {}),
++            },
+             modelVersion: model,
+             responseId: jsonResponse.id || `resp_${Date.now()}`
+           }
+@@ -272,7 +285,20 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+         const message = { role: "assistant", content: textContent || (hasToolCalls ? null : "") };
+         if (hasToolCalls) message.tool_calls = toolCalls;
+         const responseDone = jsonResponse.status === RESPONSES_STATUS.COMPLETED;
+-        const finishReason = hasToolCalls ? "tool_calls" : (responseDone ? "stop" : (jsonResponse.status || "stop"));
++        const incompleteReason = jsonResponse.status === RESPONSES_STATUS.INCOMPLETE
++          ? jsonResponse.incomplete_details?.reason
++          : null;
++        const finishReason = hasToolCalls
++          ? "tool_calls"
++          : responseDone
++            ? "stop"
++            : jsonResponse.status === RESPONSES_STATUS.INCOMPLETE
++              ? (incompleteReason === "max_output_tokens"
++                ? OPENAI_FINISH.LENGTH
++                : incompleteReason === "content_filter"
++                  ? OPENAI_FINISH.CONTENT_FILTER
++                  : OPENAI_FINISH.STOP)
++              : (jsonResponse.status || "stop");
+         finalResp = {
+           id: jsonResponse.id || `chatcmpl-${Date.now()}`,
+           object: "chat.completion",
+diff --git a/open-sse/translator/response/openai-to-antigravity.js b/open-sse/translator/response/openai-to-antigravity.js
+index a9e11c27..0e0f91b9 100644
+--- a/open-sse/translator/response/openai-to-antigravity.js
++++ b/open-sse/translator/response/openai-to-antigravity.js
+@@ -109,13 +109,15 @@ export function openaiToAntigravityResponse(chunk, state) {
+   // Usage metadata
+   const usage = chunk.usage || state._usage;
+   if (usage) {
++    const reasoning = usage.completion_tokens_details?.reasoning_tokens || 0;
++    const completion = usage.completion_tokens || 0;
+     response.usageMetadata = {
+       promptTokenCount: usage.prompt_tokens || 0,
+-      candidatesTokenCount: usage.completion_tokens || 0,
++      candidatesTokenCount: reasoning > 0 ? Math.max(0, completion - reasoning) : completion,
+       totalTokenCount: usage.total_tokens || 0
+     };
+-    if (usage.completion_tokens_details?.reasoning_tokens) {
+-      response.usageMetadata.thoughtsTokenCount = usage.completion_tokens_details.reasoning_tokens;
++    if (reasoning > 0) {
++      response.usageMetadata.thoughtsTokenCount = reasoning;
+     }
+     if (usage.prompt_tokens_details?.cached_tokens) {
+       response.usageMetadata.cachedContentTokenCount = usage.prompt_tokens_details.cached_tokens;
+diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
+index a4202109..307fc2cd 100644
+--- a/open-sse/utils/stream.js
++++ b/open-sse/utils/stream.js
+@@ -185,6 +185,7 @@ export function createSSEStream(options = {}) {
+   let realResponsesTerminal = false;
+   let responsesTrace = null;
+   let observedResponsesUsage;
++  let rawUsage = null;
+   let responsesFailure = null;
+   let responsesIncomplete = false;
+   let passthroughEventOpen = false;
+@@ -223,6 +224,7 @@ export function createSSEStream(options = {}) {
+     const extracted = extractUsage(parsed);
+     if (extracted) {
+       usage = mergeUsage(usage, extracted);
++      rawUsage = mergeUsage(rawUsage, extracted);
+       if (state) state.usage = mergeUsage(state.usage, extracted);
+     }
+     const response = parsed.response || parsed;
+@@ -341,7 +343,11 @@ export function createSSEStream(options = {}) {
+     onTerminal?.();
+ 
+     const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
+-    let finalUsage = isPassthrough ? usage : state?.usage;
++    // Prefer upstream-extracted usage over state.usage, which translators may
++    // rewrite into the client wire shape (inclusive Gemini completion or Claude
++    // without reasoning_tokens). Fall back to state.usage for translators like
++    // Kiro that emit usage only inside the response translator.
++    let finalUsage = isPassthrough ? usage : (hasValidUsage(rawUsage) ? rawUsage : state?.usage);
+     const observesNativeGemini = nativeGeminiPassthrough || observeNativeGeminiTransform || transformNativeGeminiJson;
+     const nativeFailure = observesNativeGemini
+       ? nativeGeminiError || interruption || (
+@@ -788,7 +794,10 @@ export function createSSEStream(options = {}) {
+ 
+         // Extract usage
+         const extracted = extractUsage(parsed);
+-        if (extracted) state.usage = mergeUsage(state.usage, extracted); // Keep original usage for logging
++        if (extracted) {
++          rawUsage = mergeUsage(rawUsage, extracted);
++          state.usage = mergeUsage(state.usage, extracted); // Keep original usage for logging
++        }
+ 
+         // Responses same-format passthrough: re-emit with original event framing
+         if (keepsOpenAIResponsesFormat && openAIResponsesEventName) {
+@@ -1061,7 +1070,10 @@ export function createSSEStream(options = {}) {
+             // Same accumulation the transform loop does, so finalizeStream() can
+             // log a tail chunk's tokens instead of falling back to null.
+             const extracted = extractUsage(parsed);
+-            if (extracted) state.usage = mergeUsage(state.usage, extracted);
++            if (extracted) {
++              rawUsage = mergeUsage(rawUsage, extracted);
++              state.usage = mergeUsage(state.usage, extracted);
++            }
+ 
+             const eventName = observesResponses ? getOpenAIResponsesEventName(currentOpenAIResponsesEvent, parsed) : null;
+             if (observesResponses) trackResponsesEvent(eventName, parsed);
+diff --git a/tests/unit/responses-terminal-accounting.test.js b/tests/unit/responses-terminal-accounting.test.js
+index cf01ada7..ef4e9e22 100644
+--- a/tests/unit/responses-terminal-accounting.test.js
++++ b/tests/unit/responses-terminal-accounting.test.js
+@@ -1,11 +1,13 @@
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { buildOnStreamComplete, handleStreamingResponse } from "../../open-sse/handlers/chatCore/streamingHandler.js";
+ import { handleForcedSSEToJson } from "../../open-sse/handlers/chatCore/sseToJsonHandler.js";
+-import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
++import { handleNonStreamingResponse, translateNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
+ import { saveUsageStats } from "../../open-sse/handlers/chatCore/requestDetail.js";
+ import { calculateCostFromTokens } from "../../open-sse/providers/pricing.js";
+ import { handleComboChat, requestScopedResponse } from "../../open-sse/services/combo.js";
+ import { createStreamController } from "../../open-sse/utils/streamHandler.js";
++import { createSSETransformStreamWithLogger } from "../../open-sse/utils/stream.js";
++import { openaiToAntigravityResponse } from "../../open-sse/translator/response/openai-to-antigravity.js";
+ import { FORMATS } from "../../open-sse/translator/formats.js";
+ import { appendRequestLog, saveRequestDetail, saveRequestUsage } from "@/lib/usageDb.js";
+ 
+@@ -165,9 +167,9 @@ describe.each([
+   });
+ });
+ 
+-function nonStreamingContext(providerResponse, sourceFormat = FORMATS.OPENAI_RESPONSES) {
++function nonStreamingContext(providerResponse, sourceFormat = FORMATS.OPENAI_RESPONSES, targetFormat = FORMATS.OPENAI_RESPONSES) {
+   return {
+-    provider: "codex", model: "test", providerResponse, sourceFormat, targetFormat: FORMATS.OPENAI_RESPONSES,
++    provider: targetFormat === FORMATS.OPENAI ? "openai" : "codex", model: "test", providerResponse, sourceFormat, targetFormat,
+     stream: false, body: { input: [] }, requestStartTime: Date.now(),
+     onRequestSuccess: vi.fn(), trackDone: vi.fn(), appendLog: vi.fn(),
+     log: { line: vi.fn() },
+@@ -297,3 +299,113 @@ describe("non-streaming Responses terminal accounting", () => {
+     await expect(result.response.json()).resolves.toEqual(incomplete);
+   });
+ });
++
++describe("cross-format reasoning cost and non-stream converters", () => {
++  async function runTranslated(targetFormat, sourceFormat, sseText) {
++    const onStreamComplete = buildOnStreamComplete({
++      targetFormat, provider: "test", model: "test", log: { line: vi.fn(), errorLine: vi.fn() },
++      requestStartTime: Date.now(), body: {}, stream: true,
++    }).onStreamComplete;
++    const input = new ReadableStream({
++      start(controller) {
++        controller.enqueue(encoder.encode(sseText));
++        controller.close();
++      },
++    });
++    const reader = input.pipeThrough(
++      createSSETransformStreamWithLogger(targetFormat, sourceFormat, "test", null, null, "test", null, {}, onStreamComplete),
++    ).getReader();
++    while (!(await reader.read()).done) { /* drain */ }
++    await new Promise(resolve => setImmediate(resolve));
++  }
++
++  it.each([FORMATS.OPENAI, FORMATS.OPENAI_RESPONSES])("does not double-count Gemini thoughts when translating to %s", async (sourceFormat) => {
++    const chunk = {
++      candidates: [{ index: 0, content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
++      usageMetadata: { promptTokenCount: 20, cachedContentTokenCount: 12, candidatesTokenCount: 8, thoughtsTokenCount: 3, totalTokenCount: 31 },
++    };
++    await runTranslated(FORMATS.GEMINI, sourceFormat, `data: ${JSON.stringify(chunk)}\n\n`);
++    expect(saveRequestUsage).toHaveBeenCalledOnce();
++    const { tokens } = saveRequestUsage.mock.calls[0][0];
++    expect(tokens).toMatchObject({ prompt_tokens: 20, cached_tokens: 12, completion_tokens: 8, reasoning_tokens: 3, total_tokens: 31 });
++    expect(calculateCostFromTokens(tokens, { input: 2, cached: 1, output: 5, reasoning: 9 })).toBeCloseTo(95 / 1e6, 12);
++  });
++
++  it("retains reasoning tokens when translating Responses SSE to Claude", async () => {
++    const frames = [
++      event("response.output_text.delta", { type: "response.output_text.delta", delta: "ok" }),
++      event("response.completed", {
++        type: "response.completed",
++        response: {
++          id: "r", status: "completed",
++          usage: { input_tokens: 20, output_tokens: 8, total_tokens: 28, output_tokens_details: { reasoning_tokens: 3 } },
++        },
++      }),
++    ].join("");
++    await runTranslated(FORMATS.OPENAI_RESPONSES, FORMATS.CLAUDE, frames);
++    expect(saveRequestUsage).toHaveBeenCalledOnce();
++    const { tokens } = saveRequestUsage.mock.calls[0][0];
++    expect(tokens).toMatchObject({ prompt_tokens: 20, completion_tokens: 8, reasoning_tokens: 3, reasoning_in_completion: true });
++    expect(calculateCostFromTokens(tokens, { input: 2, output: 5, reasoning: 9 })).toBeCloseTo(92 / 1e6, 12);
++  });
++
++  it("wraps true non-stream Responses replies from Claude and Ollama as object:response", () => {
++    const claudeResp = translateNonStreamingResponse(
++      { id: "msg_1", model: "claude-test", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 5, output_tokens: 2 } },
++      FORMATS.CLAUDE, FORMATS.OPENAI_RESPONSES,
++    );
++    expect(claudeResp).toMatchObject({ object: "response", status: "completed", output: [{ type: "message", role: "assistant" }] });
++
++    const ollamaResp = translateNonStreamingResponse(
++      { model: "llama", message: { role: "assistant", content: "ok" }, done: true, done_reason: "stop", prompt_eval_count: 5, eval_count: 2 },
++      FORMATS.OLLAMA, FORMATS.OPENAI_RESPONSES,
++    );
++    expect(ollamaResp).toMatchObject({ object: "response", status: "completed", output: [{ type: "message", role: "assistant" }] });
++  });
++
++  it("preserves truncation status and usage details in forced Chat SSE to Responses JSON", async () => {
++    const sse = [
++      `data: ${JSON.stringify({ id: "c1", model: "gpt", choices: [{ index: 0, delta: { role: "assistant", content: "part" } }] })}\n\n`,
++      `data: ${JSON.stringify({ id: "c1", model: "gpt", choices: [{ index: 0, delta: {}, finish_reason: "length" }], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28, prompt_tokens_details: { cached_tokens: 4 }, completion_tokens_details: { reasoning_tokens: 3 } } })}\n\n`,
++      "data: [DONE]\n\n",
++    ].join("");
++    const result = await handleForcedSSEToJson(nonStreamingContext(sseResponse(sse), FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI));
++    await expect(result.response.json()).resolves.toMatchObject({
++      object: "response",
++      status: "incomplete",
++      incomplete_details: { reason: "max_output_tokens" },
++      usage: {
++        input_tokens: 20, output_tokens: 8, total_tokens: 28,
++        input_tokens_details: { cached_tokens: 4 },
++        output_tokens_details: { reasoning_tokens: 3 },
++      },
++    });
++  });
++
++  it("maps Responses incomplete reasons to OpenAI finish_reason and Gemini thoughtsTokenCount", async () => {
++    const incomplete = {
++      id: "r1", object: "response", created_at: 1, model: "gpt", status: "incomplete",
++      incomplete_details: { reason: "max_output_tokens" },
++      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "partial" }] }],
++      usage: { input_tokens: 20, output_tokens: 8, total_tokens: 28, output_tokens_details: { reasoning_tokens: 3 } },
++    };
++    const sse = event("response.incomplete", { response: incomplete });
++    const chat = await handleForcedSSEToJson(nonStreamingContext(sseResponse(sse), FORMATS.OPENAI));
++    await expect(chat.response.json()).resolves.toMatchObject({
++      choices: [{ finish_reason: "length" }],
++    });
++
++    const gemini = await handleForcedSSEToJson(nonStreamingContext(sseResponse(sse), FORMATS.GEMINI));
++    await expect(gemini.response.json()).resolves.toMatchObject({
++      response: { usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5, thoughtsTokenCount: 3, totalTokenCount: 28 } },
++    });
++
++    const ag = openaiToAntigravityResponse(
++      { choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28, completion_tokens_details: { reasoning_tokens: 3 } } },
++      { _modelVersion: "m", _responseId: "id" },
++    );
++    expect(ag.response.usageMetadata).toEqual({
++      promptTokenCount: 20, candidatesTokenCount: 5, thoughtsTokenCount: 3, totalTokenCount: 28,
++    });
++  });
++});
+-- 
+2.55.0
+

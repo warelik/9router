@@ -1,0 +1,403 @@
+From dd6930db13760b1efe111c104918a1ea9e017a0a Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Wed, 23 Dec 2026 18:51:09 +0000
+Subject: [PATCH 43/45] Propagate Plan stream errors, flush prior chunks, and
+ honor alt=json
+
+---
+ open-sse/executors/google-ai-plan.js     | 97 +++++++++++++++++++++++-
+ open-sse/utils/stream.js                 | 79 ++++++++++++++-----
+ open-sse/utils/streamHelpers.js          |  9 +++
+ tests/unit/google-ai-plan-native.test.js | 94 +++++++++++++++++++++++
+ 4 files changed, 256 insertions(+), 23 deletions(-)
+
+diff --git a/open-sse/executors/google-ai-plan.js b/open-sse/executors/google-ai-plan.js
+index 57100657..e4446503 100644
+--- a/open-sse/executors/google-ai-plan.js
++++ b/open-sse/executors/google-ai-plan.js
+@@ -545,16 +545,103 @@ async function toGeminiSseResponse(response, model) {
+             return;
+           }
+           const chunks = folder.push(value);
++          // Flush any chunks emitted before a later step triggered folder.error.
++          for (const chunk of chunks) controller.enqueue(encode(chunk));
+           if (folder.error) {
+             controller.enqueue(encode({ error: { ...folder.error, code: errorStatus(folder.error) } }));
+             controller.close();
+             await events.return?.();
+             return;
+           }
+-          if (chunks.length > 0) {
+-            for (const chunk of chunks) controller.enqueue(encode(chunk));
++          if (chunks.length > 0) return;
++        }
++      } catch (err) {
++        controller.error(err);
++        await events.return?.();
++      }
++    },
++    async cancel() {
++      await events.return?.();
++    },
++  });
++  return new Response(stream, { status: 200, headers: SSE_HEADERS });
++}
++
++function wantsNativeJsonArray(opts) {
++  if (opts?.stream === false || opts?.credentials?.nativeGeminiPassthrough !== true) return false;
++  const query = opts.credentials?.nativeGeminiRequest?.query;
++  if (!query) return false;
++  const params = query instanceof URLSearchParams ? query : new URLSearchParams(query);
++  const alt = params.get("alt");
++  return typeof alt === "string" && alt.toLowerCase() === "json";
++}
++
++// Stream a valid JSON array ([{...},{...}]) for native Gemini alt=json requests
++async function toGeminiJsonArrayResponse(response, model) {
++  const folder = new InteractionsToGemini(model);
++  const events = readSseEvents(response.body);
++  const head = [];
++  let pendingNext = null;
++  const deadline = Date.now() + HEAD_BUFFER_MAX_MS;
++  while (head.length === 0 && !folder.completed) {
++    pendingNext = pendingNext || events.next();
++    const remaining = deadline - Date.now();
++    let timer;
++    const timedOut = Symbol("timeout");
++    const result = remaining > 0
++      ? await Promise.race([pendingNext, new Promise((resolve) => { timer = setTimeout(() => resolve(timedOut), remaining); })])
++      : timedOut;
++    clearTimeout(timer);
++    if (result === timedOut) break;
++    pendingNext = null;
++    if (result.done) return errorResponse({ code: 502, message: "Google AI plan stream ended before the interaction completed" });
++    head.push(...folder.push(result.value));
++    if (folder.error) {
++      await events.return?.();
++      return errorResponse(folder.error);
++    }
++  }
++
++  const encoder = new TextEncoder();
++  let started = false;
++  let emitted = 0;
++  const encodeItem = (chunk) => {
++    const prefix = started ? (emitted > 0 ? "," : "") : (started = true, "[");
++    emitted++;
++    return encoder.encode(`${prefix}${JSON.stringify(chunk)}`);
++  };
++  const stream = new ReadableStream({
++    start(controller) {
++      if (head.length > 0) {
++        for (const chunk of head) controller.enqueue(encodeItem(chunk));
++      }
++    },
++    async pull(controller) {
++      try {
++        while (true) {
++          if (folder.completed) {
++            controller.enqueue(encoder.encode(started ? "]" : "[]"));
++            controller.close();
++            await events.return?.();
++            return;
++          }
++          const next = pendingNext || events.next();
++          pendingNext = null;
++          const { value, done } = await next;
++          if (done) {
++            controller.error(new Error("Google AI plan stream ended before the interaction completed"));
++            return;
++          }
++          const chunks = folder.push(value);
++          for (const chunk of chunks) controller.enqueue(encodeItem(chunk));
++          if (folder.error) {
++            controller.enqueue(encodeItem({ error: { ...folder.error, code: errorStatus(folder.error) } }));
++            controller.enqueue(encoder.encode("]"));
++            controller.close();
++            await events.return?.();
+             return;
+           }
++          if (chunks.length > 0) return;
+         }
+       } catch (err) {
+         controller.error(err);
+@@ -565,7 +652,7 @@ async function toGeminiSseResponse(response, model) {
+       await events.return?.();
+     },
+   });
+-  return new Response(stream, { status: 200, headers: SSE_HEADERS });
++  return new Response(stream, { status: 200, headers: { "Content-Type": "application/json" } });
+ }
+ 
+ function retryDelayMs(error, headers) {
+@@ -642,7 +729,9 @@ export class GoogleAiPlanExecutor extends BaseExecutor {
+     }
+     result.response = opts.stream === false
+       ? await toGeminiJsonResponse(result.response, opts.model)
+-      : await toGeminiSseResponse(result.response, opts.model);
++      : wantsNativeJsonArray(opts)
++        ? await toGeminiJsonArrayResponse(result.response, opts.model)
++        : await toGeminiSseResponse(result.response, opts.model);
+     return result;
+   }
+ 
+diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
+index 0f8dadee..a4202109 100644
+--- a/open-sse/utils/stream.js
++++ b/open-sse/utils/stream.js
+@@ -204,6 +204,7 @@ export function createSSEStream(options = {}) {
+   let nativeGeminiSuccessReported = false;
+   let nativeGeminiData = [];
+   let nativeGeminiJson = "";
++  let translatedStreamFailure = null;
+ 
+   const nativeGeminiHasIncompleteCandidate = () =>
+     observeNativeFinishReason && !nativeGeminiFailureSeen && (
+@@ -349,7 +350,7 @@ export function createSSEStream(options = {}) {
+           : null)
+       : null;
+     if (observesResponses && !openAIResponsesTerminalSeen) trackResponsesEvent(RESPONSES_EVENT.FAILED, null, true);
+-    const failure = nativeFailure || (observesResponses
++    const failure = nativeFailure || translatedStreamFailure || (observesResponses
+       ? (interruption && !realResponsesTerminal ? {
+         status: interruption.status, error: "responses_missing_terminal",
+         clientCancelled: interruption.clientCancelled, requestScoped: true,
+@@ -803,6 +804,28 @@ export function createSSEStream(options = {}) {
+ 
+         currentOpenAIResponsesEvent = null;
+ 
++        // Propagate mid-stream Gemini error objects on translated streams instead
++        // of letting geminiToOpenAIResponse drop them and close with a clean EOF/[DONE].
++        if (!observeNativeGeminiTransform && !nativeGeminiPassthrough && NATIVE_GEMINI_FORMATS.includes(targetFormat)) {
++          const geminiErr = parsed.error || parsed.response?.error;
++          if (geminiErr) {
++            const rawCode = Number(geminiErr.code);
++            const status = Number.isInteger(rawCode) && rawCode >= HTTP_STATUS.BAD_REQUEST && rawCode <= 599
++              ? rawCode : HTTP_STATUS.BAD_GATEWAY;
++            const message = typeof geminiErr.message === "string" ? geminiErr.message : "Upstream Gemini stream failed";
++            translatedStreamFailure = { status, error: message };
++            const failureBytes = buildStreamErrorBytes(status, message, sourceFormat);
++            reqLogger?.appendConvertedChunk?.(decoder.decode(failureBytes));
++            controller.enqueue(failureBytes);
++            streamDoneSent = true;
++            sseEmittedCount++;
++            onTerminal?.();
++            finalizeStream();
++            continue;
++          }
++        }
++        if (translatedStreamFailure) continue;
++
+         // Translate: targetFormat -> openai -> sourceFormat
+         const translated = translateResponse(targetFormat, sourceFormat, parsed, state);
+ 
+@@ -1042,30 +1065,48 @@ export function createSSEStream(options = {}) {
+ 
+             const eventName = observesResponses ? getOpenAIResponsesEventName(currentOpenAIResponsesEvent, parsed) : null;
+             if (observesResponses) trackResponsesEvent(eventName, parsed);
+-            const translated = eventName
+-              ? [{ event: eventName, data: restoreToolNames(parsed, state.toolNameMap) }]
+-              : translateResponse(targetFormat, sourceFormat, parsed, state);
+-
+-            if (translated?._openaiIntermediate) {
+-              for (const item of translated._openaiIntermediate) {
+-                const openaiOutput = formatSSE(item, FORMATS.OPENAI);
+-                reqLogger?.appendOpenAIChunk?.(openaiOutput);
++            const geminiErr = !observeNativeGeminiTransform && !nativeGeminiPassthrough && NATIVE_GEMINI_FORMATS.includes(targetFormat)
++              ? (parsed.error || parsed.response?.error)
++              : null;
++            if (geminiErr) {
++              if (!translatedStreamFailure) {
++                const rawCode = Number(geminiErr.code);
++                const status = Number.isInteger(rawCode) && rawCode >= HTTP_STATUS.BAD_REQUEST && rawCode <= 599
++                  ? rawCode : HTTP_STATUS.BAD_GATEWAY;
++                const message = typeof geminiErr.message === "string" ? geminiErr.message : "Upstream Gemini stream failed";
++                translatedStreamFailure = { status, error: message };
++                const failureBytes = buildStreamErrorBytes(status, message, sourceFormat);
++                reqLogger?.appendConvertedChunk?.(decoder.decode(failureBytes));
++                controller.enqueue(failureBytes);
++                streamDoneSent = true;
++                sseEmittedCount++;
++              }
++            } else if (!translatedStreamFailure) {
++              const translated = eventName
++                ? [{ event: eventName, data: restoreToolNames(parsed, state.toolNameMap) }]
++                : translateResponse(targetFormat, sourceFormat, parsed, state);
++
++              if (translated?._openaiIntermediate) {
++                for (const item of translated._openaiIntermediate) {
++                  const openaiOutput = formatSSE(item, FORMATS.OPENAI);
++                  reqLogger?.appendOpenAIChunk?.(openaiOutput);
++                }
+               }
+-            }
+ 
+-            if (translated?.length > 0) {
+-              for (const item of translated) {
+-                if (item === null || item === undefined) continue;
+-                const output = formatSSE(item, sourceFormat);
+-                reqLogger?.appendConvertedChunk?.(output);
+-                controller.enqueue(sharedEncoder.encode(output));
+-                sseEmittedCount++;
++              if (translated?.length > 0) {
++                for (const item of translated) {
++                  if (item === null || item === undefined) continue;
++                  const output = formatSSE(item, sourceFormat);
++                  reqLogger?.appendConvertedChunk?.(output);
++                  controller.enqueue(sharedEncoder.encode(output));
++                  sseEmittedCount++;
++                }
+               }
+             }
+           }
+         }
+ 
+-        const flushed = translateResponse(targetFormat, sourceFormat, null, state);
++        const flushed = translatedStreamFailure ? null : translateResponse(targetFormat, sourceFormat, null, state);
+ 
+         if (flushed?._openaiIntermediate) {
+           for (const item of flushed._openaiIntermediate) {
+@@ -1099,7 +1140,7 @@ export function createSSEStream(options = {}) {
+         // A translated stream for an OpenAI Chat client must end with the OpenAI sentinel: the
+         // upstream's own [DONE] is consumed above and Gemini/Claude streams have none. Nothing
+         // else in this mode emits it, so one is written here.
+-        if (sourceFormat === FORMATS.OPENAI && sseEmittedCount > 0) {
++        if (sourceFormat === FORMATS.OPENAI && sseEmittedCount > 0 && !streamDoneSent) {
+           const doneOutput = SSE_DONE;
+           reqLogger?.appendConvertedChunk?.(doneOutput);
+           controller.enqueue(sharedEncoder.encode(doneOutput));
+diff --git a/open-sse/utils/streamHelpers.js b/open-sse/utils/streamHelpers.js
+index dcd5b895..1421c70a 100644
+--- a/open-sse/utils/streamHelpers.js
++++ b/open-sse/utils/streamHelpers.js
+@@ -247,6 +247,15 @@ export function buildStreamErrorBytes(statusCode, message, clientFormat) {
+     return sharedEncoder.encode(formatSSE({ error: { code: statusCode, message: error.message } }, clientFormat));
+   }
+ 
++  if (clientFormat === FORMATS.OPENAI_RESPONSES) {
++    return sharedEncoder.encode(
++      formatSSE({
++        event: "response.failed",
++        data: { type: "response.failed", response: { status: "failed", error: { code: statusCode, message: error.message } } },
++      }, clientFormat) + SSE_DONE,
++    );
++  }
++
+   const sse = clientFormat === FORMATS.CLAUDE
+     ? formatSSE({ type: "error", error }, FORMATS.CLAUDE)
+     : formatSSE({ error }, clientFormat) + SSE_DONE;
+diff --git a/tests/unit/google-ai-plan-native.test.js b/tests/unit/google-ai-plan-native.test.js
+index 1aa4cf67..e546a5d2 100644
+--- a/tests/unit/google-ai-plan-native.test.js
++++ b/tests/unit/google-ai-plan-native.test.js
+@@ -2,8 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { geminiToInteractionsBody, GoogleAiPlanExecutor, InteractionsToGemini } from "../../open-sse/executors/google-ai-plan.js";
+ import { packSignature, unwrapGoogleAiPlanSignaturesForNativeGemini } from "../../open-sse/utils/googleAiPlanSignature.js";
+ import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
++import { createSSETransformStreamWithLogger } from "../../open-sse/utils/stream.js";
++import { FORMATS } from "../../open-sse/translator/formats.js";
+ 
+ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
++vi.mock("@/lib/usageDb.js", () => ({ appendRequestLog: vi.fn(async () => {}) }));
+ 
+ const start = (index, step) => ({ event_type: "step.start", index, step });
+ const stop = index => ({ event_type: "step.stop", index });
+@@ -347,4 +350,95 @@ describe("Google AI Plan native Gemini bridge", () => {
+     expect(chunks[2].candidates[0].finishReason).toBe("STOP");
+     expect(chunks[2].usageMetadata).toMatchObject({ promptTokenCount: 12, candidatesTokenCount: 6, totalTokenCount: 18 });
+   });
++
++  it("flushes valid chunks produced before a later invalid call sets folder.error in the same push", async () => {
++    const encoder = new TextEncoder();
++    let push;
++    const source = new ReadableStream({
++      start(controller) {
++        push = event => controller.enqueue(encoder.encode(frame(event)));
++        push(start(0, { type: "model_output", content: [{ text: "hello" }] }));
++      },
++    });
++    proxyAwareFetch.mockResolvedValueOnce(upstream(source));
++    const response = await run();
++    expect(response.status).toBe(200);
++
++    const reading = response.text();
++    for (const event of [
++      start(1, { type: "function_call", id: "call_ok", name: "ok_tool", arguments: {} }),
++      start(2, { type: "function_call", id: "call_bad", name: "", arguments: {} }),
++      complete("requires_action", { total_input_tokens: 1, total_output_tokens: 1, total_tokens: 2 }),
++    ]) push(event);
++
++    const raw = await reading;
++    const chunks = raw.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
++    expect(chunks).toHaveLength(3);
++    expect(partsOf(chunks[0])).toEqual([{ text: "hello" }]);
++    expect(partsOf(chunks[1])).toEqual([{ functionCall: { id: "call_ok", name: "ok_tool", args: {} } }]);
++    expect(chunks[2].error).toMatchObject({ code: 502, message: "Invalid Google AI plan function call" });
++  });
++
++  it("returns a JSON array response for native streamGenerateContent with alt=json", async () => {
++    proxyAwareFetch.mockResolvedValueOnce(upstream([
++      start(0, { type: "model_output", content: [{ text: "chunk-1" }] }),
++      delta(0, { type: "text", text: "chunk-2" }),
++      complete("completed", { total_input_tokens: 4, total_output_tokens: 2, total_tokens: 6 }),
++    ].map(frame).join("")));
++
++    const response = await run({
++      credentials: {
++        nativeGeminiPassthrough: true,
++        nativeGeminiRequest: { query: [["alt", "json"]] },
++      },
++    });
++    expect(response.status).toBe(200);
++    expect(response.headers.get("content-type")).toBe("application/json");
++    const items = await response.json();
++    expect(Array.isArray(items)).toBe(true);
++    expect(items.length).toBe(3);
++    expect(partsOf(items[0])).toEqual([{ text: "chunk-1" }]);
++    expect(partsOf(items[1])).toEqual([{ text: "chunk-2" }]);
++    expect(items[2].candidates[0].finishReason).toBe("STOP");
++  });
++
++  it.each([
++    [FORMATS.OPENAI, '"error"', "data: [DONE]"],
++    [FORMATS.CLAUDE, "event: error", "error"],
++    [FORMATS.OPENAI_RESPONSES, "event: response.failed", "data: [DONE]"],
++  ])("propagates mid-stream Gemini errors to translated %s clients instead of closing cleanly", async (sourceFormat, marker, tail) => {
++    const onStreamComplete = vi.fn();
++    const sse = [
++      frame({ candidates: [{ index: 0, content: { role: "model", parts: [{ text: "partial" }] } }] }),
++      frame({ error: { code: 503, message: "backend busy" } }),
++    ].join("");
++
++    const input = new ReadableStream({
++      start(controller) {
++        controller.enqueue(new TextEncoder().encode(sse));
++        controller.close();
++      },
++    });
++    const reader = input.pipeThrough(
++      createSSETransformStreamWithLogger(FORMATS.GEMINI, sourceFormat, "google-ai-plan", null, null, "gemini-test", null, {}, onStreamComplete),
++    ).getReader();
++    let out = "";
++    const decoder = new TextDecoder();
++    while (true) {
++      const { value, done } = await reader.read();
++      if (done) break;
++      out += decoder.decode(value, { stream: true });
++    }
++    out += decoder.decode();
++
++    expect(out).toContain("partial");
++    expect(out).toContain(marker);
++    expect(out).toContain("backend busy");
++    expect(out).toContain(tail);
++    expect(onStreamComplete).toHaveBeenCalledWith(
++      expect.objectContaining({ error: { status: 503, error: "backend busy" } }),
++      expect.anything(),
++      expect.anything(),
++    );
++  });
+ });
+-- 
+2.55.0
+

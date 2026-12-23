@@ -1,0 +1,723 @@
+From f8755298bedfb289bca4b1ee79c20a0e9aab5b08 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Wed, 23 Dec 2026 18:50:22 +0000
+Subject: [PATCH 42/45] Track Muse subscription usage via stream events and
+ muse-code key
+
+---
+ open-sse/providers/registry/muse.js           |   6 +
+ open-sse/services/usage.js                    |   4 +
+ open-sse/services/usage/muse.js               | 282 ++++++++++++++++++
+ open-sse/utils/stream.js                      |  20 +-
+ .../usage/components/ProviderLimits/index.js  |   4 +-
+ .../usage/components/ProviderLimits/utils.js  |  18 ++
+ tests/unit/muse-usage.test.js                 | 263 ++++++++++++++++
+ 7 files changed, 594 insertions(+), 3 deletions(-)
+ create mode 100644 open-sse/services/usage/muse.js
+ create mode 100644 tests/unit/muse-usage.test.js
+
+diff --git a/open-sse/providers/registry/muse.js b/open-sse/providers/registry/muse.js
+index 60f01cd5..098d3cba 100644
+--- a/open-sse/providers/registry/muse.js
++++ b/open-sse/providers/registry/muse.js
+@@ -34,6 +34,12 @@ export default {
+     validateUrl: "https://api.meta.ai/v1/models",
+     modelsUrl: "https://api.meta.ai/v1/models",
+     auth: { combined: true, header: "Authorization", scheme: "bearer", hooks: ["museHeaders"] },
++    usage: {
++      keyUrl: "https://api.meta.ai/muse-code/key",
++    },
++  },
++  features: {
++    usage: true,
+   },
+   // Multi-endpoint: Meta accepts Chat Completions and Responses wire formats on
+   // the same key (https://dev.meta.ai/docs/protocols). Muse reasoning (incl.
+diff --git a/open-sse/services/usage.js b/open-sse/services/usage.js
+index 08020716..07d069b3 100644
+--- a/open-sse/services/usage.js
++++ b/open-sse/services/usage.js
+@@ -32,6 +32,7 @@ import { getGlmUsage } from "./usage/glm.js";
+ import { getCommandCodeUsage } from "./usage/commandcode.js";
+ import { getSyntheticUsage } from "./usage/synthetic.js";
+ import { getGoogleAiPlanUsage } from "./usage/google-ai-plan.js";
++import { getMuseUsage } from "./usage/muse.js";
+ import { getDeepRelayUsage } from "./usage/deeprelay.js";
+ import { getOpenDesignUsage } from "./usage/opendesign.js";
+ import {
+@@ -51,6 +52,7 @@ const USAGE_HANDLERS = {
+   github: (c) => getGitHubUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
+   "gemini-cli": (c) => getGeminiUsage(c.accessToken, c.providerDataWithProjectId, c.proxyOptions),
+   "google-ai-plan": (c) => getGoogleAiPlanUsage(c.accessToken, c.proxyOptions),
++  muse: (c) => getMuseUsage(c, c.proxyOptions, { force: c.force }),
+   antigravity: (c) => getAntigravityUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
+   claude: (c) => getClaudeUsage(c.accessToken, c.proxyOptions, { force: c.force }),
+   codex: (c) => getCodexUsage(c.accessToken, c.proxyOptions),
+@@ -113,6 +115,8 @@ export async function getUsageForProvider(connection, proxyOptions = null, optio
+   const handler = USAGE_HANDLERS[provider];
+   if (!handler) return { message: `Usage API not implemented for ${provider}` };
+   return await handler({
++    id: connection.id,
++    connectionId: connection.id,
+     provider,
+     authType: connection.authType,
+     accessToken,
+diff --git a/open-sse/services/usage/muse.js b/open-sse/services/usage/muse.js
+new file mode 100644
+index 00000000..e1803b21
+--- /dev/null
++++ b/open-sse/services/usage/muse.js
+@@ -0,0 +1,282 @@
++/**
++ * Muse (Meta Model API) subscription usage handler.
++ *
++ * Meta exposes no dedicated /v1/usage endpoint and no x-ratelimit-* headers.
++ * Subscription usage arrives via two channels:
++ *   1. Passive SSE frames on /v1/responses streams (`event: response.subscription_usage`)
++ *      recorded by recordMuseSubscriptionUsage() in open-sse/utils/stream.js.
++ *   2. Active key-mint read (`POST https://api.meta.ai/muse-code/key` with
++ *      `Authorization: Bearer <oauthAccessToken>`, `x-api-version: 1.0.0`,
++ *      body `{"onboard":false}`), which returns `MintedKey.subs_usage` without
++ *      rotating `api_key`. Rate-limited aggressively — cached per account.
++ */
++
++import { fetchWithTimeout, parseResetTime, toFiniteNumber, U } from "./shared.js";
++
++const PROVIDER = "muse";
++const DEFAULT_KEY_URL = "https://api.meta.ai/muse-code/key";
++const API_VERSION = "1.0.0";
++const REQUEST_TIMEOUT_MS = 10000;
++const MUSE_USAGE_CACHE_TTL_MS = 60_000;
++const MUSE_429_COOLDOWN_MS = 180_000;
++const MAX_ENTRIES = 256;
++const TOTAL = 100;
++
++const passiveCache = new Map(); // cacheKey -> { subscription, observedAt, tierName }
++const activeCache = new Map(); // cacheKey -> { result, expiresAt }
++const cooldowns = new Map(); // cacheKey -> retryAfterMs
++const inFlight = new Map(); // cacheKey -> Promise<result>
++
++function clampPercent(value) {
++  return Math.max(0, Math.min(100, toFiniteNumber(value, 0)));
++}
++
++function setBounded(map, key, value) {
++  if (!key) return;
++  if (map.has(key)) map.delete(key);
++  map.set(key, value);
++  while (map.size > MAX_ENTRIES) {
++    map.delete(map.keys().next().value);
++  }
++}
++
++function cacheKeyFor(connection) {
++  if (!connection) return null;
++  return connection.id || connection.connectionId || connection.providerSpecificData?.oauthAccessToken || null;
++}
++
++function windowLabel(durationMins) {
++  const mins = Number(durationMins);
++  if (!Number.isFinite(mins) || mins <= 0 || mins === 300) return "5h";
++  if (mins % 60 === 0) return `${mins / 60}h`;
++  return `${mins}m`;
++}
++
++function buildQuotaRow(name, usedPercent, resetsAt, emptyMessage = null) {
++  const used = clampPercent(usedPercent);
++  const remaining = Math.max(0, TOTAL - used);
++  return {
++    name,
++    used,
++    total: TOTAL,
++    remaining,
++    remainingPercentage: remaining,
++    resetAt: parseResetTime(resetsAt),
++    ...(emptyMessage ? { emptyMessage } : {}),
++    unlimited: false,
++  };
++}
++
++function buildUsageFromSubscription(subscription, tierName) {
++  if (!subscription || typeof subscription !== "object") return null;
++  const quotas = {};
++  const hasWindow = subscription.window && typeof subscription.window === "object"
++    && Number.isFinite(Number(subscription.window.used_percent));
++  const hasWeekly = subscription.weekly && typeof subscription.weekly === "object"
++    && Number.isFinite(Number(subscription.weekly.used_percent));
++
++  if (hasWindow) {
++    const label = windowLabel(subscription.window.window_duration_mins);
++    quotas[`session (${label})`] = buildQuotaRow(
++      `Session (${label})`,
++      subscription.window.used_percent,
++      subscription.window.resets_at,
++    );
++  }
++  if (hasWeekly) {
++    quotas["weekly (7d)"] = buildQuotaRow(
++      "Weekly (7d)",
++      subscription.weekly.used_percent,
++      subscription.weekly.resets_at,
++    );
++  }
++  if (Object.keys(quotas).length === 0) return null;
++  return {
++    plan: tierName || "Muse Code",
++    quotas,
++  };
++}
++
++function buildEmptyActiveUsage(tierName) {
++  return {
++    plan: tierName || "Muse Code",
++    quotas: {
++      "session (5h)": buildQuotaRow("Session (5h)", 0, null, "No active window"),
++      "weekly (7d)": buildQuotaRow("Weekly (7d)", 0, null, "No active window"),
++    },
++  };
++}
++
++function normalizeSubscription(subscription) {
++  if (!subscription || typeof subscription !== "object" || Array.isArray(subscription)) return null;
++  const normalized = {};
++  if (subscription.window && typeof subscription.window === "object" && Number.isFinite(Number(subscription.window.used_percent))) {
++    normalized.window = {
++      used_percent: clampPercent(subscription.window.used_percent),
++      window_duration_mins: toFiniteNumber(subscription.window.window_duration_mins, 300),
++      resets_at: subscription.window.resets_at ?? null,
++    };
++  }
++  if (subscription.weekly && typeof subscription.weekly === "object" && Number.isFinite(Number(subscription.weekly.used_percent))) {
++    normalized.weekly = {
++      used_percent: clampPercent(subscription.weekly.used_percent),
++      resets_at: subscription.weekly.resets_at ?? null,
++    };
++  }
++  if (!normalized.window && !normalized.weekly) return null;
++  if (typeof subscription.tier === "string") normalized.tier = subscription.tier;
++  return normalized;
++}
++
++/**
++ * Record a subscription usage snapshot observed on a Muse SSE stream or key mint.
++ */
++export function recordMuseSubscriptionUsage(connectionId, subscription, meta = {}) {
++  if (!connectionId) return false;
++  const normalized = normalizeSubscription(subscription);
++  if (!normalized) return false;
++  const prev = passiveCache.get(connectionId);
++  setBounded(passiveCache, connectionId, {
++    subscription: normalized,
++    observedAt: Date.now(),
++    tierName: meta.tierName || prev?.tierName || null,
++  });
++  return true;
++}
++
++export function clearMuseUsageCacheForTests() {
++  passiveCache.clear();
++  activeCache.clear();
++  cooldowns.clear();
++  inFlight.clear();
++}
++
++function getLatestPassiveResult(cacheKey, fallbackTier) {
++  if (!cacheKey) return null;
++  const entry = passiveCache.get(cacheKey);
++  if (!entry) return null;
++  return buildUsageFromSubscription(entry.subscription, entry.tierName || fallbackTier);
++}
++
++async function fetchMuseUsageRaw(connection, proxyOptions, fallbackTier, cacheKey) {
++  const oauthAccessToken = connection.providerSpecificData?.oauthAccessToken;
++  const keyUrl = U(PROVIDER).keyUrl || DEFAULT_KEY_URL;
++
++  const response = await fetchWithTimeout(
++    keyUrl,
++    {
++      method: "POST",
++      headers: {
++        Accept: "application/json",
++        Authorization: `Bearer ${oauthAccessToken}`,
++        "Content-Type": "application/json",
++        "x-api-version": API_VERSION,
++      },
++      body: JSON.stringify({ onboard: false }),
++      redirect: "error",
++    },
++    REQUEST_TIMEOUT_MS,
++    proxyOptions,
++  );
++
++  if (response.status === 429) {
++    if (cacheKey) setBounded(cooldowns, cacheKey, Date.now() + MUSE_429_COOLDOWN_MS);
++    const stale = activeCache.get(cacheKey)?.result || getLatestPassiveResult(cacheKey, fallbackTier);
++    if (stale) return stale;
++    return { plan: fallbackTier, message: "Muse quota refresh rate-limited. Try again shortly." };
++  }
++
++  if (response.status === 401 || response.status === 403) {
++    return { plan: fallbackTier, message: "Muse authentication failed. Reconnect your Meta account." };
++  }
++
++  if (!response.ok) {
++    const stale = activeCache.get(cacheKey)?.result || getLatestPassiveResult(cacheKey, fallbackTier);
++    if (stale) return stale;
++    return { plan: fallbackTier, message: `Muse quota error (${response.status}).` };
++  }
++
++  const payload = await response.json().catch(() => null);
++  if (!payload || typeof payload !== "object") {
++    const stale = activeCache.get(cacheKey)?.result || getLatestPassiveResult(cacheKey, fallbackTier);
++    if (stale) return stale;
++    return { plan: fallbackTier, message: "Muse returned no quota data." };
++  }
++
++  const tierName = payload.subs_tier_name || fallbackTier;
++  if (payload.is_subs_active === false) {
++    return { plan: tierName, message: "Muse Code subscription is inactive." };
++  }
++
++  if (payload.subs_usage && typeof payload.subs_usage === "object") {
++    const usage = buildUsageFromSubscription(payload.subs_usage, tierName);
++    if (usage) {
++      if (cacheKey) recordMuseSubscriptionUsage(cacheKey, payload.subs_usage, { tierName });
++      return usage;
++    }
++  }
++
++  if (payload.is_subs_active === true) {
++    return getLatestPassiveResult(cacheKey, tierName) || buildEmptyActiveUsage(tierName);
++  }
++
++  return getLatestPassiveResult(cacheKey, tierName) || { plan: tierName, message: "Muse returned no quota data." };
++}
++
++export async function getMuseUsage(connection = {}, proxyOptions = null, options = {}) {
++  const force = options?.force === true;
++  const fallbackTier = connection.providerSpecificData?.subscriptionTier || "Muse Code";
++  const oauthAccessToken = connection.providerSpecificData?.oauthAccessToken;
++  const cacheKey = cacheKeyFor(connection);
++  const now = Date.now();
++
++  if (!oauthAccessToken) {
++    return getLatestPassiveResult(cacheKey, fallbackTier) || {
++      plan: "Muse API Key",
++      message: "Pay-as-you-go Muse API key has no subscription quota endpoint. Check usage at https://dev.meta.ai.",
++    };
++  }
++
++  if (!force && cacheKey) {
++    const pending = inFlight.get(cacheKey);
++    if (pending) return pending;
++
++    const cached = activeCache.get(cacheKey);
++    if (cached && cached.expiresAt > now) return cached.result;
++
++    const passive = passiveCache.get(cacheKey);
++    if (passive && now - passive.observedAt < MUSE_USAGE_CACHE_TTL_MS) {
++      const result = buildUsageFromSubscription(passive.subscription, passive.tierName || fallbackTier);
++      if (result) return result;
++    }
++  }
++
++  const cooldownUntil = cacheKey ? cooldowns.get(cacheKey) : 0;
++  if (cooldownUntil && now < cooldownUntil) {
++    return (cacheKey && activeCache.get(cacheKey)?.result)
++      || getLatestPassiveResult(cacheKey, fallbackTier)
++      || { plan: fallbackTier, message: "Muse quota refresh rate-limited. Try again shortly." };
++  }
++
++  const promise = (async () => {
++    try {
++      const result = await fetchMuseUsageRaw(connection, proxyOptions, fallbackTier, cacheKey);
++      if (cacheKey && result?.quotas) {
++        setBounded(activeCache, cacheKey, {
++          result,
++          expiresAt: Date.now() + MUSE_USAGE_CACHE_TTL_MS,
++        });
++      }
++      return result;
++    } catch (error) {
++      const stale = (cacheKey && activeCache.get(cacheKey)?.result) || getLatestPassiveResult(cacheKey, fallbackTier);
++      if (stale) return stale;
++      return { plan: fallbackTier, message: `Muse connected. Unable to fetch usage: ${error.message}` };
++    } finally {
++      if (cacheKey) inFlight.delete(cacheKey);
++    }
++  })();
++
++  if (cacheKey) inFlight.set(cacheKey, promise);
++  return promise;
++}
+diff --git a/open-sse/utils/stream.js b/open-sse/utils/stream.js
+index 700abdc9..0f8dadee 100644
+--- a/open-sse/utils/stream.js
++++ b/open-sse/utils/stream.js
+@@ -14,6 +14,7 @@ import { restoreToolNames } from "./opencodeFingerprint.js";
+ import { convertMuseCustomStreamEvent, normalizeMuseFunctionCallArguments, restoreMuseNamespaceCalls } from "./museCloaking.js";
+ import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure, responsesFailureStatus } from "./responsesStreamHelpers.js";
+ import { dbg, isDebugEnabled } from "./debugLog.js";
++import { recordMuseSubscriptionUsage } from "../services/usage/muse.js";
+ 
+ import { SSE_DONE, SSE_DONE_PAYLOAD, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
+ 
+@@ -512,6 +513,9 @@ export function createSSEStream(options = {}) {
+               const toolCallIdFixed = ensureStreamToolCallIds(parsed, seenToolCallIds);
+ 
+               if (musePassthrough) {
++                if (parsed?.type === "response.subscription_usage" && parsed?.subscription && typeof parsed.subscription === "object") {
++                  recordMuseSubscriptionUsage(connectionId, parsed.subscription);
++                }
+                 restoreMuseNamespaceCalls(parsed, toolNameMap);
+                 const normalized = normalizeMuseFunctionCallArguments(parsed);
+                 if (normalized !== parsed) {
+@@ -609,6 +613,15 @@ export function createSSEStream(options = {}) {
+               }
+ 
+               if (!hasValuableContent(parsed, FORMATS.OPENAI)) {
++                if (musePassthrough && parsed?.type === "response.subscription_usage" && parsed?.subscription && typeof parsed.subscription === "object") {
++                  // Forward subscription_usage untouched for Muse CLI clients.
++                  const eventLine = pendingPassthroughEventLine !== null ? pendingPassthroughEventLine + "\n" : "";
++                  pendingPassthroughEventLine = null;
++                  const framed = `${eventLine}data: ${JSON.stringify(parsed)}\n\n`;
++                  reqLogger?.appendConvertedChunk?.(framed);
++                  controller.enqueue(sharedEncoder.encode(framed));
++                  continue;
++                }
+                 pendingPassthroughEventLine = null;
+                 continue;
+               }
+@@ -688,7 +701,12 @@ export function createSSEStream(options = {}) {
+ 
+         let parsed = parseSSELine(trimmed, targetFormat);
+         if (!parsed) continue;
+-        if (provider === "muse") parsed = normalizeMuseFunctionCallArguments(parsed);
++        if (provider === "muse") {
++          if (parsed?.type === "response.subscription_usage" && parsed?.subscription && typeof parsed.subscription === "object") {
++            recordMuseSubscriptionUsage(connectionId, parsed.subscription);
++          }
++          parsed = normalizeMuseFunctionCallArguments(parsed);
++        }
+ 
+         // Responses API same-format passthrough: preserve event framing + track terminal state
+         const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;
+diff --git a/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/index.js b/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/index.js
+index 8b637d43..cbbb3b35 100644
+--- a/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/index.js
++++ b/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/index.js
+@@ -570,11 +570,11 @@ export default function ProviderLimits() {
+ 
+     setRefreshingAll(true);
+ 
+-    // Throttle Claude: poll its quota every Nth auto-tick (manual force bypasses)
++    // Throttle Claude and Muse: poll their quota every Nth auto-tick (manual force bypasses)
+     const tick = (tickCountRef.current += 1);
+     const claudeEvery = Math.round(CLAUDE_REFRESH_INTERVAL_MS / REFRESH_INTERVAL_MS);
+     const shouldFetch = (conn) =>
+-      force || conn.provider !== "claude" || tick % claudeEvery === 0;
++      force || (conn.provider !== "claude" && conn.provider !== "muse") || tick % claudeEvery === 0;
+ 
+     try {
+       const visibleConnections = await fetchConnections(page);
+diff --git a/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js b/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js
+index 67e57dd1..77f10798 100644
+--- a/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js
++++ b/src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js
+@@ -889,6 +889,24 @@ export function parseQuotaData(provider, data) {
+         }
+         break;
+ 
++      case "muse":
++        // Preserve Session (5h) before Weekly (7d).
++        if (data.quotas) {
++          Object.entries(data.quotas).forEach(([name, quota]) => {
++            normalizedQuotas.push({
++              name: quota.name || name,
++              used: quota.used || 0,
++              total: quota.total || 0,
++              remaining: quota.remaining,
++              remainingPercentage: quota.remainingPercentage,
++              resetAt: quota.resetAt || null,
++              emptyMessage: quota.emptyMessage || null,
++              unlimited: quota.unlimited,
++            });
++          });
++        }
++        return normalizedQuotas;
++
+       case "google-ai-plan":
+         // Preserve account allowance first, followed by per-model usage shares.
+         if (data.quotas) {
+diff --git a/tests/unit/muse-usage.test.js b/tests/unit/muse-usage.test.js
+new file mode 100644
+index 00000000..08b06bd0
+--- /dev/null
++++ b/tests/unit/muse-usage.test.js
+@@ -0,0 +1,263 @@
++import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({
++  proxyAwareFetch: vi.fn(),
++  appendRequestLog: vi.fn(),
++}));
++
++vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
++  proxyAwareFetch: mocks.proxyAwareFetch,
++}));
++vi.mock("@/lib/usageDb.js", () => ({
++  appendRequestLog: mocks.appendRequestLog.mockResolvedValue(undefined),
++}));
++
++const { getMuseUsage, recordMuseSubscriptionUsage, clearMuseUsageCacheForTests } = await import(
++  "../../open-sse/services/usage/muse.js"
++);
++const { getUsageForProvider } = await import("../../open-sse/services/usage.js");
++const { createPassthroughStreamWithLogger, createSSETransformStreamWithLogger } = await import(
++  "../../open-sse/utils/stream.js"
++);
++const { FORMATS } = await import("../../open-sse/translator/formats.js");
++const { parseQuotaData } = await import(
++  "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js"
++);
++
++function jsonResponse(body, status = 200) {
++  return new Response(JSON.stringify(body), {
++    status,
++    headers: { "Content-Type": "application/json" },
++  });
++}
++
++async function pumpStream(inputText, transform) {
++  const input = new ReadableStream({
++    start(controller) {
++      controller.enqueue(new TextEncoder().encode(inputText));
++      controller.close();
++    },
++  });
++  const reader = input.pipeThrough(transform).getReader();
++  let out = "";
++  const decoder = new TextDecoder();
++  while (true) {
++    const { value, done } = await reader.read();
++    if (done) break;
++    out += decoder.decode(value, { stream: true });
++  }
++  return out + decoder.decode();
++}
++
++describe("Muse subscription usage", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    mocks.appendRequestLog.mockResolvedValue(undefined);
++    vi.useFakeTimers();
++    vi.setSystemTime(new Date("2026-12-23T18:00:00Z"));
++    clearMuseUsageCacheForTests();
++  });
++
++  afterEach(() => {
++    vi.useRealTimers();
++  });
++
++  it("reads subs_usage from POST /muse-code/key with proxyOptions and formats quotas", async () => {
++    const proxyOptions = { vercelRelayUrl: "https://relay.example.com", strictProxy: false };
++    mocks.proxyAwareFetch.mockResolvedValueOnce(jsonResponse({
++      is_subs_active: true,
++      subs_tier_name: "Muse Code Max Usage",
++      subs_usage: {
++        tier: "28367280949604159",
++        window: { used_percent: 6, window_duration_mins: 300, resets_at: 1798062060 },
++        weekly: { used_percent: 64, resets_at: 1798416000 },
++      },
++    }));
++
++    const result = await getUsageForProvider(
++      {
++        id: "muse-conn-1",
++        provider: "muse",
++        authType: "oauth",
++        accessToken: "LLM|abc",
++        providerSpecificData: { oauthAccessToken: "dca:test", subscriptionTier: "Muse Code Max Usage" },
++      },
++      proxyOptions,
++    );
++
++    expect(mocks.proxyAwareFetch).toHaveBeenCalledTimes(1);
++    expect(mocks.proxyAwareFetch).toHaveBeenCalledWith(
++      "https://api.meta.ai/muse-code/key",
++      expect.objectContaining({
++        method: "POST",
++        headers: expect.objectContaining({
++          Accept: "application/json",
++          Authorization: "Bearer dca:test",
++          "Content-Type": "application/json",
++          "x-api-version": "1.0.0",
++        }),
++        body: JSON.stringify({ onboard: false }),
++        redirect: "error",
++      }),
++      proxyOptions,
++    );
++    expect(result).toEqual({
++      plan: "Muse Code Max Usage",
++      quotas: {
++        "session (5h)": {
++          name: "Session (5h)",
++          used: 6,
++          total: 100,
++          remaining: 94,
++          remainingPercentage: 94,
++          resetAt: new Date(1798062060 * 1000).toISOString(),
++          unlimited: false,
++        },
++        "weekly (7d)": {
++          name: "Weekly (7d)",
++          used: 64,
++          total: 100,
++          remaining: 36,
++          remainingPercentage: 36,
++          resetAt: new Date(1798416000 * 1000).toISOString(),
++          unlimited: false,
++        },
++      },
++    });
++
++    const parsed = parseQuotaData("muse", result);
++    expect(parsed.map((q) => q.name)).toEqual(["Session (5h)", "Weekly (7d)"]);
++
++    // Subsequent call within TTL uses cache instead of calling Meta again
++    const cached = await getMuseUsage({
++      id: "muse-conn-1",
++      providerSpecificData: { oauthAccessToken: "dca:test" },
++    });
++    expect(cached).toEqual(result);
++    expect(mocks.proxyAwareFetch).toHaveBeenCalledTimes(1);
++
++    // force=true bypasses TTL cache
++    mocks.proxyAwareFetch.mockResolvedValueOnce(jsonResponse({
++      is_subs_active: true,
++      subs_tier_name: "Muse Code Max Usage",
++      subs_usage: {
++        window: { used_percent: 10, window_duration_mins: 300, resets_at: 1798062060 },
++        weekly: { used_percent: 65, resets_at: 1798416000 },
++      },
++    }));
++    const forced = await getMuseUsage(
++      { id: "muse-conn-1", providerSpecificData: { oauthAccessToken: "dca:test" } },
++      proxyOptions,
++      { force: true },
++    );
++    expect(forced.quotas["session (5h)"].used).toBe(10);
++    expect(mocks.proxyAwareFetch).toHaveBeenCalledTimes(2);
++  });
++
++  it("returns 0%-used rows with emptyMessage for active subscriber without subs_usage", async () => {
++    mocks.proxyAwareFetch.mockResolvedValueOnce(jsonResponse({
++      is_subs_active: true,
++      subs_tier_name: "Muse Code Max Usage",
++    }));
++
++    const result = await getMuseUsage({
++      id: "muse-fresh",
++      providerSpecificData: { oauthAccessToken: "dca:fresh", subscriptionTier: "Muse Code Max Usage" },
++    });
++
++    expect(result.plan).toBe("Muse Code Max Usage");
++    expect(result.quotas["session (5h)"]).toMatchObject({
++      used: 0,
++      remaining: 100,
++      emptyMessage: "No active window",
++    });
++    expect(result.quotas["weekly (7d)"]).toMatchObject({
++      used: 0,
++      remaining: 100,
++      emptyMessage: "No active window",
++    });
++  });
++
++  it("captures response.subscription_usage passively in passthrough and translate streams", async () => {
++    const sse = [
++      "event: response.subscription_usage",
++      'data: {"type":"response.subscription_usage","subscription":{"tier":"t1","window":{"used_percent":4,"window_duration_mins":300,"resets_at":1798062060},"weekly":{"used_percent":63,"resets_at":1798416000}}}',
++      "",
++      "event: response.completed",
++      'data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}',
++      "",
++      "",
++    ].join("\n");
++
++    const passOut = await pumpStream(
++      sse,
++      createPassthroughStreamWithLogger("muse", null, "muse-ember-1.1", "muse-pass-1"),
++    );
++    expect(passOut).toContain("response.subscription_usage");
++    const passUsage = await getMuseUsage({
++      id: "muse-pass-1",
++      providerSpecificData: { oauthAccessToken: "dca:p1", subscriptionTier: "Muse Code Max Usage" },
++    });
++    expect(mocks.proxyAwareFetch).not.toHaveBeenCalled();
++    expect(passUsage.quotas["session (5h)"].used).toBe(4);
++    expect(passUsage.quotas["weekly (7d)"].used).toBe(63);
++
++    await pumpStream(
++      sse,
++      createSSETransformStreamWithLogger(FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI_RESPONSES, "muse", null, null, "muse-ember-1.1", "muse-tx-1"),
++    );
++    const txUsage = await getMuseUsage({
++      id: "muse-tx-1",
++      providerSpecificData: { oauthAccessToken: "dca:p2" },
++    });
++    expect(mocks.proxyAwareFetch).not.toHaveBeenCalled();
++    expect(txUsage.quotas["session (5h)"].used).toBe(4);
++  });
++
++  it("applies 429 cooldown and falls back to passive observation", async () => {
++    recordMuseSubscriptionUsage("muse-rl", {
++      window: { used_percent: 12, window_duration_mins: 300, resets_at: 1798062060 },
++      weekly: { used_percent: 50, resets_at: 1798416000 },
++    }, { tierName: "Muse Code Max Usage" });
++
++    // Expire freshness so force/expired path attempts network
++    vi.advanceTimersByTime(120_000);
++    mocks.proxyAwareFetch.mockResolvedValueOnce(jsonResponse({ error: "rate limited" }, 429));
++
++    const first = await getMuseUsage({
++      id: "muse-rl",
++      providerSpecificData: { oauthAccessToken: "dca:rl" },
++    });
++    expect(first.quotas["session (5h)"].used).toBe(12);
++    expect(mocks.proxyAwareFetch).toHaveBeenCalledTimes(1);
++
++    // Cooldown skips network even on force
++    const second = await getMuseUsage(
++      { id: "muse-rl", providerSpecificData: { oauthAccessToken: "dca:rl" } },
++      null,
++      { force: true },
++    );
++    expect(second.quotas["session (5h)"].used).toBe(12);
++    expect(mocks.proxyAwareFetch).toHaveBeenCalledTimes(1);
++  });
++
++  it("returns auth error on 401 and pay-as-you-go message without oauthAccessToken", async () => {
++    mocks.proxyAwareFetch.mockResolvedValueOnce(jsonResponse({}, 401));
++    expect(await getMuseUsage({
++      id: "muse-401",
++      providerSpecificData: { oauthAccessToken: "dca:bad", subscriptionTier: "Muse Code Max Usage" },
++    })).toEqual({
++      plan: "Muse Code Max Usage",
++      message: "Muse authentication failed. Reconnect your Meta account.",
++    });
++
++    expect(await getMuseUsage({
++      id: "muse-apikey",
++      apiKey: "LLM|payg",
++      providerSpecificData: {},
++    })).toEqual({
++      plan: "Muse API Key",
++      message: "Pay-as-you-go Muse API key has no subscription quota endpoint. Check usage at https://dev.meta.ai.",
++    });
++  });
++});
+-- 
+2.55.0
+

@@ -1,0 +1,473 @@
+From 5ec8de7cb6e521f8f32e6f52762319eda779a8c9 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Wed, 23 Dec 2026 18:52:36 +0000
+Subject: [PATCH 45/45] Bound Codex quota probes, keep 429 recovery, and fix
+ STT errors and 403 refresh
+
+---
+ open-sse/handlers/codexStt.js                 |  8 ++-
+ open-sse/handlers/codexSttAudio.js            |  8 ++-
+ open-sse/services/usage/codex.js              |  3 +-
+ src/sse/handlers/chat.js                      |  6 +-
+ src/sse/handlers/stt.js                       |  6 +-
+ src/sse/services/auth.js                      | 12 +++-
+ src/sse/services/codexQuotaRecovery.js        | 61 ++++++++++++++++---
+ src/sse/services/codexReauth.js               | 12 +++-
+ tests/unit/codex-route-limits.test.js         | 45 ++++++++++++++
+ .../unit/codex-stt-persisted-refresh.test.js  | 49 +++++++++++++--
+ 10 files changed, 183 insertions(+), 27 deletions(-)
+
+diff --git a/open-sse/handlers/codexStt.js b/open-sse/handlers/codexStt.js
+index 39ff60fd..1ddb7f8c 100644
+--- a/open-sse/handlers/codexStt.js
++++ b/open-sse/handlers/codexStt.js
+@@ -60,7 +60,7 @@ export async function transcribeCodex({ formData, credentials, signal: clientSig
+     if (!(file instanceof Blob) || !file.size) throw failure(400, "A non-empty audio file is required");
+     if (file.size > MAX_AUDIO_BYTES) throw failure(413, "Audio exceeds 25 MiB");
+     if (proxyOptions?.source === "error") throw failure(503, "Account proxy is unavailable");
+-    if (active >= 2) throw failure(503, "Transcription capacity reached");
++    if (active >= 2) throw Object.assign(failure(503, "Transcription capacity reached"), { localError: true });
+     active++; slot = true;
+     signal.throwIfAborted();
+     const audio = await convertAudio(file, signal);
+@@ -81,7 +81,7 @@ export async function transcribeCodex({ formData, credentials, signal: clientSig
+     if (!response.ok) {
+       await response.body?.cancel();
+       const result = createErrorResult(response.status >= 400 && response.status <= 599 ? response.status : 502, "Codex transcription failed");
+-      if (response.status === 401) result.upstreamAuthRejected = true;
++      if (response.status === 401 || response.status === 403) result.upstreamAuthRejected = true;
+       return result;
+     }
+     const bytes = await readBounded(response.body, 1024 * 1024, signal, 502);
+@@ -92,7 +92,9 @@ export async function transcribeCodex({ formData, credentials, signal: clientSig
+       ? new Response(data.text, { headers: { ...cors, "Content-Type": "text/plain; charset=utf-8" } })
+       : Response.json({ text: data.text }, { headers: cors }) };
+   } catch (error) {
+-    return createErrorResult(error.status || (signal.aborted ? 504 : 502), error.status ? error.message : "Codex transcription failed");
++    const result = createErrorResult(error.status || (signal.aborted ? 504 : 502), error.status ? error.message : "Codex transcription failed");
++    if (error.localError) result.localError = true;
++    return result;
+   } finally {
+     if (slot) active--;
+   }
+diff --git a/open-sse/handlers/codexSttAudio.js b/open-sse/handlers/codexSttAudio.js
+index 645bd9f1..694c619f 100644
+--- a/open-sse/handlers/codexSttAudio.js
++++ b/open-sse/handlers/codexSttAudio.js
+@@ -54,9 +54,13 @@ export async function decodePcmAudio(file, signal, sampleRate) {
+         if (size > maxPcmBytes) { tooLong = true; child.kill("SIGKILL"); }
+         else chunks.push(chunk);
+       });
+-      child.on("error", (error) => reject(failure(error.code === "ENOENT" ? 503 : 504, error.code === "ENOENT" ? "ffmpeg is required for transcription" : "Audio conversion timed out")));
+-      child.on("close", (code) => {
++      child.on("error", (error) => reject(Object.assign(
++        failure(error.code === "ENOENT" ? 503 : 504, error.code === "ENOENT" ? "ffmpeg is required for transcription" : "Audio conversion timed out"),
++        error.code === "ENOENT" ? { localError: true } : {},
++      )));
++      child.on("close", (code, sig) => {
+         if (tooLong) reject(failure(400, `Audio duration exceeds ${MAX_AUDIO_SECONDS} seconds`));
++        else if (signal?.aborted || (code === null && sig === "SIGKILL")) reject(failure(504, "Audio conversion timed out"));
+         else if (code !== 0 || size === 0) reject(failure(400, "Invalid or unsupported audio"));
+         else resolve(Buffer.concat(chunks, size));
+       });
+diff --git a/open-sse/services/usage/codex.js b/open-sse/services/usage/codex.js
+index a8f3c300..2a27a224 100644
+--- a/open-sse/services/usage/codex.js
++++ b/open-sse/services/usage/codex.js
+@@ -104,7 +104,7 @@ function getCodexSparkRateLimit(data) {
+   }) || null;
+ }
+ 
+-export async function getCodexUsage(accessToken, proxyOptions = null) {
++export async function getCodexUsage(accessToken, proxyOptions = null, options = {}) {
+   try {
+     const response = await proxyAwareFetch(CODEX_CONFIG.usageUrl, {
+       method: "GET",
+@@ -112,6 +112,7 @@ export async function getCodexUsage(accessToken, proxyOptions = null) {
+         "Authorization": `Bearer ${accessToken}`,
+         "Accept": "application/json",
+       },
++      ...(options?.signal ? { signal: options.signal } : {}),
+     }, proxyOptions);
+ 
+     if (!response.ok) {
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index 59a4d8af..253ba9b6 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -451,7 +451,11 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+     if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
+     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+       requestedModel: requestedModel || model,
+-      ...(provider === "codex" && { reportReauth: true }),
++      ...(provider === "codex" && {
++        reportReauth: true,
++        ...(Number.isFinite(accountWaitDeadlineAt) && { probeDeadlineAt: accountWaitDeadlineAt }),
++        ...(request?.signal && { signal: request.signal }),
++      }),
+     });
+     if (request?.signal?.aborted) return errorResponseForClient(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted", options);
+     if (provider === "codex" && credentials?.codexReauthRequired && !credentials.connectionId) {
+diff --git a/src/sse/handlers/stt.js b/src/sse/handlers/stt.js
+index 961d11de..22e90a6d 100644
+--- a/src/sse/handlers/stt.js
++++ b/src/sse/handlers/stt.js
+@@ -123,7 +123,7 @@ export async function handleStt(request) {
+       const args = { provider, model, formData, credentials, sttConfig: AI_PROVIDERS[provider]?.sttConfig, transport: modelTransport, signal: request.signal, proxyOptions };
+       if (isXai) args.proxyOptions = await resolveConnectionProxyConfig(credentials._connection?.providerSpecificData || credentials.providerSpecificData);
+       result = await handleSttCore(args);
+-      if (isCodex && result.status === HTTP_STATUS.UNAUTHORIZED && result.upstreamAuthRejected && !request.signal.aborted) {
++      if (isCodex && (result.status === HTTP_STATUS.UNAUTHORIZED || result.status === HTTP_STATUS.FORBIDDEN) && result.upstreamAuthRejected && !request.signal.aborted) {
+         const previous = credentials.accessToken;
+         credentials = await checkAndRefreshToken(provider, credentials, { force: true, accessRejected: true });
+         if (isCodexAccessBlocked(credentials)) {
+@@ -148,8 +148,8 @@ export async function handleStt(request) {
+     }
+ 
+     if (request.signal.aborted) return errorResponse(504, "Transcription cancelled");
+-    // Bad audio / unsupported parameters are client errors, not broken accounts.
+-    if (provider === "codex" && [400, 413, 504].includes(result.status)) {
++    // Bad audio / unsupported parameters / local decoder failures are not broken accounts.
++    if (provider === "codex" && (result.localError || [400, 413, 504].includes(result.status))) {
+       return result.response || errorResponse(result.status, result.error);
+     }
+     if (provider === "codex" && result.status === HTTP_STATUS.UNAUTHORIZED && !result.upstreamAuthRejected) {
+diff --git a/src/sse/services/auth.js b/src/sse/services/auth.js
+index 3261a044..3785f8ca 100644
+--- a/src/sse/services/auth.js
++++ b/src/sse/services/auth.js
+@@ -8,7 +8,7 @@ import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.
+ import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
+ import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
+ import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
+-import { CODEX_LOCK_STATUS_PREFIX, CODEX_ROUTE_LOCK_PREFIX, getCodexRouteLocks, hasNonQuotaLock, isCodexAccessBlocked, isCodexRouteError } from "./codexReauth.js";
++import { CODEX_LOCK_STATUS_PREFIX, CODEX_ROUTE_LOCK_PREFIX, getCodexRouteLocks, hasNonQuotaLock, hasQuotaLimitLock, isCodexAccessBlocked, isCodexRouteError } from "./codexReauth.js";
+ import * as log from "../utils/logger.js";
+ 
+ // Providers whose usage endpoint can prove an upstream rate limit was reset early.
+@@ -85,7 +85,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
+ 
+   // Every account is locked: wait for the probe, then select again.
+   if (providerId === "codex" && credentials.skipQuotaRecovery) return credentials;
+-  if (!await recoverRateLimitLocks(providerId, model)) return credentials;
++  const probeOptions = providerId === "codex" && (Number.isFinite(options?.probeDeadlineAt) || options?.signal)
++    ? { deadlineAt: options.probeDeadlineAt, signal: options.signal }
++    : undefined;
++  const recovered = probeOptions
++    ? await recoverRateLimitLocks(providerId, model, probeOptions)
++    : await recoverRateLimitLocks(providerId, model);
++  if (!recovered) return credentials;
+   return selectProviderCredentials(provider, excludeConnectionIds, model, options);
+ }
+ 
+@@ -207,7 +213,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null,
+         for (const c of routingConnections) {
+           if (!modelEnabled(c)) continue;
+           const lockUntil = getModelLockUntil(c, model);
+-          if (lockUntil > selectionNow && Number(c.errorCode) === 429 && !hasNonQuotaLock(c, selectionNow)) recoverable = true;
++          if (lockUntil > selectionNow && hasQuotaLimitLock(c, model, selectionNow) && !hasNonQuotaLock(c, selectionNow)) recoverable = true;
+           const routeLocks = getCodexRouteLocks(c, selectionNow);
+           const locks = [...new Set([modelLock, MODEL_LOCK_ALL])]
+             .map(key => ({ until: Date.parse(c[key]), status: routeLocks.includes(key) ? 429 : c[CODEX_LOCK_STATUS_PREFIX + key] ?? c.errorCode }))
+diff --git a/src/sse/services/codexQuotaRecovery.js b/src/sse/services/codexQuotaRecovery.js
+index 191665c2..cb2c71d5 100644
+--- a/src/sse/services/codexQuotaRecovery.js
++++ b/src/sse/services/codexQuotaRecovery.js
+@@ -14,12 +14,13 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+ import { isModelLockActive, buildClearModelLocksUpdate } from "open-sse/services/accountFallback.js";
+ import { getCodexUsage } from "open-sse/services/usage.js";
+ import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
+-import { hasNonQuotaLock, isCodexAccessBlocked } from "./codexReauth.js";
++import { hasNonQuotaLock, hasQuotaLimitLock, isCodexAccessBlocked } from "./codexReauth.js";
+ import * as log from "../utils/logger.js";
+ 
+ // A genuinely limited account keeps failing requests, so cap the probes at one
+ // usage read per connection every 3 min instead of adding one GET per request.
+ const PROBE_TTL_MS = 180_000;
++const MAX_PROBE_TIMEOUT_MS = 10_000;
+ const probeTimes = new Map();
+ 
+ function buildProxyOptions(config) {
+@@ -32,9 +33,13 @@ function buildProxyOptions(config) {
+   };
+ }
+ 
+-async function probeConnection(conn) {
++async function probeConnection(conn, probeSignal = null) {
+   let connection = conn;
+   try {
++    if (probeSignal?.aborted) {
++      probeTimes.delete(conn.id);
++      return false;
++    }
+     const proxyConfig = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+     const proxyOptions = buildProxyOptions(proxyConfig);
+ 
+@@ -44,9 +49,15 @@ async function probeConnection(conn) {
+     } catch (refreshError) {
+       log.debug("AUTH", `codex | refresh before usage probe failed: ${refreshError.message}`);
+     }
++    if (probeSignal?.aborted) {
++      probeTimes.delete(conn.id);
++      return false;
++    }
+     if (!connection.accessToken || isCodexAccessBlocked(connection) || hasNonQuotaLock(connection)) return false;
+ 
+-    const usage = await getCodexUsage(connection.accessToken, proxyOptions);
++    const usage = probeSignal
++      ? await getCodexUsage(connection.accessToken, proxyOptions, { signal: probeSignal })
++      : await getCodexUsage(connection.accessToken, proxyOptions);
+     // A non-OK usage response carries a message, not limitReached. Treat any
+     // answer other than an explicit "not limited" as a reason to keep the lock.
+     if (usage?.limitReached !== false) return false;
+@@ -59,6 +70,7 @@ async function probeConnection(conn) {
+     log.info("AUTH", `codex | upstream usage reset detected, cleared locks for ${connection.id?.slice(0, 8)}`);
+     return true;
+   } catch (error) {
++    if (probeSignal?.aborted) probeTimes.delete(conn.id);
+     log.debug("AUTH", `codex | usage recovery probe failed: ${error.message}`);
+     return false;
+   }
+@@ -68,32 +80,63 @@ async function probeConnection(conn) {
+  * Probe locked Codex connections and clear locks the upstream has released.
+  * @param {string} providerId - resolved provider id
+  * @param {string|null} model - requested model
++ * @param {object} [options] - Optional { deadlineAt, signal } bounds for synchronous probes
+  * @returns {Promise<boolean>} true when at least one connection was unlocked
+  */
+-export async function recoverCodexRateLimitLocks(providerId, model) {
++export async function recoverCodexRateLimitLocks(providerId, model, options = {}) {
+   if (providerId !== "codex") return false;
+ 
+   try {
+-    const connections = await getProviderConnections({ provider: providerId, isActive: true });
++    const { deadlineAt, signal } = options || {};
++    if (signal?.aborted) return false;
+     const now = Date.now();
++    let timeoutMs = MAX_PROBE_TIMEOUT_MS;
++    if (Number.isFinite(deadlineAt)) {
++      const remainingMs = deadlineAt - now;
++      if (remainingMs <= 0) return false;
++      timeoutMs = Math.min(MAX_PROBE_TIMEOUT_MS, remainingMs);
++    }
++
++    const connections = await getProviderConnections({ provider: providerId, isActive: true });
+     for (const [id, probedAt] of probeTimes) {
+       if (now - probedAt >= PROBE_TTL_MS) probeTimes.delete(id);
+     }
+ 
+     const locked = connections.filter((conn) =>
+       !isCodexAccessBlocked(conn, now) && !hasNonQuotaLock(conn, now) &&
+-      isModelLockActive(conn, model) && Number(conn.errorCode) === 429
++      isModelLockActive(conn, model) && hasQuotaLimitLock(conn, model, now)
+     );
+     if (locked.length === 0) return false;
+ 
+-    let recovered = false;
++    const eligible = [];
+     for (const conn of locked) {
+       if (now - (probeTimes.get(conn.id) || 0) < PROBE_TTL_MS) continue;
+       // Claim the slot before awaiting so concurrent requests share one probe.
+       probeTimes.set(conn.id, now);
+-      if (await probeConnection(conn)) recovered = true;
++      eligible.push(conn);
++    }
++    if (eligible.length === 0) return false;
++
++    const bounded = Number.isFinite(deadlineAt) || Boolean(signal);
++    if (!bounded) {
++      const results = await Promise.all(eligible.map((conn) => probeConnection(conn, null)));
++      return results.some(Boolean);
++    }
++
++    const controller = new AbortController();
++    const timer = setTimeout(() => controller.abort(), timeoutMs);
++    const onAbort = () => controller.abort(signal.reason);
++    if (signal) {
++      if (signal.aborted) controller.abort(signal.reason);
++      else signal.addEventListener("abort", onAbort, { once: true });
++    }
++    try {
++      const results = await Promise.all(eligible.map((conn) => probeConnection(conn, controller.signal)));
++      return results.some(Boolean);
++    } finally {
++      clearTimeout(timer);
++      signal?.removeEventListener("abort", onAbort);
+     }
+-    return recovered;
+   } catch (error) {
+     log.debug("AUTH", `codex | usage recovery failed: ${error.message}`);
+     return false;
+diff --git a/src/sse/services/codexReauth.js b/src/sse/services/codexReauth.js
+index 58543a04..4d8c31ba 100644
+--- a/src/sse/services/codexReauth.js
++++ b/src/sse/services/codexReauth.js
+@@ -1,4 +1,4 @@
+-import { MODEL_LOCK_PREFIX } from "open-sse/services/accountFallback.js";
++import { MODEL_LOCK_ALL, MODEL_LOCK_PREFIX, getModelLockKey } from "open-sse/services/accountFallback.js";
+ 
+ export const CODEX_REAUTH_MESSAGE = "Codex connection requires sign-in again.";
+ export const CODEX_ROUTE_LOCK_PREFIX = "codexRouteUntil:";
+@@ -23,6 +23,16 @@ export function hasNonQuotaLock(conn, now = Date.now()) {
+     Number(conn[CODEX_LOCK_STATUS_PREFIX + key] ?? conn.errorCode) !== 429);
+ }
+ 
++// A concurrent late 503 updates top-level errorCode while the preserved longer
++// per-model lock retains codexLockStatus:* = 429. Check the lock status itself.
++export function hasQuotaLimitLock(conn, model, now = Date.now()) {
++  const routeLocks = getCodexRouteLocks(conn, now);
++  return [...new Set([getModelLockKey(model), MODEL_LOCK_ALL])].some(key =>
++    Date.parse(conn[key]) > now &&
++    !routeLocks.includes(key) &&
++    Number(conn[CODEX_LOCK_STATUS_PREFIX + key] ?? conn.errorCode) === 429);
++}
++
+ export function isCodexAccessBlocked(credentials, now = Date.now()) {
+   return credentials.codexReauthRequired === true && (
+     credentials.codexAccessRejected === true ||
+diff --git a/tests/unit/codex-route-limits.test.js b/tests/unit/codex-route-limits.test.js
+index 02fbaaef..60cb9fe1 100644
+--- a/tests/unit/codex-route-limits.test.js
++++ b/tests/unit/codex-route-limits.test.js
+@@ -149,3 +149,48 @@ it("does not release mixed live 401 and 429 locks or shorten a 429 with a differ
+   expect(await auth.releaseRateLimitFromUsage(conn.id, usage, Date.now())).toBe(true);
+   expect(await db.getProviderConnectionById(conn.id)).toMatchObject({ [lock]: null, errorCode: null });
+ });
++
++it("recovers a preserved 429 usage-limit lock even after a concurrent late 503 overwrote errorCode", async () => {
++  const { proxyAwareFetch } = await import("../../open-sse/utils/proxyFetch.js");
++  const { recoverCodexRateLimitLocks } = await import("../../src/sse/services/codexQuotaRecovery.js");
++  const conn = await seed();
++  const now = Date.now();
++  await auth.markAccountUnavailable(conn.id, 429, "usage_limit_reached", "codex", model, now + 60_000);
++  await auth.markAccountUnavailable(conn.id, 503, "unavailable", "codex", model, now + 5000);
++  expect((await db.getProviderConnectionById(conn.id)).errorCode).toBe(503);
++
++  proxyAwareFetch.mockReset();
++  proxyAwareFetch.mockResolvedValueOnce(Response.json({
++    plan_type: "pro",
++    rate_limit: { limit_reached: false },
++  }));
++  await expect(recoverCodexRateLimitLocks("codex", model)).resolves.toBe(true);
++  expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
++  expect(await db.getProviderConnectionById(conn.id)).toMatchObject({ testStatus: "active", [lock]: null });
++});
++
++it("bounds synchronous Codex quota probes by deadlineAt and client signal", async () => {
++  const { proxyAwareFetch } = await import("../../open-sse/utils/proxyFetch.js");
++  const { recoverCodexRateLimitLocks } = await import("../../src/sse/services/codexQuotaRecovery.js");
++  const conn = await seed();
++  await auth.markAccountUnavailable(conn.id, 429, "usage_limit_reached", "codex", model, Date.now() + 60_000);
++
++  let observedSignal = null;
++  proxyAwareFetch.mockImplementationOnce((_url, options) => new Promise((_resolve, reject) => {
++    observedSignal = options?.signal || null;
++    observedSignal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
++  }));
++
++  const started = Date.now();
++  const recovered = await recoverCodexRateLimitLocks("codex", model, { deadlineAt: started + 80 });
++  expect(recovered).toBe(false);
++  expect(observedSignal?.aborted).toBe(true);
++  expect(Date.now() - started).toBeLessThan(1500);
++
++  // Already-aborted signal skips probing before hitting fetch
++  proxyAwareFetch.mockClear();
++  const ctrl = new AbortController();
++  ctrl.abort("cancelled");
++  await expect(recoverCodexRateLimitLocks("codex", model, { signal: ctrl.signal })).resolves.toBe(false);
++  expect(proxyAwareFetch).not.toHaveBeenCalled();
++});
+diff --git a/tests/unit/codex-stt-persisted-refresh.test.js b/tests/unit/codex-stt-persisted-refresh.test.js
+index 312c6290..3d8107b5 100644
+--- a/tests/unit/codex-stt-persisted-refresh.test.js
++++ b/tests/unit/codex-stt-persisted-refresh.test.js
+@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
+ import { readFileSync } from "node:fs";
+ import { spawn } from "node:child_process";
+ import { Readable } from "node:stream";
+-const mocks = vi.hoisted(() => ({ update: vi.fn(), latest: vi.fn(), fetch: vi.fn(), refresh: vi.fn(), httpsRequest: vi.fn() }));
++const mocks = vi.hoisted(() => ({ update: vi.fn(), latest: vi.fn(), fetch: vi.fn(), refresh: vi.fn(), shouldRefresh: vi.fn(() => true), httpsRequest: vi.fn(), markUnavailable: vi.fn(async () => ({ shouldFallback: false })) }));
+ vi.mock("node:https", () => ({ default: { request: mocks.httpsRequest } }));
+ // The OAuth fixture already contains mono 24 kHz PCM16. Only emulate the external decoder.
+ vi.mock("node:child_process", async (original) => ({
+@@ -27,12 +27,12 @@ const credentials = {
+ };
+ vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({ requireApiKey: true }), getProviderConnectionById: mocks.latest, updateProviderConnection: mocks.update }));
+ vi.mock("@/lib/localDb.js", () => ({ getSettings: async () => ({ requireApiKey: true }), getProviderConnectionById: mocks.latest, updateProviderConnection: mocks.update }));
+-vi.mock("@/sse/services/auth.js", () => ({ extractApiKey: () => "offline-key", isValidApiKey: async () => true, getProviderCredentials: async () => credentials, clearAccountError: async () => {}, markAccountUnavailable: async () => ({ shouldFallback: false }) }));
++vi.mock("@/sse/services/auth.js", () => ({ extractApiKey: () => "offline-key", isValidApiKey: async () => true, getProviderCredentials: async () => credentials, clearAccountError: async () => {}, markAccountUnavailable: mocks.markUnavailable }));
+ vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: (url, options) => options.directFetch(url, options) }));
+ vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async () => ({ provider: "codex", model: "transcribe" }) }));
+ vi.mock("@/sse/services/keyAccess.js", () => ({ getKeyAccessContext: async () => ({}), enforceKeyAccessResolved: async () => null }));
+ vi.mock("@/lib/network/connectionProxy.js", () => ({ resolveConnectionProxyConfig: async () => ({}) }));
+-vi.mock("open-sse/services/oauthCredentialManager.js", () => ({ shouldRefreshCredentials: () => true, refreshProviderCredentials: mocks.refresh }));
++vi.mock("open-sse/services/oauthCredentialManager.js", () => ({ shouldRefreshCredentials: (...args) => mocks.shouldRefresh(...args), refreshProviderCredentials: mocks.refresh }));
+ const { POST } = await import("../../src/app/api/v1/audio/transcriptions/route.js");
+ function request() {
+   const pcm = Buffer.alloc(44 + 4800);
+@@ -45,6 +45,7 @@ function request() {
+ }
+ beforeEach(() => {
+   vi.clearAllMocks(); mocks.latest.mockResolvedValue(null); mocks.update.mockResolvedValue({ id: credentials.connectionId });
++  mocks.shouldRefresh.mockReturnValue(true);
+   mocks.refresh.mockResolvedValue({ accessToken: "offline-refreshed-token", refreshToken: "offline-rotated-refresh", expiresIn: 3600, providerSpecificData: { chatgptAccountId: "account" }, lastRefreshAt: new Date().toISOString() });
+   mocks.fetch.mockImplementation(async () => Response.json({ text: "persisted" }));
+   mocks.httpsRequest.mockImplementation((_url, options, callback) => {
+@@ -75,7 +76,7 @@ it("rejects invalid refreshed tokens before contacting transcription upstream",
+   expect(mocks.refresh).toHaveBeenCalledTimes(1);
+   expect(mocks.httpsRequest).not.toHaveBeenCalled();
+ });
+-it("reports missing ffmpeg without sending upstream audio", async () => {
++it("reports missing ffmpeg without sending upstream audio or marking the account unavailable", async () => {
+   spawn.mockImplementationOnce(() => {
+     const child = new EventEmitter();
+     child.stdout = new EventEmitter();
+@@ -86,4 +87,44 @@ it("reports missing ffmpeg without sending upstream audio", async () => {
+   expect(response.status).toBe(503);
+   expect(await response.text()).toContain("ffmpeg");
+   expect(mocks.httpsRequest).not.toHaveBeenCalled();
++  expect(mocks.markUnavailable).not.toHaveBeenCalled();
++});
++it("classifies ffmpeg SIGKILL timeout as 504 instead of 400", async () => {
++  spawn.mockImplementationOnce(() => {
++    const child = new EventEmitter();
++    child.stdout = new EventEmitter();
++    queueMicrotask(() => child.emit("close", null, "SIGKILL"));
++    return child;
++  });
++  const response = await POST(request());
++  expect(response.status).toBe(504);
++  expect(await response.text()).toContain("timed out");
++  expect(mocks.httpsRequest).not.toHaveBeenCalled();
++  expect(mocks.markUnavailable).not.toHaveBeenCalled();
++});
++it("runs reactive persisted refresh on upstream 403 just like 401", async () => {
++  credentials.expiresAt = "2099-01-01T00:00:00.000Z";
++  mocks.shouldRefresh.mockReturnValueOnce(false);
++  let attempt = 0;
++  mocks.httpsRequest.mockImplementation((_url, options, callback) => {
++    attempt++;
++    const req = new EventEmitter();
++    req.end = (body) => {
++      const statusCode = attempt === 1 ? 403 : 200;
++      const response = Readable.from([Buffer.from(JSON.stringify(statusCode === 200 ? { text: "after-403-refresh" } : { error: "forbidden" }))]);
++      response.headers = { "content-type": "application/json" }; response.statusCode = statusCode; response.statusMessage = statusCode === 200 ? "OK" : "Forbidden";
++      callback(response); req.options = options; req.body = body;
++    };
++    return req;
++  });
++  try {
++    const response = await POST(request());
++    expect(response.status).toBe(200);
++    expect(await response.json()).toEqual({ text: "after-403-refresh" });
++    expect(mocks.refresh).toHaveBeenCalledTimes(1);
++    expect(mocks.httpsRequest).toHaveBeenCalledTimes(2);
++    expect(mocks.markUnavailable).not.toHaveBeenCalled();
++  } finally {
++    credentials.expiresAt = "2000-01-01T00:00:00.000Z";
++  }
+ });
+-- 
+2.55.0
+
