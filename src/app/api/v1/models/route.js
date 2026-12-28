@@ -24,6 +24,8 @@ import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
 import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
 import { resolveCodeBuddyModels } from "open-sse/services/codebuddyModels.js";
+import { getModelInfoCore, resolveProviderAlias } from "open-sse/services/model.js";
+import { extractThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
 import { installCodeBuddyMetadataSource } from "open-sse/providers/codebuddyMetadataOverride.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
@@ -61,7 +63,7 @@ const ALIAS_TO_PROVIDER_ID = {
   ...ALIAS_TO_ID,
 };
 
-function comboSeatCapabilities(seat) {
+function comboSeatInfo(seat, compatiblePrefixes) {
   const slash = seat.indexOf("/");
   if (slash <= 0) return null;
   const alias = seat.slice(0, slash);
@@ -69,7 +71,9 @@ function comboSeatCapabilities(seat) {
   // capability lookup — it is not part of the model id. Otherwise the lookup
   // misses the provider-scoped catalog entry and falls through to a default.
   const model = seat.slice(slash + 1).replace(/\([^()]+\)\s*$/, "").trim();
-  return getCapabilitiesForModel(ALIAS_TO_PROVIDER_ID[alias] || alias, model);
+  const compatibleId = compatiblePrefixes.get(alias);
+  const provider = compatibleId || ALIAS_TO_PROVIDER_ID[alias] || resolveProviderAlias(alias);
+  return { provider, model, caps: getCapabilitiesForModel(provider, model, compatibleId ? alias : provider) };
 }
 
 const OPENCODE_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -386,7 +390,7 @@ function comboMatchesKinds(combo, kindFilter) {
 // treated as a literal model and publishes the 200k floor. Expand nested
 // names (cycle-guarded) so the published window is the true min across the
 // whole chain.
-function comboSeatLimits(combo, combosByName, visiting = new Set()) {
+function comboSeatLimits(combo, combosByName, seatInfo, visiting = new Set()) {
   const name = typeof combo?.name === "string" ? combo.name : null;
   if (name) {
     if (visiting.has(name)) return { contextWindow: undefined, maxOutput: undefined };
@@ -395,20 +399,30 @@ function comboSeatLimits(combo, combosByName, visiting = new Set()) {
 
   let contextWindow = Infinity;
   let maxOutput = Infinity;
+  // Intersect only reachable leaves: a cycle has no vote, a non-reasoning leaf contributes [].
+  let thinkingLevels;
+  function includeLevels(levels) {
+    if (levels === undefined) return;
+    thinkingLevels = thinkingLevels === undefined ? levels : thinkingLevels.filter(level => levels.includes(level));
+  }
   try {
     for (const seat of Array.isArray(combo?.models) ? combo.models : []) {
-      if (typeof seat !== "string") continue;
+      if (typeof seat !== "string" || !seat) continue;
       const slash = seat.indexOf("/");
       if (slash <= 0) {
         const nested = combosByName.get(seat);
         if (nested) {
-          const nestedLimits = comboSeatLimits(nested, combosByName, visiting);
+          const nestedLimits = comboSeatLimits(nested, combosByName, seatInfo, visiting);
           if (Number.isFinite(nestedLimits.contextWindow)) contextWindow = Math.min(contextWindow, nestedLimits.contextWindow);
           if (Number.isFinite(nestedLimits.maxOutput)) maxOutput = Math.min(maxOutput, nestedLimits.maxOutput);
+          if (nestedLimits.thinkingLevels !== undefined) includeLevels(seat === nested.name ? nestedLimits.thinkingLevels : []);
           continue;
         }
       }
-      const caps = comboSeatCapabilities(seat) || getCapabilitiesForModel(null, seat);
+      const info = seatInfo(seat);
+      const caps = info?.caps ?? getCapabilitiesForModel(null, seat);
+      const pinned = info && info.model !== seat.slice(slash + 1).trim();
+      includeLevels(pinned ? [] : getThinkingLevels(info?.provider ?? null, info?.model ?? seat, caps) ?? []);
       if (Number.isFinite(caps?.contextWindow)) contextWindow = Math.min(contextWindow, caps.contextWindow);
       if (Number.isFinite(caps?.maxOutput)) maxOutput = Math.min(maxOutput, caps.maxOutput);
     }
@@ -419,6 +433,7 @@ function comboSeatLimits(combo, combosByName, visiting = new Set()) {
   return {
     contextWindow: Number.isFinite(contextWindow) ? contextWindow : undefined,
     maxOutput: Number.isFinite(maxOutput) ? maxOutput : undefined,
+    thinkingLevels,
   };
 }
 
@@ -506,6 +521,32 @@ export async function buildModelsList(kindFilter, options = {}) {
     }
   }
 
+  const compatiblePrefixes = new Map();
+  for (const [id, conn] of activeConnectionByProvider) {
+    if (!isOpenAICompatibleProvider(id) && !isAnthropicCompatibleProvider(id)) continue;
+    const prefix = conn.providerSpecificData?.prefix?.trim();
+    if (prefix && !ALIAS_TO_PROVIDER_ID[prefix] && !AI_PROVIDERS[prefix] && resolveProviderAlias(prefix) === prefix) compatiblePrefixes.set(prefix, id);
+  }
+  const seatInfo = seat => comboSeatInfo(seat, compatiblePrefixes);
+  const comboNames = new Set(combos.map(c => c.name));
+  const pinnedCombos = new Map();
+  const resolveSeat = async seat => {
+    if (typeof seat !== "string" || !seat || seat.includes("/") || comboNames.has(seat)) return seat;
+    const { cleanModel, suffix } = extractThinkingSuffix(seat);
+    if (suffix && comboNames.has(cleanModel)) {
+      pinnedCombos.set(seat, cleanModel);
+      return seat;
+    }
+    const target = await getModelInfoCore(seat, modelAliases);
+    // Match the bare Claude fallback in the chat route without querying the DB per seat.
+    const provider = target.provider === "anthropic" && !activeConnectionByProvider.has("anthropic") && activeConnectionByProvider.has("claude")
+      ? "claude" : target.provider;
+    return `${provider}/${target.model}`;
+  };
+  combos = await Promise.all(combos.map(async combo => Array.isArray(combo.models)
+    ? { ...combo, models: await Promise.all(combo.models.map(resolveSeat)) }
+    : combo));
+
   const models = [];
   const combosByName = new Map(
     combos.filter((c) => typeof c?.name === "string").map((c) => [c.name, c]),
@@ -513,6 +554,12 @@ export async function buildModelsList(kindFilter, options = {}) {
 
   // Lookup map so aggregateComboCapabilities can recursively resolve nested combos
   const comboByName = Object.fromEntries(combos.map((c) => [c.name, c.models]));
+
+  // A suffixed reference routes to the same combo but pins the effort of its reachable leaves.
+  for (const [seat, name] of pinnedCombos) {
+    combosByName.set(seat, combosByName.get(name));
+    comboByName[seat] = comboByName[name];
+  }
 
   // Combos first (filtered by kind). Web combos expose `kind` so AI knows search vs fetch.
   for (const combo of combos) {
@@ -525,15 +572,16 @@ export async function buildModelsList(kindFilter, options = {}) {
     if (combo.kind === "webSearch" || combo.kind === "webFetch") {
       entry.kind = combo.kind;
     } else {
-      const comboCaps = aggregateComboCapabilities(combo.models, comboByName, comboSeatCapabilities);
+      const comboCaps = aggregateComboCapabilities(combo.models, comboByName, seat => seatInfo(seat)?.caps ?? null);
       if (comboCaps) entry.capabilities = comboCaps;
       // Any seat can serve the request, so the only window a combo can promise is
       // its smallest. Combo entries were the only models on this endpoint that
       // published no limits at all, which leaves a client to guess from the name —
       // and it guesses high (see the snake_case note on the per-provider path).
-      const { contextWindow, maxOutput } = comboSeatLimits(combo, combosByName);
+      const { contextWindow, maxOutput, thinkingLevels } = comboSeatLimits(combo, combosByName, seatInfo);
       if (Number.isFinite(contextWindow)) entry.context_length = contextWindow;
       if (Number.isFinite(maxOutput)) entry.max_completion_tokens = maxOutput;
+      if (thinkingLevels?.length) entry.thinking_levels = thinkingLevels;
     }
     models.push(entry);
   }
