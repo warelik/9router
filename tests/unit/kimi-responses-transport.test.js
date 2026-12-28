@@ -89,14 +89,19 @@ const RESPONSE_BY_FORMAT = {
   },
 };
 
-async function route(model, sourceFormat) {
-  executeMock.mockImplementationOnce(async ({ credentials }) => {
+async function route(model, sourceFormat, overrides = {}, providerThinking = null) {
+  executeMock.mockImplementationOnce(async ({ credentials, stream }) => {
     const rt = credentials.runtimeTransport;
     const format = rt?.format || "claude";
+    const payload = RESPONSE_BY_FORMAT[format] || RESPONSE_BY_FORMAT.claude;
+    const sse = stream && format === "openai-responses";
+    const responseBody = sse
+      ? `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: payload })}\n\n`
+      : JSON.stringify(payload);
     return {
-      response: new Response(JSON.stringify(RESPONSE_BY_FORMAT[format] || RESPONSE_BY_FORMAT.claude), {
+      response: new Response(responseBody, {
         status: 200,
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": sse ? "text/event-stream" : "application/json" },
       }),
       url: rt ? urlOf(rt) : urlOf(transportFor("claude")),
       headers: {},
@@ -112,11 +117,12 @@ async function route(model, sourceFormat) {
 
   const credentials = { apiKey: "test-key", providerSpecificData: {} };
   const result = await handleChatCore({
-    body,
+    body: { ...body, ...overrides },
     modelInfo: { provider: "kimi", model },
     credentials,
     connectionId: "kimi-route-test",
     sourceFormatOverride: sourceFormat,
+    providerThinking,
     log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
   });
 
@@ -164,6 +170,64 @@ describe("kimi /responses transport routing (via real handleChatCore)", () => {
       expect(result.success).toBe(true);
       expect(runtimeTransport?.format).toBe("claude");
       expect(effectiveUrl).toBe(urlOf(transportFor("claude")));
+    });
+  }
+
+  for (const stream of [false, true]) {
+    it.each([
+      { model: "k3.2-flash", effort: "low" },
+      { model: "k3.2-flash", effort: "high" },
+      { model: "k3.2-flash", effort: "max" },
+      { model: "k3.2-flash(low)", effort: "low", suffix: true },
+      { model: "k3.2-flash( low )", effort: "low", suffix: true },
+      { model: "k3.2-flash(high) ", effort: "high", suffix: true },
+    ])(`preserves $model image and effort $effort (stream=${stream})`, async ({ model, effort, suffix }) => {
+      const image = {
+        type: "input_image",
+        image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+      };
+      const { result } = await route(model, "openai-responses", {
+        stream,
+        ...(!suffix && { reasoning: { effort, summary: "auto" } }),
+        input: [{
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Read this" }, { ...image }],
+        }],
+      });
+      expect(result.success).toBe(true);
+      if (stream) await result.response.text();
+
+      const call = executeMock.mock.calls.at(-1)[0];
+      expect(call.stream).toBe(stream);
+      expect(call.credentials.runtimeTransport.format).toBe("openai-responses");
+      const sent = new DefaultExecutor("kimi").transformRequest(call.model, call.body, call.stream, call.credentials);
+      expect(sent.reasoning).toEqual(suffix ? { effort } : { effort, summary: "auto" });
+      expect(sent.reasoning_effort).toBeUndefined();
+      expect(sent.input[0].content).toContainEqual(image);
+    });
+
+    it.each(["low", "on", "off"])(`keeps explicit Responses effort over provider mode %s (stream=${stream})`, async (mode) => {
+      const { result } = await route("k3.2-flash", "openai-responses", {
+        stream, reasoning: { effort: "max", summary: "auto" },
+      }, { mode });
+      expect(result.success).toBe(true);
+      if (stream) await result.response.text();
+      const call = executeMock.mock.calls.at(-1)[0];
+      const sent = new DefaultExecutor("kimi").transformRequest(call.model, call.body, call.stream, call.credentials);
+      expect(sent.reasoning).toEqual({ effort: "max", summary: "auto" });
+      expect(sent.reasoning_effort).toBeUndefined();
+      expect(sent.thinking).toBeUndefined();
+    });
+
+    it(`uses the provider default when Responses effort is absent (stream=${stream})`, async () => {
+      const { result } = await route("k3.2-flash", "openai-responses", { stream }, { mode: "low" });
+      expect(result.success).toBe(true);
+      if (stream) await result.response.text();
+      const call = executeMock.mock.calls.at(-1)[0];
+      const sent = new DefaultExecutor("kimi").transformRequest(call.model, call.body, call.stream, call.credentials);
+      expect(sent.reasoning).toEqual({ effort: "low" });
+      expect(sent.reasoning_effort).toBeUndefined();
     });
   }
 });

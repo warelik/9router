@@ -134,7 +134,8 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
 
   // Inject provider-level thinking config override (only if client hasn't set)
   // on/off → extended type (body.thinking), none/low/medium/high → effort type (body.reasoning_effort)
-  if (!nativeGemini && providerThinking?.mode && providerThinking.mode !== "auto") {
+  const hasResponsesEffort = sourceFormat === FORMATS.OPENAI_RESPONSES && body.reasoning?.effort != null;
+  if (!nativeGemini && !hasResponsesEffort && providerThinking?.mode && providerThinking.mode !== "auto") {
     const mode = providerThinking.mode;
     if (mode === "on" && !body.thinking) {
       console.log("Injecting provider-level thinking config override: on");
