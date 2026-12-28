@@ -1,0 +1,497 @@
+diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
+index c1b2418..e38d427 100644
+--- a/open-sse/handlers/chatCore.js
++++ b/open-sse/handlers/chatCore.js
+@@ -134,7 +134,8 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
+ 
+   // Inject provider-level thinking config override (only if client hasn't set)
+   // on/off → extended type (body.thinking), none/low/medium/high → effort type (body.reasoning_effort)
+-  if (!nativeGemini && providerThinking?.mode && providerThinking.mode !== "auto") {
++  const hasResponsesEffort = sourceFormat === FORMATS.OPENAI_RESPONSES && body.reasoning?.effort != null;
++  if (!nativeGemini && !hasResponsesEffort && providerThinking?.mode && providerThinking.mode !== "auto") {
+     const mode = providerThinking.mode;
+     if (mode === "on" && !body.thinking) {
+       console.log("Injecting provider-level thinking config override: on");
+diff --git a/open-sse/providers/capabilities.js b/open-sse/providers/capabilities.js
+index b003763..2f4038c 100644
+--- a/open-sse/providers/capabilities.js
++++ b/open-sse/providers/capabilities.js
+@@ -218,6 +218,7 @@ export const MODEL_CAPABILITIES = {
+   // Kimi Code's official ids omit the "kimi-" platform prefix.
+   "k3.1-pro":          { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 131072 },
+   "k3.1-pro-highspeed": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 131072 },
++  "k3.2-flash":        { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, thinkingLevels: ["low", "high", "max"], contextWindow: 1048576, maxOutput: 131072 },
+   "kimi-for-coding":   { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 262144, maxOutput: 65536 },
+   "kimi-for-coding-highspeed": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 262144, maxOutput: 65536 },
+   "kimi-k2.7-code":    { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 262144, maxOutput: 65536 },
+@@ -1170,6 +1171,9 @@ function isCommandCodeTextOnly(model) {
+ export function getCapabilitiesForModel(provider, model, catalogProvider = provider) {
+   if (!model) return { ...DEFAULT_CAPABILITIES };
+ 
++  // A combo can forward its effort suffix to the media filter before translation.
++  if (/^k3\.2-flash\s*\(\s*(?:none|off|auto|minimal|low|medium|high|xhigh|max|ultra|\d+)\s*\)\s*$/i.test(model)) model = "k3.2-flash";
++
+   // Canonical exact lookup strips vendor prefix: "anthropic/claude-opus-4.7" -> "claude-opus-4.7".
+   const baseModel = model.includes("/") ? model.split("/").pop() : model;
+ 
+diff --git a/open-sse/providers/registry/kimi.js b/open-sse/providers/registry/kimi.js
+index f16acae..e3206ff 100644
+--- a/open-sse/providers/registry/kimi.js
++++ b/open-sse/providers/registry/kimi.js
+@@ -68,6 +68,7 @@ export default {
+     { id: "k3", name: "Kimi K3 (Code)" },
+     { id: "k3.1-pro", name: "Kimi K3.1 Pro (Code)" },
+     { id: "k3.1-pro-highspeed", name: "Kimi K3.1 Pro Highspeed (Code)" },
++    { id: "k3.2-flash", name: "Kimi K3.2 Flash (Code)" },
+     // Kimi Code subscription stable ids (map to K2.7 Code backend)
+     { id: "kimi-for-coding", name: "Kimi for Coding" },
+     { id: "kimi-for-coding-highspeed", name: "Kimi for Coding Highspeed" },
+diff --git a/src/app/api/v1/models/route.js b/src/app/api/v1/models/route.js
+index aa9e0c4..1afb5e4 100644
+--- a/src/app/api/v1/models/route.js
++++ b/src/app/api/v1/models/route.js
+@@ -24,6 +24,8 @@ import { resolveZedModels } from "open-sse/shared/zedAuth.js";
+ import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
+ import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
+ import { resolveCodeBuddyModels } from "open-sse/services/codebuddyModels.js";
++import { getModelInfoCore, resolveProviderAlias } from "open-sse/services/model.js";
++import { extractThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
+ import { installCodeBuddyMetadataSource } from "open-sse/providers/codebuddyMetadataOverride.js";
+ import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
+ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+@@ -61,7 +63,7 @@ const ALIAS_TO_PROVIDER_ID = {
+   ...ALIAS_TO_ID,
+ };
+ 
+-function comboSeatCapabilities(seat) {
++function comboSeatInfo(seat, compatiblePrefixes) {
+   const slash = seat.indexOf("/");
+   if (slash <= 0) return null;
+   const alias = seat.slice(0, slash);
+@@ -69,7 +71,9 @@ function comboSeatCapabilities(seat) {
+   // capability lookup — it is not part of the model id. Otherwise the lookup
+   // misses the provider-scoped catalog entry and falls through to a default.
+   const model = seat.slice(slash + 1).replace(/\([^()]+\)\s*$/, "").trim();
+-  return getCapabilitiesForModel(ALIAS_TO_PROVIDER_ID[alias] || alias, model);
++  const compatibleId = compatiblePrefixes.get(alias);
++  const provider = compatibleId || ALIAS_TO_PROVIDER_ID[alias] || resolveProviderAlias(alias);
++  return { provider, model, caps: getCapabilitiesForModel(provider, model, compatibleId ? alias : provider) };
+ }
+ 
+ const OPENCODE_CACHE_TTL_MS = 5 * 60 * 1000;
+@@ -386,7 +390,7 @@ function comboMatchesKinds(combo, kindFilter) {
+ // treated as a literal model and publishes the 200k floor. Expand nested
+ // names (cycle-guarded) so the published window is the true min across the
+ // whole chain.
+-function comboSeatLimits(combo, combosByName, visiting = new Set()) {
++function comboSeatLimits(combo, combosByName, seatInfo, visiting = new Set()) {
+   const name = typeof combo?.name === "string" ? combo.name : null;
+   if (name) {
+     if (visiting.has(name)) return { contextWindow: undefined, maxOutput: undefined };
+@@ -395,20 +399,30 @@ function comboSeatLimits(combo, combosByName, visiting = new Set()) {
+ 
+   let contextWindow = Infinity;
+   let maxOutput = Infinity;
++  // Intersect only reachable leaves: a cycle has no vote, a non-reasoning leaf contributes [].
++  let thinkingLevels;
++  function includeLevels(levels) {
++    if (levels === undefined) return;
++    thinkingLevels = thinkingLevels === undefined ? levels : thinkingLevels.filter(level => levels.includes(level));
++  }
+   try {
+     for (const seat of Array.isArray(combo?.models) ? combo.models : []) {
+-      if (typeof seat !== "string") continue;
++      if (typeof seat !== "string" || !seat) continue;
+       const slash = seat.indexOf("/");
+       if (slash <= 0) {
+         const nested = combosByName.get(seat);
+         if (nested) {
+-          const nestedLimits = comboSeatLimits(nested, combosByName, visiting);
++          const nestedLimits = comboSeatLimits(nested, combosByName, seatInfo, visiting);
+           if (Number.isFinite(nestedLimits.contextWindow)) contextWindow = Math.min(contextWindow, nestedLimits.contextWindow);
+           if (Number.isFinite(nestedLimits.maxOutput)) maxOutput = Math.min(maxOutput, nestedLimits.maxOutput);
++          if (nestedLimits.thinkingLevels !== undefined) includeLevels(seat === nested.name ? nestedLimits.thinkingLevels : []);
+           continue;
+         }
+       }
+-      const caps = comboSeatCapabilities(seat) || getCapabilitiesForModel(null, seat);
++      const info = seatInfo(seat);
++      const caps = info?.caps ?? getCapabilitiesForModel(null, seat);
++      const pinned = info && info.model !== seat.slice(slash + 1).trim();
++      includeLevels(pinned ? [] : getThinkingLevels(info?.provider ?? null, info?.model ?? seat, caps) ?? []);
+       if (Number.isFinite(caps?.contextWindow)) contextWindow = Math.min(contextWindow, caps.contextWindow);
+       if (Number.isFinite(caps?.maxOutput)) maxOutput = Math.min(maxOutput, caps.maxOutput);
+     }
+@@ -419,6 +433,7 @@ function comboSeatLimits(combo, combosByName, visiting = new Set()) {
+   return {
+     contextWindow: Number.isFinite(contextWindow) ? contextWindow : undefined,
+     maxOutput: Number.isFinite(maxOutput) ? maxOutput : undefined,
++    thinkingLevels,
+   };
+ }
+ 
+@@ -506,6 +521,32 @@ export async function buildModelsList(kindFilter, options = {}) {
+     }
+   }
+ 
++  const compatiblePrefixes = new Map();
++  for (const [id, conn] of activeConnectionByProvider) {
++    if (!isOpenAICompatibleProvider(id) && !isAnthropicCompatibleProvider(id)) continue;
++    const prefix = conn.providerSpecificData?.prefix?.trim();
++    if (prefix && !ALIAS_TO_PROVIDER_ID[prefix] && !AI_PROVIDERS[prefix] && resolveProviderAlias(prefix) === prefix) compatiblePrefixes.set(prefix, id);
++  }
++  const seatInfo = seat => comboSeatInfo(seat, compatiblePrefixes);
++  const comboNames = new Set(combos.map(c => c.name));
++  const pinnedCombos = new Map();
++  const resolveSeat = async seat => {
++    if (typeof seat !== "string" || !seat || seat.includes("/") || comboNames.has(seat)) return seat;
++    const { cleanModel, suffix } = extractThinkingSuffix(seat);
++    if (suffix && comboNames.has(cleanModel)) {
++      pinnedCombos.set(seat, cleanModel);
++      return seat;
++    }
++    const target = await getModelInfoCore(seat, modelAliases);
++    // Match the bare Claude fallback in the chat route without querying the DB per seat.
++    const provider = target.provider === "anthropic" && !activeConnectionByProvider.has("anthropic") && activeConnectionByProvider.has("claude")
++      ? "claude" : target.provider;
++    return `${provider}/${target.model}`;
++  };
++  combos = await Promise.all(combos.map(async combo => Array.isArray(combo.models)
++    ? { ...combo, models: await Promise.all(combo.models.map(resolveSeat)) }
++    : combo));
++
+   const models = [];
+   const combosByName = new Map(
+     combos.filter((c) => typeof c?.name === "string").map((c) => [c.name, c]),
+@@ -514,6 +555,12 @@ export async function buildModelsList(kindFilter, options = {}) {
+   // Lookup map so aggregateComboCapabilities can recursively resolve nested combos
+   const comboByName = Object.fromEntries(combos.map((c) => [c.name, c.models]));
+ 
++  // A suffixed reference routes to the same combo but pins the effort of its reachable leaves.
++  for (const [seat, name] of pinnedCombos) {
++    combosByName.set(seat, combosByName.get(name));
++    comboByName[seat] = comboByName[name];
++  }
++
+   // Combos first (filtered by kind). Web combos expose `kind` so AI knows search vs fetch.
+   for (const combo of combos) {
+     if (!comboMatchesKinds(combo, kindFilter)) continue;
+@@ -525,15 +572,16 @@ export async function buildModelsList(kindFilter, options = {}) {
+     if (combo.kind === "webSearch" || combo.kind === "webFetch") {
+       entry.kind = combo.kind;
+     } else {
+-      const comboCaps = aggregateComboCapabilities(combo.models, comboByName, comboSeatCapabilities);
++      const comboCaps = aggregateComboCapabilities(combo.models, comboByName, seat => seatInfo(seat)?.caps ?? null);
+       if (comboCaps) entry.capabilities = comboCaps;
+       // Any seat can serve the request, so the only window a combo can promise is
+       // its smallest. Combo entries were the only models on this endpoint that
+       // published no limits at all, which leaves a client to guess from the name —
+       // and it guesses high (see the snake_case note on the per-provider path).
+-      const { contextWindow, maxOutput } = comboSeatLimits(combo, combosByName);
++      const { contextWindow, maxOutput, thinkingLevels } = comboSeatLimits(combo, combosByName, seatInfo);
+       if (Number.isFinite(contextWindow)) entry.context_length = contextWindow;
+       if (Number.isFinite(maxOutput)) entry.max_completion_tokens = maxOutput;
++      if (thinkingLevels?.length) entry.thinking_levels = thinkingLevels;
+     }
+     models.push(entry);
+   }
+diff --git a/tests/unit/kimi-k32-flash.test.js b/tests/unit/kimi-k32-flash.test.js
+new file mode 100644
+index 0000000..05bc73a
+--- /dev/null
++++ b/tests/unit/kimi-k32-flash.test.js
+@@ -0,0 +1,187 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { getCapabilitiesForModel, setCatalogSource } from "open-sse/providers/capabilities.js";
++import { getModelsByProviderId } from "open-sse/config/providerModels.js";
++
++const { combos } = vi.hoisted(() => ({
++  combos: [
++    { name: ".kimi-flash", models: ["kimi/k3.2-flash"] },
++    { name: "inferred", models: ["kimi/k3.2-flash", "gpt-6.3-astra"] },
++    { name: "explicit", models: ["kimi/k3.2-flash", "codex/gpt-6.3-astra"] },
++    { name: "nested", models: ["kimi/k3.1-pro", ".kimi-flash"] },
++    { name: "pinned-nested", models: [".kimi-flash(low)"] },
++    { name: "pinned-parent", models: [".kimi-flash", "pinned-nested"] },
++    { name: "mixed", models: [".kimi-flash", "kimi/k3.2-unknown"] },
++    { name: "fixed", models: ["kimi/k3.2-flash(high)"] },
++    { name: "loop", models: [".kimi-flash", "loop"] },
++    { name: "only-loop", models: ["only-loop"] },
++    { name: "indirect-left", models: ["indirect-right", ".kimi-flash"] },
++    { name: "indirect-right", models: ["indirect-left"] },
++    { name: "empty", models: [] },
++    { name: "empty-first", models: ["empty", ".kimi-flash", ""] },
++    { name: "empty-last", models: ["", ".kimi-flash", "empty"] },
++    { name: "empty-pinned", models: ["empty(low)", ".kimi-flash"] },
++    { name: "loop-pinned", models: ["only-loop(low)", ".kimi-flash"] },
++    { name: "empty-mixed-first", models: ["empty", ".kimi-flash", "kimi/k3.2-unknown"] },
++    { name: "empty-mixed-last", models: [".kimi-flash", "kimi/k3.2-unknown", "empty"] },
++    { name: "alias-string", models: ["flash-string"] },
++    { name: "alias-object", models: ["flash-object"] },
++    { name: "alias-pinned", models: ["flash-pinned"] },
++    { name: "collision", models: [".kimi-flash"] },
++    { name: "compatible", models: ["kimi/k3.2-flash", "desk/gpt-5.6"] },
++    { name: "compatible-leaf", models: ["desk/gpt-5.6"] },
++    { name: "compatible-nested", models: ["compatible-leaf"] },
++    { name: "provider-prefix-collision", models: ["kimi/gpt-5.6"] },
++    { name: "bazaar-alias", models: ["kimi/k3.2-flash", "bazaar-link/minimax-m3.1-flash"] },
++    { name: "bazaar-canonical", models: ["kimi/k3.2-flash", "bazaarlink/minimax-m3.1-flash"] },
++  ],
++}));
++vi.mock("@/lib/localDb", () => ({
++  getProviderConnections: async () => [
++    { id: "kimi-test", provider: "kimi", isActive: true },
++    { id: "desk-test", provider: "openai-compatible-chat-123", isActive: true, providerSpecificData: { prefix: "desk", enabledModels: ["gpt-5.6"] } },
++    { id: "collision-test", provider: "openai-compatible-chat-456", isActive: true, providerSpecificData: { prefix: "kimi", enabledModels: ["gpt-5.6"] } },
++    { id: "bazaar-test", provider: "bazaarlink", isActive: true },
++    { id: "bazaar-collision-test", provider: "openai-compatible-chat-789", isActive: true, providerSpecificData: { prefix: "bazaar-link", enabledModels: ["minimax-m3.1-flash"] } },
++  ],
++  getCombos: async () => combos,
++  getCustomModels: async () => [],
++  getModelAliases: async () => ({
++    "flash-string": "kimi/k3.2-flash",
++    "flash-object": { provider: "kimi", model: "k3.2-flash" },
++    "flash-pinned": "kimi/k3.2-flash(high)",
++    ".kimi-flash": "kimi/k3.2-unknown",
++    ".kimi-flash(low)": "kimi/k3.2-unknown",
++  }),
++}));
++vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
++vi.mock("@/lib/db/repos/connectionsRepo.js", () => ({ readProviderCatalogs: async () => new Map() }));
++
++const { buildModelsList } = await import("../../src/app/api/v1/models/route.js");
++const LEVELS = ["low", "high", "max"];
++
++beforeEach(() => vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Unexpected network request"))));
++afterEach(() => {
++  vi.unstubAllGlobals();
++  setCatalogSource(null);
++});
++
++describe("Kimi Code K3.2 Flash metadata", () => {
++  it("registers the exact model without assigning vision or reasoning to unknown K3.2 ids", () => {
++    expect(getModelsByProviderId("kimi")).toContainEqual({ id: "k3.2-flash", name: "Kimi K3.2 Flash (Code)" });
++    expect(getCapabilitiesForModel("kimi", "k3.2-unknown")).toMatchObject({ reasoning: false, vision: false });
++    expect(getCapabilitiesForModel("kimi", "k3.2-flash(preview)")).toMatchObject({ reasoning: false, vision: false });
++  });
++
++  it("recognizes router effort suffixes for Kimi aliases without broadening other models", () => {
++    for (const provider of ["kimi", "kmc", "kimi-coding"]) {
++      for (const suffix of ["none", "off", "auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "8192", " LOW "]) {
++        expect(getCapabilitiesForModel(provider, `k3.2-flash(${suffix}) `)).toMatchObject({
++          reasoning: true, vision: true,
++        });
++      }
++      expect(getCapabilitiesForModel(provider, "k3.2-unknown(low)")).toMatchObject({ reasoning: false, vision: false });
++    }
++  });
++
++  it("advertises K3.2 Flash limits, modalities and levels for the model and its combo", async () => {
++    const models = await buildModelsList(["llm"], { skipDynamicFetch: true });
++    for (const id of ["kimi/k3.2-flash", ".kimi-flash"]) {
++      expect(models.find(model => model.id === id)).toMatchObject({
++        context_length: 1048576,
++        max_completion_tokens: 131072,
++        thinking_levels: LEVELS,
++        capabilities: {
++          reasoning: true,
++          thinkingFormat: "kimi",
++          thinkingCanDisable: false,
++          vision: true,
++          videoInput: true,
++          contextWindow: 1048576,
++          maxOutput: 131072,
++        },
++      });
++    }
++  });
++
++  it("advertises only client-selectable levels shared by all combo seats", async () => {
++    const models = await buildModelsList(["llm"], { skipDynamicFetch: true });
++    for (const id of ["nested", "loop", "indirect-left", "indirect-right", "empty-first", "empty-last", "empty-pinned", "loop-pinned"]) {
++      expect(models.find(model => model.id === id)?.thinking_levels).toEqual(LEVELS);
++    }
++    for (const id of ["mixed", "fixed", "alias-pinned", "only-loop", "empty", "empty-mixed-first", "empty-mixed-last", "pinned-nested", "pinned-parent"]) {
++      const entry = models.find(model => model.id === id);
++      expect(entry).toBeDefined();
++      expect(entry).not.toHaveProperty("thinking_levels");
++    }
++  });
++
++  it("uses the inferred provider's levels for bare combo seats", async () => {
++    const models = await buildModelsList(["llm"], { skipDynamicFetch: true });
++    const inferred = models.find(model => model.id === "inferred")?.thinking_levels;
++    const explicit = models.find(model => model.id === "explicit")?.thinking_levels;
++    expect(inferred).toEqual(explicit);
++    expect(inferred).toEqual(LEVELS);
++  });
++
++  it("uses the compatible node's levels for a combo seat", async () => {
++    const models = await buildModelsList(["llm"], { skipDynamicFetch: true });
++    expect(models.find(model => model.id === "compatible")?.thinking_levels).toEqual(LEVELS);
++    expect(models.find(model => model.id === "desk/gpt-5.6")?.thinking_levels).toContain("max");
++    expect(models.find(model => model.id === "provider-prefix-collision")?.thinking_levels)
++      .toEqual(["none", "minimal", "low", "medium", "high", "xhigh"]);
++  });
++
++  it("resolves extra provider aliases ahead of a colliding compatible prefix", async () => {
++    const models = await buildModelsList(["llm"], { skipDynamicFetch: true });
++    const alias = models.find(model => model.id === "bazaar-alias");
++    const canonical = models.find(model => model.id === "bazaar-canonical");
++    expect(alias.thinking_levels).toEqual(LEVELS);
++    expect(canonical.thinking_levels).toEqual(LEVELS);
++    expect(alias.context_length).toBe(1000000);
++    expect(alias.context_length).toBe(canonical.context_length);
++  });
++
++  it("uses the compatible prefix for catalog limits in direct and nested combos", async () => {
++    setCatalogSource({
++      getModalities: () => null,
++      getLimits: (provider, model) => provider === "desk" && model === "gpt-5.6"
++        ? { contextWindow: 180000, maxOutput: 16000 } : null,
++    });
++    const models = await buildModelsList(["llm"], { skipDynamicFetch: true });
++    for (const id of ["desk/gpt-5.6", "compatible-leaf", "compatible-nested"]) {
++      expect(models.find(model => model.id === id)).toMatchObject({
++        context_length: 180000,
++        max_completion_tokens: 16000,
++        capabilities: { contextWindow: 180000, maxOutput: 16000 },
++      });
++      expect(models.find(model => model.id === id)?.thinking_levels).toContain("max");
++    }
++  });
++
++  it("uses the referenced combo profile for pinned nested seats without publishing a synthetic combo", async () => {
++    const models = await buildModelsList(["llm"], { skipDynamicFetch: true });
++    const direct = models.find(model => model.id === ".kimi-flash");
++    for (const id of ["pinned-nested", "pinned-parent"]) {
++      const entry = models.find(model => model.id === id);
++      expect(entry.capabilities).toEqual(direct.capabilities);
++      expect(entry.context_length).toBe(1048576);
++      expect(entry.max_completion_tokens).toBe(131072);
++      expect(entry).not.toHaveProperty("thinking_levels");
++    }
++    expect(models.find(model => model.id === ".kimi-flash(low)")).toBeUndefined();
++  });
++
++  it("resolves string and object aliases for both combo capability and level metadata without changing the stored seats", async () => {
++    const before = structuredClone(combos);
++    const models = await buildModelsList(["llm"], { skipDynamicFetch: true });
++    const direct = models.find(model => model.id === ".kimi-flash");
++    for (const id of ["alias-string", "alias-object", "collision"]) {
++      const entry = models.find(model => model.id === id);
++      expect(entry.capabilities).toEqual(direct.capabilities);
++      expect(entry.context_length).toBe(direct.context_length);
++      expect(entry.max_completion_tokens).toBe(direct.max_completion_tokens);
++      expect(entry.thinking_levels).toEqual(direct.thinking_levels);
++    }
++    expect(combos).toEqual(before);
++  });
++});
+diff --git a/tests/unit/kimi-responses-transport.test.js b/tests/unit/kimi-responses-transport.test.js
+index 4d80dd8..2993482 100644
+--- a/tests/unit/kimi-responses-transport.test.js
++++ b/tests/unit/kimi-responses-transport.test.js
+@@ -89,14 +89,19 @@ const RESPONSE_BY_FORMAT = {
+   },
+ };
+ 
+-async function route(model, sourceFormat) {
+-  executeMock.mockImplementationOnce(async ({ credentials }) => {
++async function route(model, sourceFormat, overrides = {}, providerThinking = null) {
++  executeMock.mockImplementationOnce(async ({ credentials, stream }) => {
+     const rt = credentials.runtimeTransport;
+     const format = rt?.format || "claude";
++    const payload = RESPONSE_BY_FORMAT[format] || RESPONSE_BY_FORMAT.claude;
++    const sse = stream && format === "openai-responses";
++    const responseBody = sse
++      ? `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: payload })}\n\n`
++      : JSON.stringify(payload);
+     return {
+-      response: new Response(JSON.stringify(RESPONSE_BY_FORMAT[format] || RESPONSE_BY_FORMAT.claude), {
++      response: new Response(responseBody, {
+         status: 200,
+-        headers: { "content-type": "application/json" },
++        headers: { "content-type": sse ? "text/event-stream" : "application/json" },
+       }),
+       url: rt ? urlOf(rt) : urlOf(transportFor("claude")),
+       headers: {},
+@@ -112,11 +117,12 @@ async function route(model, sourceFormat) {
+ 
+   const credentials = { apiKey: "test-key", providerSpecificData: {} };
+   const result = await handleChatCore({
+-    body,
++    body: { ...body, ...overrides },
+     modelInfo: { provider: "kimi", model },
+     credentials,
+     connectionId: "kimi-route-test",
+     sourceFormatOverride: sourceFormat,
++    providerThinking,
+     log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+   });
+ 
+@@ -166,6 +172,64 @@ describe("kimi /responses transport routing (via real handleChatCore)", () => {
+       expect(effectiveUrl).toBe(urlOf(transportFor("claude")));
+     });
+   }
++
++  for (const stream of [false, true]) {
++    it.each([
++      { model: "k3.2-flash", effort: "low" },
++      { model: "k3.2-flash", effort: "high" },
++      { model: "k3.2-flash", effort: "max" },
++      { model: "k3.2-flash(low)", effort: "low", suffix: true },
++      { model: "k3.2-flash( low )", effort: "low", suffix: true },
++      { model: "k3.2-flash(high) ", effort: "high", suffix: true },
++    ])(`preserves $model image and effort $effort (stream=${stream})`, async ({ model, effort, suffix }) => {
++      const image = {
++        type: "input_image",
++        image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
++      };
++      const { result } = await route(model, "openai-responses", {
++        stream,
++        ...(!suffix && { reasoning: { effort, summary: "auto" } }),
++        input: [{
++          type: "message",
++          role: "user",
++          content: [{ type: "input_text", text: "Read this" }, { ...image }],
++        }],
++      });
++      expect(result.success).toBe(true);
++      if (stream) await result.response.text();
++
++      const call = executeMock.mock.calls.at(-1)[0];
++      expect(call.stream).toBe(stream);
++      expect(call.credentials.runtimeTransport.format).toBe("openai-responses");
++      const sent = new DefaultExecutor("kimi").transformRequest(call.model, call.body, call.stream, call.credentials);
++      expect(sent.reasoning).toEqual(suffix ? { effort } : { effort, summary: "auto" });
++      expect(sent.reasoning_effort).toBeUndefined();
++      expect(sent.input[0].content).toContainEqual(image);
++    });
++
++    it.each(["low", "on", "off"])(`keeps explicit Responses effort over provider mode %s (stream=${stream})`, async (mode) => {
++      const { result } = await route("k3.2-flash", "openai-responses", {
++        stream, reasoning: { effort: "max", summary: "auto" },
++      }, { mode });
++      expect(result.success).toBe(true);
++      if (stream) await result.response.text();
++      const call = executeMock.mock.calls.at(-1)[0];
++      const sent = new DefaultExecutor("kimi").transformRequest(call.model, call.body, call.stream, call.credentials);
++      expect(sent.reasoning).toEqual({ effort: "max", summary: "auto" });
++      expect(sent.reasoning_effort).toBeUndefined();
++      expect(sent.thinking).toBeUndefined();
++    });
++
++    it(`uses the provider default when Responses effort is absent (stream=${stream})`, async () => {
++      const { result } = await route("k3.2-flash", "openai-responses", { stream }, { mode: "low" });
++      expect(result.success).toBe(true);
++      if (stream) await result.response.text();
++      const call = executeMock.mock.calls.at(-1)[0];
++      const sent = new DefaultExecutor("kimi").transformRequest(call.model, call.body, call.stream, call.credentials);
++      expect(sent.reasoning).toEqual({ effort: "low" });
++      expect(sent.reasoning_effort).toBeUndefined();
++    });
++  }
+ });
+ 
+ describe("DefaultExecutor('kimi') on the responses transport", () => {
