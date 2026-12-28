@@ -1,3 +1,10 @@
+From 3713411fe59a454f9800d0cdca2c3c93666492f0 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@gmail.com>
+Date: Mon, 28 Dec 2026 10:09:09 +0000
+Subject: [PATCH] Enable Kimi Code K3.2 Flash vision and Responses effort and
+ publish shared combo levels
+
+---
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
 index c1b2418..e38d427 100644
 --- a/open-sse/handlers/chatCore.js
