@@ -32,7 +32,7 @@ index 17f3951..430bff3 100644
    UNAUTHORIZED: 401,
    PAYMENT_REQUIRED: 402,
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index ab6cb46..f15469f 100644
+index 00fc061..497a604 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -8,6 +8,7 @@ import { toPortableResponsesInput } from "../translator/formats/responsesApi.js"
@@ -47,8 +47,8 @@ index ab6cb46..f15469f 100644
   * @param {object} options.credentials - Provider credentials
   * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
   */
--export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
-+export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, traceId, saveStreamTrace, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
+-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomFetch, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
++export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, refreshCodex, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, traceId, saveStreamTrace, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomFetch, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = undefined, providerThinking, providerOverrides }) {
    if (credentials) credentials._geminiServerPartsSessionId = null;
    const { provider, model } = modelInfo;
    if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
@@ -148,7 +148,7 @@ index ab6cb46..f15469f 100644
      throw error;
    }
 diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
-index af4ca9c..da7e2b1 100644
+index a4dc517..773a276 100644
 --- a/open-sse/handlers/chatCore/streamingHandler.js
 +++ b/open-sse/handlers/chatCore/streamingHandler.js
 @@ -77,7 +77,7 @@ async function errorPrefix(body) {
@@ -168,15 +168,15 @@ index af4ca9c..da7e2b1 100644
      if (log?.errorLine) log.errorLine(reqTag, "✗", `BLOCKED ${status} · ${provider}/${model} · non-SSE (${upstreamContentType})`);
      else console.warn(`[STREAM] ${provider} | ${model} | blocked non-SSE response [${status}]`);
      streamController?.handleError?.(new Error(`upstream non-SSE: ${status}`));
-@@ -161,6 +162,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+@@ -167,6 +168,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
      return success;
    };
-   const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: completeStream, onTerminal, onNativeResponseSuccess: deferNativeGeminiSuccess ? reportRequestSuccess : null, apiKey, credentials, nativeJson: nativeGeminiJson, nativeResponseProjection });
+   const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat: responseFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: completeStream, onTerminal, onNativeResponseSuccess: deferNativeGeminiSuccess ? reportRequestSuccess : null, apiKey, credentials, nativeJson: nativeGeminiJson, nativeResponseProjection });
 +  transformStream.setTrace?.(streamTrace);
  
    // Terminal bytes when the stream aborts after HTTP 200 was already sent, so the
    // client sees a real error instead of a silently truncated stream.
-@@ -169,13 +171,13 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+@@ -175,13 +177,13 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
    const onAbortTerminal = nativeGeminiJson ? null : isResponsesPassthrough
      ? buildAbortedResponsesTerminalBytes
      : (message) => buildStreamErrorBytes(HTTP_STATUS.GATEWAY_TIMEOUT, message, sourceFormat);
@@ -621,7 +621,7 @@ index 0000000..51a7d0e
 +  }
 +}
 diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
-index 8714f58..cffcb6d 100644
+index d119f5b..1ab3e23 100644
 --- a/src/sse/handlers/chat.js
 +++ b/src/sse/handlers/chat.js
 @@ -12,6 +12,8 @@ import {
@@ -632,8 +632,8 @@ index 8714f58..cffcb6d 100644
 +import { normalizeTraceId, OPERA_TRACE_HEADER } from "open-sse/utils/streamTrace.js";
  import { getModelInfo, getComboModels } from "../services/model.js";
  import { handleChatCore } from "open-sse/handlers/chatCore.js";
- import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
-@@ -176,7 +178,9 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+ import { fetch as directFetch } from "undici";
+@@ -177,7 +179,9 @@ export async function handleChat(request, clientRawRequest = null, options = {})
    const compactModel = getClaudeCompactModel(clientRawRequest, body);
    // This per-client preference is private to the gateway, including on normal turns.
    const rawHeaders = Object.entries(clientRawRequest.headers || {});
@@ -644,7 +644,7 @@ index 8714f58..cffcb6d 100644
    if (publicHeaders.length !== rawHeaders.length) {
      const headers = Object.fromEntries(publicHeaders);
      clientRawRequest = { ...clientRawRequest, headers };
-@@ -275,7 +279,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
+@@ -276,7 +280,7 @@ export async function handleChat(request, clientRawRequest = null, options = {})
    const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
    if (bypassResponse) return responseErrorForClient(bypassResponse.response || bypassResponse, options);
  
@@ -653,7 +653,7 @@ index 8714f58..cffcb6d 100644
    const comboModels = await getComboModels(modelStr);
    if (comboModels) return responseErrorForClient(await handleChatCombo(body, modelStr, comboModels, {
      ...context, comboResolvedName: (await getModelInfo(modelStr)).model,
-@@ -405,7 +409,7 @@ async function handleChatCombo(body, modelStr, comboModels, context, inheritedCo
+@@ -406,7 +410,7 @@ async function handleChatCombo(body, modelStr, comboModels, context, inheritedCo
  }
  
  async function handleSingleModelChat(body, modelStr, context, requestedModel = null, inheritedComboSuffix = null) {
@@ -662,7 +662,7 @@ index 8714f58..cffcb6d 100644
    let accountWaitDeadlineAt = Number.isFinite(options.holdUntil) ? options.holdUntil : null;
    if (Number.isFinite(options.holdForMs)) {
      const memberDeadline = Date.now() + Math.max(0, options.holdForMs);
-@@ -529,6 +533,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
+@@ -531,6 +535,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
        credentials: refreshedCredentials,
        log,
        clientRawRequest,

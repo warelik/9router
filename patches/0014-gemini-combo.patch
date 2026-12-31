@@ -434,7 +434,7 @@ index 3a11fc3..e9832ee 100644
    // Routing shown in the unified "▶" line (client model → provider/model)
  
 diff --git a/tests/unit/gemini-native-combo-effort.test.js b/tests/unit/gemini-native-combo-effort.test.js
-index db98c12..150edec 100644
+index a50167d..c5b2c40 100644
 --- a/tests/unit/gemini-native-combo-effort.test.js
 +++ b/tests/unit/gemini-native-combo-effort.test.js
 @@ -9,6 +9,11 @@ import path from "node:path";
@@ -470,7 +470,7 @@ index db98c12..150edec 100644
 +    NATIVE_GEMINI_FIELD_MASK_HEADER_NAME,
 +    getNativeGeminiResponseProjection: streamHelpers.getNativeGeminiResponseProjection,
      FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
-     DEFAULT_HEADROOM_URL: "http://unused.test",
+     directFetch: vi.fn().mockRejectedValue(new Error("Unexpected Headroom request")),
      getTargetFormat, supportsNativeGemini, resolveSessionIdentity,
 @@ -196,11 +208,11 @@ function loadRouteHarness({ flashImpl } = {}) {
    return { context, services, flashCalls };

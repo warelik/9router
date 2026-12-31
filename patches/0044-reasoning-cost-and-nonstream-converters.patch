@@ -28,7 +28,7 @@ index 0c65ca61..ddd91f7b 100644
        turnScope, sessionId, serverPartsSessionId);
      return openAICompletionToResponses(chat, customToolNames, toolNameMap);
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index 0be2a1cd..0e52459c 100644
+index b852307..d76ded1 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -9,7 +9,7 @@ import { FORMATS } from "../../translator/formats.js";
@@ -38,9 +38,9 @@ index 0be2a1cd..0e52459c 100644
 -import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS } from "../../translator/schema/index.js";
 +import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS, OPENAI_FINISH } from "../../translator/schema/index.js";
  import { responsesToolCalls } from "../../translator/index.js";
- import { extractReasoningText } from "../../translator/concerns/reasoning.js";
+ import { extractReasoningText, liftReasoningAliases } from "../../translator/concerns/reasoning.js";
  import { canonicalizeUsage } from "../../utils/usageTracking.js";
-@@ -71,19 +71,25 @@ function chatCompletionToResponses(responseBody, customToolNames, toolNameMap) {
+@@ -84,19 +84,25 @@ function chatCompletionToResponses(responseBody, customToolNames, toolNameMap) {
    output.push(...responsesToolCalls(message.tool_calls, customToolNames, toolNameMap));
  
    const usage = responseBody.usage || {};
@@ -67,7 +67,7 @@ index 0be2a1cd..0e52459c 100644
      },
    };
  }
-@@ -260,10 +266,17 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -273,10 +279,17 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
        const hasToolCalls = toolCalls.length > 0;
  
        if (sourceFormat === FORMATS.ANTIGRAVITY || sourceFormat === FORMATS.GEMINI || sourceFormat === FORMATS.GEMINI_CLI) {
@@ -86,7 +86,7 @@ index 0be2a1cd..0e52459c 100644
              modelVersion: model,
              responseId: jsonResponse.id || `resp_${Date.now()}`
            }
-@@ -272,7 +285,20 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -285,7 +298,20 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
          const message = { role: "assistant", content: textContent || (hasToolCalls ? null : "") };
          if (hasToolCalls) message.tool_calls = toolCalls;
          const responseDone = jsonResponse.status === RESPONSES_STATUS.COMPLETED;

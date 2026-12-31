@@ -13,7 +13,7 @@ Subject: [PATCH] Exercise gateway trace isolation across native Gemini VM
  5 files changed, 16 insertions(+), 1 deletion(-)
 
 diff --git a/tests/unit/antigravity-native-disabled-functions.test.js b/tests/unit/antigravity-native-disabled-functions.test.js
-index f6b0b07..d7ace79 100644
+index 5cf9759..032a9d8 100644
 --- a/tests/unit/antigravity-native-disabled-functions.test.js
 +++ b/tests/unit/antigravity-native-disabled-functions.test.js
 @@ -6,6 +6,7 @@ import path from "node:path";
@@ -30,10 +30,10 @@ index f6b0b07..d7ace79 100644
      ACCOUNT_WAIT_DEADLINE_MS: 0,
 +    normalizeTraceId, OPERA_TRACE_HEADER, streamTraceEnabled: () => false,
      FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
-     DEFAULT_HEADROOM_URL: "http://unused.test",
+     directFetch: vi.fn().mockRejectedValue(new Error("Unexpected Headroom request")),
      getTargetFormat,
 diff --git a/tests/unit/antigravity-native-gemini.test.js b/tests/unit/antigravity-native-gemini.test.js
-index 5ead2d1..65ad586 100644
+index 1f31877..e0f8515 100644
 --- a/tests/unit/antigravity-native-gemini.test.js
 +++ b/tests/unit/antigravity-native-gemini.test.js
 @@ -7,6 +7,7 @@ import path from "node:path";
@@ -50,10 +50,10 @@ index 5ead2d1..65ad586 100644
      ACCOUNT_WAIT_DEADLINE_MS: 0,
 +    normalizeTraceId, OPERA_TRACE_HEADER, streamTraceEnabled: () => false,
      FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
-     DEFAULT_HEADROOM_URL: "http://unused.test",
+     directFetch: vi.fn().mockRejectedValue(new Error("Unexpected Headroom request")),
      getTargetFormat,
 diff --git a/tests/unit/antigravity-native-json-output.test.js b/tests/unit/antigravity-native-json-output.test.js
-index 3e9d619..d518576 100644
+index ce4769b..f72e70a 100644
 --- a/tests/unit/antigravity-native-json-output.test.js
 +++ b/tests/unit/antigravity-native-json-output.test.js
 @@ -7,6 +7,7 @@ import path from "node:path";
@@ -70,10 +70,10 @@ index 3e9d619..d518576 100644
      ACCOUNT_WAIT_DEADLINE_MS: 0,
 +    normalizeTraceId, OPERA_TRACE_HEADER, streamTraceEnabled: () => false,
      FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
-     DEFAULT_HEADROOM_URL: "http://unused.test",
+     directFetch: vi.fn().mockRejectedValue(new Error("Unexpected Headroom request")),
      getTargetFormat,
 diff --git a/tests/unit/gemini-native-combo-effort.test.js b/tests/unit/gemini-native-combo-effort.test.js
-index e423429..846d9b0 100644
+index 53a3a50..2c7e69a 100644
 --- a/tests/unit/gemini-native-combo-effort.test.js
 +++ b/tests/unit/gemini-native-combo-effort.test.js
 @@ -9,6 +9,7 @@ import path from "node:path";
@@ -93,7 +93,7 @@ index e423429..846d9b0 100644
      NATIVE_GEMINI_FIELD_MASK_HEADER_NAME,
      getNativeGeminiResponseProjection: streamHelpers.getNativeGeminiResponseProjection,
 diff --git a/tests/unit/gemini-native-entry-contract.test.js b/tests/unit/gemini-native-entry-contract.test.js
-index be9651b..b722c70 100644
+index 69502d9..1009537 100644
 --- a/tests/unit/gemini-native-entry-contract.test.js
 +++ b/tests/unit/gemini-native-entry-contract.test.js
 @@ -4,6 +4,7 @@ import path from "node:path";
@@ -110,7 +110,7 @@ index be9651b..b722c70 100644
      ACCOUNT_WAIT_DEADLINE_MS: 0,
 +    normalizeTraceId, OPERA_TRACE_HEADER, streamTraceEnabled: () => false,
      FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
-     DEFAULT_HEADROOM_URL: "http://unused.test",
+     directFetch: vi.fn().mockRejectedValue(new Error("Unexpected Headroom request")),
      getComboModels: async () => null,
 @@ -339,7 +341,10 @@ it("loads the real client-key accessor for every supported credential location",
              await options.onRequestSuccess();

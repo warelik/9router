@@ -20,18 +20,19 @@ index c1b2418..e38d427 100644
      if (mode === "on" && !body.thinking) {
        console.log("Injecting provider-level thinking config override: on");
 diff --git a/open-sse/providers/capabilities.js b/open-sse/providers/capabilities.js
-index b003763..2f4038c 100644
+index d040fa5..f6d98db 100644
 --- a/open-sse/providers/capabilities.js
 +++ b/open-sse/providers/capabilities.js
-@@ -218,6 +218,7 @@ export const MODEL_CAPABILITIES = {
+@@ -218,7 +218,7 @@ export const MODEL_CAPABILITIES = {
    // Kimi Code's official ids omit the "kimi-" platform prefix.
    "k3.1-pro":          { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 131072 },
    "k3.1-pro-highspeed": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 131072 },
+-  "k3.2-flash":        { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 1048576 },
 +  "k3.2-flash":        { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, thinkingLevels: ["low", "high", "max"], contextWindow: 1048576, maxOutput: 131072 },
    "kimi-for-coding":   { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 262144, maxOutput: 65536 },
    "kimi-for-coding-highspeed": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 262144, maxOutput: 65536 },
    "kimi-k2.7-code":    { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 262144, maxOutput: 65536 },
-@@ -1170,6 +1171,9 @@ function isCommandCodeTextOnly(model) {
+@@ -1168,6 +1168,9 @@ function isCommandCodeTextOnly(model) {
  export function getCapabilitiesForModel(provider, model, catalogProvider = provider) {
    if (!model) return { ...DEFAULT_CAPABILITIES };
  
@@ -41,20 +42,8 @@ index b003763..2f4038c 100644
    // Canonical exact lookup strips vendor prefix: "anthropic/claude-opus-4.7" -> "claude-opus-4.7".
    const baseModel = model.includes("/") ? model.split("/").pop() : model;
  
-diff --git a/open-sse/providers/registry/kimi.js b/open-sse/providers/registry/kimi.js
-index f16acae..e3206ff 100644
---- a/open-sse/providers/registry/kimi.js
-+++ b/open-sse/providers/registry/kimi.js
-@@ -68,6 +68,7 @@ export default {
-     { id: "k3", name: "Kimi K3 (Code)" },
-     { id: "k3.1-pro", name: "Kimi K3.1 Pro (Code)" },
-     { id: "k3.1-pro-highspeed", name: "Kimi K3.1 Pro Highspeed (Code)" },
-+    { id: "k3.2-flash", name: "Kimi K3.2 Flash (Code)" },
-     // Kimi Code subscription stable ids (map to K2.7 Code backend)
-     { id: "kimi-for-coding", name: "Kimi for Coding" },
-     { id: "kimi-for-coding-highspeed", name: "Kimi for Coding Highspeed" },
 diff --git a/src/app/api/v1/models/route.js b/src/app/api/v1/models/route.js
-index aa9e0c4..1afb5e4 100644
+index 83db0b5..3099670 100644
 --- a/src/app/api/v1/models/route.js
 +++ b/src/app/api/v1/models/route.js
 @@ -24,6 +24,8 @@ import { resolveZedModels } from "open-sse/shared/zedAuth.js";
@@ -66,7 +55,7 @@ index aa9e0c4..1afb5e4 100644
  import { installCodeBuddyMetadataSource } from "open-sse/providers/codebuddyMetadataOverride.js";
  import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
  import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
-@@ -61,7 +63,7 @@ const ALIAS_TO_PROVIDER_ID = {
+@@ -64,7 +66,7 @@ const ALIAS_TO_PROVIDER_ID = {
    ...ALIAS_TO_ID,
  };
  
@@ -75,7 +64,7 @@ index aa9e0c4..1afb5e4 100644
    const slash = seat.indexOf("/");
    if (slash <= 0) return null;
    const alias = seat.slice(0, slash);
-@@ -69,7 +71,9 @@ function comboSeatCapabilities(seat) {
+@@ -72,7 +74,9 @@ function comboSeatCapabilities(seat) {
    // capability lookup — it is not part of the model id. Otherwise the lookup
    // misses the provider-scoped catalog entry and falls through to a default.
    const model = seat.slice(slash + 1).replace(/\([^()]+\)\s*$/, "").trim();
@@ -85,8 +74,8 @@ index aa9e0c4..1afb5e4 100644
 +  return { provider, model, caps: getCapabilitiesForModel(provider, model, compatibleId ? alias : provider) };
  }
  
- const OPENCODE_CACHE_TTL_MS = 5 * 60 * 1000;
-@@ -386,7 +390,7 @@ function comboMatchesKinds(combo, kindFilter) {
+ // Per-provider live model resolvers. Each receives a connection record and
+@@ -331,7 +335,7 @@ function comboMatchesKinds(combo, kindFilter) {
  // treated as a literal model and publishes the 200k floor. Expand nested
  // names (cycle-guarded) so the published window is the true min across the
  // whole chain.
@@ -95,7 +84,7 @@ index aa9e0c4..1afb5e4 100644
    const name = typeof combo?.name === "string" ? combo.name : null;
    if (name) {
      if (visiting.has(name)) return { contextWindow: undefined, maxOutput: undefined };
-@@ -395,20 +399,30 @@ function comboSeatLimits(combo, combosByName, visiting = new Set()) {
+@@ -340,20 +344,30 @@ function comboSeatLimits(combo, combosByName, visiting = new Set()) {
  
    let contextWindow = Infinity;
    let maxOutput = Infinity;
@@ -129,7 +118,7 @@ index aa9e0c4..1afb5e4 100644
        if (Number.isFinite(caps?.contextWindow)) contextWindow = Math.min(contextWindow, caps.contextWindow);
        if (Number.isFinite(caps?.maxOutput)) maxOutput = Math.min(maxOutput, caps.maxOutput);
      }
-@@ -419,6 +433,7 @@ function comboSeatLimits(combo, combosByName, visiting = new Set()) {
+@@ -364,6 +378,7 @@ function comboSeatLimits(combo, combosByName, visiting = new Set()) {
    return {
      contextWindow: Number.isFinite(contextWindow) ? contextWindow : undefined,
      maxOutput: Number.isFinite(maxOutput) ? maxOutput : undefined,
@@ -137,7 +126,7 @@ index aa9e0c4..1afb5e4 100644
    };
  }
  
-@@ -506,6 +521,32 @@ export async function buildModelsList(kindFilter, options = {}) {
+@@ -451,6 +466,32 @@ export async function buildModelsList(kindFilter, options = {}) {
      }
    }
  
@@ -170,7 +159,7 @@ index aa9e0c4..1afb5e4 100644
    const models = [];
    const combosByName = new Map(
      combos.filter((c) => typeof c?.name === "string").map((c) => [c.name, c]),
-@@ -514,6 +555,12 @@ export async function buildModelsList(kindFilter, options = {}) {
+@@ -459,6 +500,12 @@ export async function buildModelsList(kindFilter, options = {}) {
    // Lookup map so aggregateComboCapabilities can recursively resolve nested combos
    const comboByName = Object.fromEntries(combos.map((c) => [c.name, c.models]));
  
@@ -183,7 +172,7 @@ index aa9e0c4..1afb5e4 100644
    // Combos first (filtered by kind). Web combos expose `kind` so AI knows search vs fetch.
    for (const combo of combos) {
      if (!comboMatchesKinds(combo, kindFilter)) continue;
-@@ -525,15 +572,16 @@ export async function buildModelsList(kindFilter, options = {}) {
+@@ -470,15 +517,16 @@ export async function buildModelsList(kindFilter, options = {}) {
      if (combo.kind === "webSearch" || combo.kind === "webFetch") {
        entry.kind = combo.kind;
      } else {

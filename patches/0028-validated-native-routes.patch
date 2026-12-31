@@ -543,7 +543,7 @@ index 45d735b..efe81f3 100644
      saveRequestDetail(buildRequestDetail({
        provider, model, connectionId,
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index f253e21..400601e 100644
+index b0cd006..88ddd89 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -7,6 +7,7 @@ import { addBufferToUsage, filterUsageForFormat } from "../../utils/usageTrackin
@@ -552,7 +552,7 @@ index f253e21..400601e 100644
  import { isValidNativeGeminiResponse } from "../../utils/streamHelpers.js";
 +import { responsesFailureStatus } from "../../utils/responsesStreamHelpers.js";
  import { HTTP_STATUS, REWRITTEN_RESPONSE_HEADERS } from "../../config/runtimeConfig.js";
- import { parseSSEToOpenAIResponse } from "./sseToJsonHandler.js";
+ import { normalizeChatReasoning, parseSSEToOpenAIResponse } from "./sseToJsonHandler.js";
  import { unwrapClineEnvelope } from "../../shared/clineEnvelope.js";
 @@ -15,7 +16,7 @@ import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
  import { decloakToolNames } from "../../utils/claudeCloaking.js";
@@ -592,7 +592,7 @@ index f253e21..400601e 100644
              turnSignature = null;
            }
            if (serverParts.length) {
-@@ -321,6 +331,11 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+@@ -324,6 +334,11 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
    responseBody = unwrapClineEnvelope(responseBody, provider);
  
    reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
@@ -604,7 +604,7 @@ index f253e21..400601e 100644
    if (isNativeGeminiResponse) {
      if (!isValidNativeGeminiResponse(responseBody, nativeResponseProjection, false, true)) {
        const message = `Invalid native Gemini response from ${provider}`;
-@@ -338,7 +353,8 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+@@ -341,7 +356,8 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
        return nativeGeminiErrorResult(providerResponse, status, message, validError ? responseBody : null);
      }
    }
@@ -614,7 +614,7 @@ index f253e21..400601e 100644
      Promise.resolve()
        .then(onRequestSuccess)
        .catch(err => {
-@@ -350,9 +366,9 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+@@ -353,9 +369,9 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
    responseBody = decloakToolNames(responseBody, toolNameMap);
  
    const usage = extractUsageFromResponse(responseBody);
@@ -624,9 +624,9 @@ index f253e21..400601e 100644
 -  if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 +  if (log?.line) log.line(reqTag, "📊", incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
  
-   const translationInput = provider === "muse" ? normalizeMuseFunctionCallArguments(responseBody) : responseBody;
-   const translatedResponse = needsTranslation(targetFormat, sourceFormat)
-@@ -387,7 +403,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+   if (provider === "opencode" && targetFormat === FORMATS.OPENAI && sourceFormat !== targetFormat) {
+     normalizeChatReasoning(responseBody, provider);
+@@ -393,7 +409,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
      }
    }
  
@@ -635,7 +635,7 @@ index f253e21..400601e 100644
      translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
    }
  
-@@ -418,7 +434,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+@@ -417,7 +433,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
        finish_reason: translatedResponse?.choices?.[0]?.finish_reason || "unknown"
      },
      pxpipe,
@@ -657,7 +657,7 @@ index 35f6ebe..11f0050 100644
        cache_creation_input_tokens: responseBody.usage.cache_creation_input_tokens,
        cache_creation_1h_input_tokens: responseBody.usage.cache_creation?.ephemeral_1h_input_tokens
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index 554856a..5c31e3a 100644
+index 331f2dc..77b7f03 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -4,13 +4,15 @@ import { normalizeMuseFunctionCallArguments, restoreMuseCustomToolCalls, restore
@@ -672,12 +672,12 @@ index 554856a..5c31e3a 100644
 -import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 +import { ROLE, RESPONSES_ITEM, RESPONSES_STATUS } from "../../translator/schema/index.js";
  import { responsesToolCalls } from "../../translator/index.js";
- import { extractReasoningText } from "../../translator/concerns/reasoning.js";
+ import { extractReasoningText, liftReasoningAliases } from "../../translator/concerns/reasoning.js";
 +import { canonicalizeUsage } from "../../utils/usageTracking.js";
  import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
  
  // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
-@@ -189,36 +191,44 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -202,36 +204,44 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
    if (isCodexResponsesApi) {
      try {
        let jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
@@ -735,7 +735,7 @@ index 554856a..5c31e3a 100644
        }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
  
        // Client is Responses API → return as-is
-@@ -226,16 +236,10 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -239,16 +249,10 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
          return { success: true, response: new Response(JSON.stringify(restoreToolNames(restoreMuseCustomToolCalls(provider === "muse" ? restoreMuseNamespaceCalls(jsonResponse, toolNameMap) : jsonResponse, customToolNames), toolNameMap)), { headers: { ...upstreamResponseHeaders(providerResponse.headers), "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
        }
  
@@ -755,7 +755,7 @@ index 554856a..5c31e3a 100644
        const cacheDetails = (cacheRead > 0 || cacheCreate > 0)
          ? { prompt_tokens_details: {
                ...(cacheRead > 0 ? { cached_tokens: cacheRead } : {}),
-@@ -267,7 +271,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -280,7 +284,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
        } else {
          const message = { role: "assistant", content: textContent || (hasToolCalls ? null : "") };
          if (hasToolCalls) message.tool_calls = toolCalls;
@@ -764,7 +764,7 @@ index 554856a..5c31e3a 100644
          const finishReason = hasToolCalls ? "tool_calls" : (responseDone ? "stop" : (jsonResponse.status || "stop"));
          finalResp = {
            id: jsonResponse.id || `chatcmpl-${Date.now()}`,
-@@ -275,7 +279,10 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -288,7 +292,10 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
            created: jsonResponse.created_at || Math.floor(Date.now() / 1000),
            model: jsonResponse.model || model,
            choices: [{ index: 0, message, finish_reason: finishReason }],
@@ -777,7 +777,7 @@ index 554856a..5c31e3a 100644
        }
  
 diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
-index acbfd0f..af4ca9c 100644
+index 59e003a..a4dc517 100644
 --- a/open-sse/handlers/chatCore/streamingHandler.js
 +++ b/open-sse/handlers/chatCore/streamingHandler.js
 @@ -3,7 +3,7 @@ import { needsTranslation } from "../../translator/index.js";
@@ -846,8 +846,8 @@ index acbfd0f..af4ca9c 100644
      streamController?.handleError?.(new Error(`upstream non-SSE: ${status}`));
      return {
        success: false,
-@@ -98,6 +120,8 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
-   }
+@@ -104,6 +126,8 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+     : targetFormat;
  
    const deferNativeGeminiSuccess = sourceFormat === FORMATS.GEMINI && targetFormat === FORMATS.GEMINI;
 +  const isResponsesPassthrough = sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat === FORMATS.OPENAI_RESPONSES;
@@ -855,7 +855,7 @@ index acbfd0f..af4ca9c 100644
    const reportRequestSuccess = () => {
      if (!onRequestSuccess) return;
      return Promise.resolve()
-@@ -106,7 +130,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+@@ -112,7 +136,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
          console.error("[ChatCore] onRequestSuccess failed:", err?.message || err);
        });
    };
@@ -864,7 +864,7 @@ index acbfd0f..af4ca9c 100644
      reportRequestSuccess();
    }
  
-@@ -121,18 +145,20 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+@@ -127,18 +151,20 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
      providerResponse: "[Streaming - raw response not captured]",
      response: { content: "[Streaming in progress...]", thinking: null, type: "streaming" },
      pxpipe,
@@ -886,9 +886,9 @@ index acbfd0f..af4ca9c 100644
      });
 +    return success;
    };
-   const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: completeStream, onTerminal, onNativeResponseSuccess: deferNativeGeminiSuccess ? reportRequestSuccess : null, apiKey, credentials, nativeJson: nativeGeminiJson, nativeResponseProjection });
+   const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat: responseFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: completeStream, onTerminal, onNativeResponseSuccess: deferNativeGeminiSuccess ? reportRequestSuccess : null, apiKey, credentials, nativeJson: nativeGeminiJson, nativeResponseProjection });
  
-@@ -140,13 +166,12 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+@@ -146,13 +172,12 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
    // client sees a real error instead of a silently truncated stream.
    // Responses passthrough keeps its own response.failed shape; every other client
    // format gets the OpenAI error frame + [DONE], or `event: error` for Claude.
@@ -903,7 +903,7 @@ index acbfd0f..af4ca9c 100644
        status: clientCancelled ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : HTTP_STATUS.GATEWAY_TIMEOUT,
        error: error.message,
        clientCancelled,
-@@ -174,7 +199,8 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+@@ -180,7 +205,8 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
  
    const onStreamComplete = async (contentObj, usage, ttftAt) => {
      const failure = contentObj?.error;
@@ -913,7 +913,7 @@ index acbfd0f..af4ca9c 100644
        await Promise.resolve().then(() => onRequestFailure(failure)).catch(err => {
          console.error("[ChatCore] onRequestFailure failed:", err?.message || err);
        });
-@@ -195,7 +221,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+@@ -201,7 +227,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
        providerResponse: safeContent,
        response: { content: safeContent, thinking: safeThinking, type: "streaming" },
        pxpipe,
@@ -922,7 +922,7 @@ index acbfd0f..af4ca9c 100644
      }, { id: streamDetailId })).catch(err => {
        console.error("[RequestDetail] Failed to update streaming content:", err.message);
      });
-@@ -203,7 +229,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+@@ -209,7 +235,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
      // Persist stream usage to DB (no console line; the "📊 done" line below is authoritative)
      saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, label: "STREAM USAGE", silent: true });
      if (log?.line) log.line(reqTag, failure ? "✗" : "📊",
@@ -2585,7 +2585,7 @@ index 0000000..51ab72f
 +  });
 +});
 diff --git a/tests/unit/gemini-native-combo-effort.test.js b/tests/unit/gemini-native-combo-effort.test.js
-index 150edec..e423429 100644
+index c5b2c40..53a3a50 100644
 --- a/tests/unit/gemini-native-combo-effort.test.js
 +++ b/tests/unit/gemini-native-combo-effort.test.js
 @@ -39,10 +39,12 @@ const { network, executorInstances, fx } = vi.hoisted(() => ({

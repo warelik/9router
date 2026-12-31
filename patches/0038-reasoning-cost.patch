@@ -30,10 +30,10 @@ index 40f8992..c1b2418 100644
        ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent,
        reqLogger, toolNameMap, customToolNames, streamController, streamDetailId, credentials,
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index 400601e..c859c3e 100644
+index 88ddd89..3cbca7c 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
-@@ -367,7 +367,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+@@ -370,7 +370,7 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
  
    const usage = extractUsageFromResponse(responseBody);
    appendLog({ tokens: usage, status: incomplete ? "200 INCOMPLETE" : "200 OK" });
@@ -41,7 +41,7 @@ index 400601e..c859c3e 100644
 +  saveUsageStats({ targetFormat, provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
    if (log?.line) log.line(reqTag, "📊", incomplete ? "INCOMPLETE" : formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
  
-   const translationInput = provider === "muse" ? normalizeMuseFunctionCallArguments(responseBody) : responseBody;
+   if (provider === "opencode" && targetFormat === FORMATS.OPENAI && sourceFormat !== targetFormat) {
 diff --git a/open-sse/handlers/chatCore/requestDetail.js b/open-sse/handlers/chatCore/requestDetail.js
 index 11f0050..ac1a10d 100644
 --- a/open-sse/handlers/chatCore/requestDetail.js

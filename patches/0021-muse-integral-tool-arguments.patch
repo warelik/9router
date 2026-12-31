@@ -15,7 +15,7 @@ Canonicalize only complete zero fractions in complete Muse function arguments, p
  5 files changed, 164 insertions(+), 12 deletions(-)
 
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index 951bcb7..f253e21 100644
+index 7197e5e..b0cd006 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -14,7 +14,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
@@ -27,10 +27,10 @@ index 951bcb7..f253e21 100644
  import { ROLE, RESPONSES_ITEM, OPENAI_FINISH, GEMINI_FINISH } from "../../translator/schema/index.js";
  import { storeGeminiTurnSignature, storeGeminiThoughtSignature, storeGeminiServerParts, storeGeminiServerPartsForTurn } from "../../services/thoughtSignatureStore.js";
  import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
-@@ -354,9 +354,10 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
-   saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
-   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
- 
+@@ -360,9 +360,10 @@ async function readNonStreamingResponse({ credentials, providerResponse, provide
+   if (provider === "opencode" && targetFormat === FORMATS.OPENAI && sourceFormat !== targetFormat) {
+     normalizeChatReasoning(responseBody, provider);
+   }
 +  const translationInput = provider === "muse" ? normalizeMuseFunctionCallArguments(responseBody) : responseBody;
    const translatedResponse = needsTranslation(targetFormat, sourceFormat)
 -    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, toolNameMap, credentials?._geminiTurnScope, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId)

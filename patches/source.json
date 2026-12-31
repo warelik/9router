@@ -104,6 +104,7 @@
     "tests/unit/google-ai-plan-native.test.js",
     "tests/unit/google-ai-plan-usage.test.js",
     "tests/unit/google-retry-info.test.js",
+    "tests/unit/headroom-chat-core.test.js",
     "tests/unit/kimi-k32-flash.test.js",
     "tests/unit/kiro-credit-cache.test.js",
     "tests/unit/kiro-reasoning-replay.test.js",

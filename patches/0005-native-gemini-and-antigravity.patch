@@ -23,7 +23,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  open-sse/executors/zed.js                          |   38 +-
  open-sse/handlers/chatCore.js                      |   81 +-
  open-sse/handlers/chatCore/nonStreamingHandler.js  |  126 ++-
- open-sse/handlers/chatCore/streamingHandler.js     |  122 ++-
+ open-sse/handlers/chatCore/streamingHandler.js     |  121 ++-
  open-sse/providers/registry/aistudio.js            |   38 +
  open-sse/providers/registry/index.js               |    2 +
  open-sse/services/aistudioModels.js                |   30 +
@@ -48,7 +48,7 @@ The historical migration source and cutoff are recorded in patches/source.json.
  src/app/api/v1/models/[...model]/route.js          |   18 +-
  src/app/api/v1alpha/models/[...path]/route.js      |    2 +
  src/app/api/v1beta/models/[...path]/route.js       |  188 ++--
- src/dashboardGuard.js                              |    8 +-
+ src/dashboardGuard.js                              |    6 +-
  src/lib/modelCatalog/discovery.js                  |    6 +
  src/sse/handlers/chat.js                           |  147 ++-
  src/sse/services/keyAccess.js                      |    5 +-
@@ -77,10 +77,11 @@ The historical migration source and cutoff are recorded in patches/source.json.
  tests/unit/gemini-server-parts-isolation.test.js   |  130 +++
  tests/unit/gemini-tool-call-id-fifo.test.js        |  118 +++
  tests/unit/gemini-turn-signature.test.js           |  195 ++++
+ tests/unit/headroom-chat-core.test.js              |    4 +-
  tests/unit/native-public-gemini-rewrite.test.js    |  133 +++
  tests/unit/translated-chat-stream-done.test.js     |   57 ++
  tests/unit/zed-completions-wire.test.js            |  227 +++++
- 65 files changed, 9462 insertions(+), 457 deletions(-)
+ 66 files changed, 9463 insertions(+), 457 deletions(-)
 
 diff --git a/next.config.mjs b/next.config.mjs
 index 6667be6..0230f7a 100644
@@ -342,7 +343,7 @@ index 638321b..cdc6093 100644
          dbg("FETCH", `${this.provider.toUpperCase()} ✖ ${error.name}: ${error.message}${isConnectTimeout ? " (connect timeout)" : ""}`);
          // Connect timeout is internal — convert to retryable network error, don't propagate AbortError
 diff --git a/open-sse/executors/default.js b/open-sse/executors/default.js
-index e5bf5da..af95a36 100644
+index d1c732b..f90ae4e 100644
 --- a/open-sse/executors/default.js
 +++ b/open-sse/executors/default.js
 @@ -4,6 +4,7 @@ import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
@@ -371,8 +372,8 @@ index e5bf5da..af95a36 100644
  
      if (transformed && typeof transformed === "object") {
        // OpenAI-compatible upstreams (NVIDIA NIM, DeepSeek) reject `stream_options` on
-@@ -266,7 +271,23 @@ export class DefaultExecutor extends BaseExecutor {
-     }
+@@ -268,7 +273,23 @@ export class DefaultExecutor extends BaseExecutor {
+     if (!Object.hasOwn(PROVIDERS, this.provider)) throw new Error("Unsupported provider");
      // gemini-format: build :streamGenerateContent / :generateContent path
      if (this.config.format === "gemini") {
 -      return `${this.config.baseUrl}/${model}:${stream ? "streamGenerateContent?alt=sse" : "generateContent"}`;
@@ -396,7 +397,7 @@ index e5bf5da..af95a36 100644
      }
      // urlSuffix (e.g. ?beta=true) declared per-provider in registry
      if (this.config.urlSuffix) {
-@@ -299,6 +320,16 @@ export class DefaultExecutor extends BaseExecutor {
+@@ -301,6 +322,16 @@ export class DefaultExecutor extends BaseExecutor {
      // Hooks run BEFORE auth so dynamic overlays can't clobber the token.
      for (const hook of desc.hooks || []) HEADER_HOOKS[hook]?.(headers, credentials);
      applyAuth(headers, desc, credentials);
@@ -514,7 +515,7 @@ index b88d276..bfe3a2c 100644
        response: wrapped,
        url: `${this.config?.llmBaseUrl || "https://cloud.zed.dev"}/completions`,
 diff --git a/open-sse/handlers/chatCore.js b/open-sse/handlers/chatCore.js
-index c4fb5a5..6cac9ac 100644
+index 33707eb..ec9a1bd 100644
 --- a/open-sse/handlers/chatCore.js
 +++ b/open-sse/handlers/chatCore.js
 @@ -1,7 +1,7 @@
@@ -540,8 +541,8 @@ index c4fb5a5..6cac9ac 100644
   * @param {object} options.credentials - Provider credentials
   * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
   */
--export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
-+export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
+-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomFetch, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
++export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onRequestFailure, onDisconnect, clientRawRequest, clientSignal, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomFetch, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, serverPartsTenant = null, providerThinking, providerOverrides }) {
 +  if (credentials) credentials._geminiServerPartsSessionId = null;
    const { provider, model } = modelInfo;
 +  if (clientSignal?.aborted) return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
@@ -724,7 +725,7 @@ index c4fb5a5..6cac9ac 100644
      return result;
    }
 diff --git a/open-sse/handlers/chatCore/nonStreamingHandler.js b/open-sse/handlers/chatCore/nonStreamingHandler.js
-index 8d17b60..9e12160 100644
+index 324a30f..bb40174 100644
 --- a/open-sse/handlers/chatCore/nonStreamingHandler.js
 +++ b/open-sse/handlers/chatCore/nonStreamingHandler.js
 @@ -1,20 +1,46 @@
@@ -739,7 +740,7 @@ index 8d17b60..9e12160 100644
 -import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 +import { isValidNativeGeminiResponse } from "../../utils/streamHelpers.js";
 +import { HTTP_STATUS, REWRITTEN_RESPONSE_HEADERS } from "../../config/runtimeConfig.js";
- import { parseSSEToOpenAIResponse } from "./sseToJsonHandler.js";
+ import { normalizeChatReasoning, parseSSEToOpenAIResponse } from "./sseToJsonHandler.js";
  import { unwrapClineEnvelope } from "../../shared/clineEnvelope.js";
  import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, saveUsageStats, formatDoneLine } from "./requestDetail.js";
  import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
@@ -872,7 +873,7 @@ index 8d17b60..9e12160 100644
      return result;
    }
  
-@@ -216,11 +275,18 @@ export async function handleNonStreamingResponse(options) {
+@@ -219,11 +278,18 @@ export async function handleNonStreamingResponse(options) {
    return readNonStreamingResponse(options).finally(options.trackDone);
  }
  
@@ -892,7 +893,7 @@ index 8d17b60..9e12160 100644
      const sseText = await providerResponse.text();
      const parsed = parseSSEToOpenAIResponse(sseText, model);
      if (!parsed) {
-@@ -242,6 +308,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
+@@ -245,6 +311,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
      } catch (err) {
        appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
        console.error(`[ChatCore] Failed to parse JSON from ${provider}:`, err.message);
@@ -900,7 +901,7 @@ index 8d17b60..9e12160 100644
        return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
      }
    }
-@@ -252,6 +319,23 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
+@@ -255,6 +322,23 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    responseBody = unwrapClineEnvelope(responseBody, provider);
  
    reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
@@ -924,16 +925,16 @@ index 8d17b60..9e12160 100644
    if (onRequestSuccess) {
      Promise.resolve()
        .then(onRequestSuccess)
-@@ -269,7 +353,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
-   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
- 
+@@ -275,7 +359,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
+     normalizeChatReasoning(responseBody, provider);
+   }
    const translatedResponse = needsTranslation(targetFormat, sourceFormat)
 -    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, toolNameMap)
 +    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, toolNameMap, credentials?._geminiTurnScope, credentials?._clientSessionId, credentials?._geminiServerPartsSessionId)
      : responseBody;
    const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
    // Responses-format translation produces a `object:"response"` body with no
-@@ -277,7 +361,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
+@@ -283,7 +367,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    const isResponsesResponse = sourceFormat === FORMATS.OPENAI_RESPONSES && translatedResponse?.object === "response";
  
    // Fix finish_reason for tool_calls: some providers return non-standard values (e.g. "other")
@@ -942,7 +943,7 @@ index 8d17b60..9e12160 100644
      const choice = translatedResponse.choices[0];
      const msg = choice.message;
      const hasToolCalls = Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0;
-@@ -287,27 +371,27 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
+@@ -293,23 +377,23 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
    }
  
    // Ensure OpenAI-required fields
@@ -966,16 +967,12 @@ index 8d17b60..9e12160 100644
      translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
    }
  
-   // Strip reasoning_content only when content is non-empty.
-   // When content is empty (e.g. thinking models that used all tokens for reasoning),
-   // reasoning_content is the only useful output and must be preserved.
--  if (!isClaudeMessageResponse && !isResponsesResponse && translatedResponse?.choices) {
-+  if (!isClaudeMessageResponse && !isResponsesResponse && !isNativeGeminiResponse && translatedResponse?.choices) {
-     for (const choice of translatedResponse.choices) {
-       if (choice?.message?.reasoning_content && choice.message.content) {
-         delete choice.message.reasoning_content;
+-  if (!isClaudeMessageResponse && !isResponsesResponse) {
++  if (!isClaudeMessageResponse && !isResponsesResponse && !isNativeGeminiResponse) {
+     normalizeChatReasoning(translatedResponse, provider);
+   }
 diff --git a/open-sse/handlers/chatCore/streamingHandler.js b/open-sse/handlers/chatCore/streamingHandler.js
-index d28f098..7ec3025 100644
+index cd6720d..9e55408 100644
 --- a/open-sse/handlers/chatCore/streamingHandler.js
 +++ b/open-sse/handlers/chatCore/streamingHandler.js
 @@ -3,7 +3,7 @@ import { needsTranslation } from "../../translator/index.js";
@@ -1036,7 +1033,7 @@ index d28f098..7ec3025 100644
    // When upstream returns HTML/text instead of SSE (e.g. Cloudflare 5xx error
    // page), piping it through the SSE transform stream causes Next.js
    // "failed to pipe response" and crashes the chat router. Read the body,
-@@ -77,33 +73,44 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+@@ -77,15 +73,24 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
      const sanitizedTitle = (titleMatch?.[1] || '').replace(/<[^>]*>/g, '').replace(/[\r\n]+/g, ' ').trim().slice(0, 160);
      const shortMsg = sanitizedTitle
        || (bodyText.length < 200 ? bodyText.replace(/<[^>]*>/g, '').trim().slice(0, 160) : `Upstream returned non-SSE response (${upstreamContentType})`);
@@ -1064,9 +1061,12 @@ index d28f098..7ec3025 100644
        }),
      };
    }
+@@ -95,20 +100,23 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+   const responseFormat = targetFormat === FORMATS.OLLAMA && upstreamContentType.includes("text/event-stream")
+     ? FORMATS.OPENAI
+     : targetFormat;
+-  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat: responseFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, onTerminal, apiKey, credentials });
  
--  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, onTerminal, apiKey, credentials });
--
 -  // Terminal bytes when the stream aborts after HTTP 200 was already sent, so the
 -  // client sees a real error instead of a silently truncated stream.
 -  // Responses passthrough keeps its own response.failed shape; every other client
@@ -1097,7 +1097,7 @@ index d28f098..7ec3025 100644
      provider, model, connectionId,
      latency: { ttft: 0, total: Date.now() - requestStartTime },
      tokens: { prompt_tokens: 0, completion_tokens: 0 },
-@@ -112,24 +119,64 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
+@@ -117,24 +125,64 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
      providerResponse: "[Streaming - raw response not captured]",
      response: { content: "[Streaming in progress...]", thinking: null, type: "streaming" },
      pxpipe,
@@ -1115,7 +1115,7 @@ index d28f098..7ec3025 100644
 +      console.error("[RequestDetail] Failed to complete streaming request:", err?.message || err);
 +    });
 +  };
-+  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: completeStream, onTerminal, onNativeResponseSuccess: deferNativeGeminiSuccess ? reportRequestSuccess : null, apiKey, credentials, nativeJson: nativeGeminiJson, nativeResponseProjection });
++  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat: responseFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: completeStream, onTerminal, onNativeResponseSuccess: deferNativeGeminiSuccess ? reportRequestSuccess : null, apiKey, credentials, nativeJson: nativeGeminiJson, nativeResponseProjection });
 +
 +  // Terminal bytes when the stream aborts after HTTP 200 was already sent, so the
 +  // client sees a real error instead of a silently truncated stream.
@@ -1166,7 +1166,7 @@ index d28f098..7ec3025 100644
      const latency = {
        ttft: ttftAt ? ttftAt - requestStartTime : Date.now() - requestStartTime,
        total: Date.now() - requestStartTime
-@@ -137,7 +184,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+@@ -142,7 +190,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
      const safeContent = contentObj?.content || "[Empty streaming response]";
      const safeThinking = contentObj?.thinking || null;
  
@@ -1175,7 +1175,7 @@ index d28f098..7ec3025 100644
        provider, model, connectionId,
        latency,
        tokens: usage || { prompt_tokens: 0, completion_tokens: 0 },
-@@ -146,14 +193,15 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
+@@ -151,14 +199,15 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
        providerResponse: safeContent,
        response: { content: safeContent, thinking: safeThinking, type: "streaming" },
        pxpipe,
@@ -4475,19 +4475,10 @@ index 19925a5..203cac0 100644
        credentials.connectionId,
        upstreamResponse.status,
 diff --git a/src/dashboardGuard.js b/src/dashboardGuard.js
-index 5b81775..2c65331 100644
+index 00fc985..2fc6450 100644
 --- a/src/dashboardGuard.js
 +++ b/src/dashboardGuard.js
-@@ -13,7 +13,7 @@ async function getCliToken() {
-   return cachedCliToken;
- }
- 
--async function hasValidCliToken(request) {
-+export async function hasValidCliToken(request) {
-   const token = request.headers.get(CLI_TOKEN_HEADER);
-   if (!token) return false;
-   return token === await getCliToken();
-@@ -35,7 +35,7 @@ const PUBLIC_API_PATHS = [
+@@ -38,7 +38,7 @@ const PUBLIC_API_PATHS = [
  
  // Public top-level prefixes (LLM API endpoints with their own API key auth).
  // Keep root-level rewrites here too: middleware runs before Next.js rewrites.
@@ -4496,7 +4487,7 @@ index 5b81775..2c65331 100644
  
  // Always require JWT token regardless of requireLogin setting
  const ALWAYS_PROTECTED = [
-@@ -149,7 +149,9 @@ function extractApiKey(request) {
+@@ -174,7 +174,9 @@ function extractApiKey(request) {
    if (apiKeyHeader) return apiKeyHeader;
    const googleApiKeyHeader = request.headers.get("x-goog-api-key");
    if (googleApiKeyHeader) return googleApiKeyHeader;
@@ -5476,7 +5467,7 @@ index 0000000..a443db6
 +});
 diff --git a/tests/unit/antigravity-native-disabled-functions.test.js b/tests/unit/antigravity-native-disabled-functions.test.js
 new file mode 100644
-index 0000000..f6b0b07
+index 0000000..5cf9759
 --- /dev/null
 +++ b/tests/unit/antigravity-native-disabled-functions.test.js
 @@ -0,0 +1,387 @@
@@ -5678,7 +5669,7 @@ index 0000000..f6b0b07
 +    // the sandbox must supply the binding itself.
 +    ACCOUNT_WAIT_DEADLINE_MS: 0,
 +    FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
-+    DEFAULT_HEADROOM_URL: "http://unused.test",
++    directFetch: vi.fn().mockRejectedValue(new Error("Unexpected Headroom request")),
 +    getTargetFormat,
 +    supportsNativeGemini,
 +    resolveSessionIdentity,
@@ -5869,7 +5860,7 @@ index 0000000..f6b0b07
 +});
 diff --git a/tests/unit/antigravity-native-gemini.test.js b/tests/unit/antigravity-native-gemini.test.js
 new file mode 100644
-index 0000000..5ead2d1
+index 0000000..1f31877
 --- /dev/null
 +++ b/tests/unit/antigravity-native-gemini.test.js
 @@ -0,0 +1,744 @@
@@ -6100,7 +6091,7 @@ index 0000000..5ead2d1
 +    // the sandbox must supply the binding itself.
 +    ACCOUNT_WAIT_DEADLINE_MS: 0,
 +    FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
-+    DEFAULT_HEADROOM_URL: "http://unused.test",
++    directFetch: vi.fn().mockRejectedValue(new Error("Unexpected Headroom request")),
 +    getTargetFormat,
 +    supportsNativeGemini,
 +    resolveSessionIdentity,
@@ -6619,7 +6610,7 @@ index 0000000..5ead2d1
 +});
 diff --git a/tests/unit/antigravity-native-json-output.test.js b/tests/unit/antigravity-native-json-output.test.js
 new file mode 100644
-index 0000000..3e9d619
+index 0000000..ce4769b
 --- /dev/null
 +++ b/tests/unit/antigravity-native-json-output.test.js
 @@ -0,0 +1,614 @@
@@ -6782,7 +6773,7 @@ index 0000000..3e9d619
 +    // the sandbox must supply the binding itself.
 +    ACCOUNT_WAIT_DEADLINE_MS: 0,
 +    FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
-+    DEFAULT_HEADROOM_URL: "http://unused.test",
++    directFetch: vi.fn().mockRejectedValue(new Error("Unexpected Headroom request")),
 +    getTargetFormat,
 +    supportsNativeGemini,
 +    resolveSessionIdentity,
@@ -9486,7 +9477,7 @@ index 83a8716..9a48710 100644
        params: Promise.resolve({ path: ["openai", "gpt-4o-mini-tts:generateContent"] }),
 diff --git a/tests/unit/gemini-native-entry-contract.test.js b/tests/unit/gemini-native-entry-contract.test.js
 new file mode 100644
-index 0000000..be9651b
+index 0000000..69502d9
 --- /dev/null
 +++ b/tests/unit/gemini-native-entry-contract.test.js
 @@ -0,0 +1,387 @@
@@ -9558,7 +9549,7 @@ index 0000000..be9651b
 +    // the sandbox must supply the binding itself.
 +    ACCOUNT_WAIT_DEADLINE_MS: 0,
 +    FORMATS: { GEMINI: "gemini", OPENAI: "openai" },
-+    DEFAULT_HEADROOM_URL: "http://unused.test",
++    directFetch: vi.fn().mockRejectedValue(new Error("Unexpected Headroom request")),
 +    getComboModels: async () => null,
 +    getTargetFormat: provider => ["gemini", "aistudio"].includes(provider) ? "gemini" : "openai",
 +    resolveSessionIdentity,
@@ -11516,6 +11507,21 @@ index 0000000..5053c4a
 +    expect(ag._geminiTurnScope).toBe(plain._geminiTurnScope);
 +  });
 +});
+diff --git a/tests/unit/headroom-chat-core.test.js b/tests/unit/headroom-chat-core.test.js
+index 558fcb5..a4b0f95 100644
+--- a/tests/unit/headroom-chat-core.test.js
++++ b/tests/unit/headroom-chat-core.test.js
+@@ -245,8 +245,8 @@ describe("handleChatCore Headroom diagnostics", () => {
+     const outbound = executeMock.mock.calls[0][0].body;
+     const parts = outbound.request.contents.flatMap((content) => content.parts);
+     expect(parts).toEqual(expect.arrayContaining([
+-      expect.objectContaining({ functionResponse: expect.objectContaining({ id: "call_1", response: { result: { result: "short result" } } }) }),
+-      expect.objectContaining({ functionCall: expect.objectContaining({ name: "search", args: { query: "symbol" } }) }),
++      expect.objectContaining({ functionResponse: expect.objectContaining({ id: "call_1", name: "search", response: { result: "short result" } }) }),
++      expect.objectContaining({ functionCall: expect.objectContaining({ id: "call_1", name: "search", args: { query: "symbol" } }) }),
+     ]));
+     expect(JSON.stringify(outbound)).not.toContain(original);
+     expect(log.info).toHaveBeenCalledWith("HEADROOM", expect.stringContaining("reported token delta=990"));
 diff --git a/tests/unit/native-public-gemini-rewrite.test.js b/tests/unit/native-public-gemini-rewrite.test.js
 new file mode 100644
 index 0000000..faa3a3d

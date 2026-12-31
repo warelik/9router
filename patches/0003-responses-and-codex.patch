@@ -492,18 +492,18 @@ index 83ccab5..8d17b60 100644
    };
  }
 diff --git a/open-sse/handlers/chatCore/sseToJsonHandler.js b/open-sse/handlers/chatCore/sseToJsonHandler.js
-index 2c9f3be..c8d1958 100644
+index b3ea394..b00f62d 100644
 --- a/open-sse/handlers/chatCore/sseToJsonHandler.js
 +++ b/open-sse/handlers/chatCore/sseToJsonHandler.js
 @@ -10,6 +10,7 @@ import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLin
  import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
  import { responsesToolCalls } from "../../translator/index.js";
- import { extractReasoningText } from "../../translator/concerns/reasoning.js";
+ import { extractReasoningText, liftReasoningAliases } from "../../translator/concerns/reasoning.js";
 +import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
  
  // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
  const isResponsesProvider = (p) => PROVIDERS[p]?.format === FORMATS.OPENAI_RESPONSES;
-@@ -212,7 +213,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -225,7 +226,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
  
        // Client is Responses API → return as-is
        if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
@@ -512,7 +512,7 @@ index 2c9f3be..c8d1958 100644
        }
  
        // Build client-format response.
-@@ -272,7 +273,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -285,7 +286,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
          finalResp = openAICompletionToClaudeMessage(finalResp);
        }
  
@@ -521,7 +521,7 @@ index 2c9f3be..c8d1958 100644
      } catch (err) {
        console.error("[ChatCore] Responses API SSE→JSON failed:", err);
        if (err instanceof ResponsesJsonIdleTimeoutError) {
-@@ -354,7 +355,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
+@@ -357,7 +358,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
        ? chatCompletionToResponses(parsed, customToolNames, toolNameMap)
        : restoreToolNames(sourceFormat === FORMATS.CLAUDE ? openAICompletionToClaudeMessage(parsed) : parsed, toolNameMap);
  
